@@ -62,8 +62,7 @@ float g_frameBufferScale = 0.f;
 std::atomic_bool g_frameBufferAspectFit = true;
 std::atomic_bool g_forceAspect169{false};
 std::atomic_bool g_presentSurfaceFill = false;
-int g_presentAspectWidth = 0;
-int g_presentAspectHeight = 0;
+std::atomic<float> g_presentAspect{0.f};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
@@ -982,16 +981,11 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
-  if (g_presentAspectWidth == width && g_presentAspectHeight == height) {
-    return;
-  }
-  g_presentAspectWidth = width;
-  g_presentAspectHeight = height;
+  g_presentAspect.store(static_cast<float>(width) / static_cast<float>(height), std::memory_order_release);
 }
 
 void unlock_present_aspect_ratio() {
-  g_presentAspectWidth = 0;
-  g_presentAspectHeight = 0;
+  g_presentAspect.store(0.f, std::memory_order_release);
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
@@ -1015,12 +1009,12 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  if (g_presentAspectWidth <= 0 || g_presentAspectHeight <= 0) {
+  const float lockedAspect = g_presentAspect.load(std::memory_order_acquire);
+  if (lockedAspect <= 0.f) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(g_presentAspectWidth) / static_cast<float>(g_presentAspectHeight)) *
-           vi::present_aspect_correction();
+  aspect = lockedAspect * vi::present_aspect_correction();
   return aspect > 0.f;
 }
 
