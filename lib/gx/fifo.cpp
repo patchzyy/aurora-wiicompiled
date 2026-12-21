@@ -46,6 +46,10 @@ std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
 thread::Thread sWorkerThread;
 std::atomic<DrawDoneCallback> sDrawDoneCallback{nullptr};
+// The list the next finish_display_list is for, and whether it needs a prompt publish. Producer only.
+const void* sPromptHintData = nullptr;
+uint32_t sPromptHintSize = 0;
+bool sPromptHint = false;
 std::atomic<DrawSyncCallback> sDrawSyncCallback{nullptr};
 std::atomic<uint16_t> sDrawSyncToken{0};
 
@@ -269,10 +273,12 @@ void finish_draw() noexcept {
 }
 
 void finish_display_list(const void* data, uint32_t size) noexcept {
+  const bool hinted = sPromptHintData != nullptr && sPromptHintData == data && sPromptHintSize == size;
+  sPromptHintData = nullptr;
   if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
-  if (needs_prompt_publish(static_cast<const uint8_t*>(data), size)) {
+  if (hinted ? sPromptHint : needs_prompt_publish(static_cast<const uint8_t*>(data), size)) {
     publish();
   } else {
     finish_command();
@@ -366,3 +372,13 @@ void clear_buffer() {
 }
 
 } // namespace aurora::gx::fifo
+
+bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size) {
+  return aurora::gx::fifo::needs_prompt_publish(static_cast<const uint8_t*>(data), size);
+}
+
+void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish) {
+  aurora::gx::fifo::sPromptHintData = data;
+  aurora::gx::fifo::sPromptHintSize = size;
+  aurora::gx::fifo::sPromptHint = promptPublish;
+}

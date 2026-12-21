@@ -236,6 +236,7 @@ struct FramePacket {
   ByteBuffer uniforms;
   ByteBuffer indices;
   ByteBuffer storage;
+  uint32_t storageBase = 0;
   ByteBuffer textureUpload;
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;
