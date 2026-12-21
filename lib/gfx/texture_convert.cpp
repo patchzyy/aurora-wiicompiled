@@ -283,7 +283,33 @@ static const uint8_t* DecodeTiledI8Level(uint32_t w, uint32_t h, const uint8_t* 
   for (uint32_t by = 0; by < bheight; ++by) {
     const uint32_t baseY = by * I8BlockHeight;
     const uint32_t numRows = std::min(h - baseY, I8BlockHeight);
-    for (uint32_t bx = 0; bx < bwidth; ++bx) {
+    uint32_t bx = 0;
+    if constexpr (!Rgba) {
+      // Interleave two adjacent tiles into four complete 16-byte rows.
+      if (numRows == I8BlockHeight) {
+        for (; bx + 2 <= w / I8BlockWidth; bx += 2, in += 64) {
+          auto* out = dst + static_cast<size_t>(baseY) * rowPitch + bx * I8BlockWidth;
+#if defined(AURORA_TEXTURE_CONVERT_SSE2)
+          for (size_t y = 0; y < 4; y += 2) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8 + 32));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + y * rowPitch), _mm_unpacklo_epi64(a, b));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (y + 1) * rowPitch), _mm_unpackhi_epi64(a, b));
+          }
+#elif defined(AURORA_TEXTURE_CONVERT_NEON)
+          for (size_t y = 0; y < 4; ++y) {
+            vst1q_u8(out + y * rowPitch, vcombine_u8(vld1_u8(in + y * 8), vld1_u8(in + y * 8 + 32)));
+          }
+#else
+          for (size_t y = 0; y < 4; ++y) {
+            std::memcpy(out + y * rowPitch, in + y * 8, 8);
+            std::memcpy(out + y * rowPitch + 8, in + y * 8 + 32, 8);
+          }
+#endif
+        }
+      }
+    }
+    for (; bx < bwidth; ++bx) {
       const uint32_t baseX = bx * I8BlockWidth;
       const uint32_t count = std::min(w - baseX, I8BlockWidth);
       for (uint32_t y = 0; y < numRows; ++y) {
