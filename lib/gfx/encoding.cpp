@@ -363,13 +363,14 @@ constexpr uint64_t TextureUploadStagingOffset = StorageStagingOffset + StorageBu
 constexpr uint32_t align_down_copy_offset(uint32_t value) noexcept { return value & ~3u; }
 
 void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& frame, uint32_t& copied,
-                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst) {
+                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst,
+                               uint32_t dstBase = 0) {
   if (highWater <= copied) {
     return;
   }
   const uint32_t copyStart = align_down_copy_offset(copied);
   const uint32_t copyEnd = AURORA_ALIGN(highWater, 4);
-  cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), stagingOffset + copyStart, dst, copyStart,
+  cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), stagingOffset + copyStart, dst, dstBase + copyStart,
                          copyEnd - copyStart);
   copied = highWater;
 }
@@ -398,7 +399,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
                             res.uniformBuffer);
   copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
   copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
-                            res.storageBuffer);
+                            res.storageBuffer, frame.storageBase);
 
   if constexpr (UseTextureBuffer) {
     AURORA_ASSERT(frame.copied.textureUploadCount >= op.textureUploadBase &&
@@ -430,7 +431,7 @@ void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame) {
   if (frame.ops.empty()) {
     return;
   }
-  FrameOp op = frame.ops.back();
+  FrameOp op;
   op.highWater = {
       .verts = static_cast<uint32_t>(frame.verts.size()),
       .uniforms = static_cast<uint32_t>(frame.uniforms.size()),
@@ -439,8 +440,7 @@ void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame) {
       .textureUpload = static_cast<uint32_t>(frame.textureUpload.size()),
       .textureUploadCount = frame.textureUploads.size(),
   };
-  op.textureUploadBase = 0;
-  op.textureUploads.clear();
+  op.textureUploads.reserve(frame.textureUploads.size());
   for (const auto& upload : frame.textureUploads) {
     op.textureUploads.push_back(&upload);
   }
