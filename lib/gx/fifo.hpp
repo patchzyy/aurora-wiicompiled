@@ -124,3 +124,11 @@ uint32_t get_buffer_size();
 void clear_buffer();
 
 } // namespace aurora::gx::fifo
+
+extern "C" {
+// The scan finish_display_list runs on a called list, for callers that cache its answer per list.
+bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size);
+// Supplies that answer for the next GXCallDisplayList of exactly this data and size on the GX
+// producer thread, which then skips the scan. Any other list ignores and clears it.
+void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
+}
