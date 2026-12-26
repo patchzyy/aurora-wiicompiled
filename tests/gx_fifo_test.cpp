@@ -3421,7 +3421,8 @@ TEST_F(GXFifoTest, TexCoordGen_Identity) {
 // --- GXSetChanAmbColor / GXSetChanMatColor (XF 0x100A-0x100D) ---
 
 TEST_F(GXFifoTest, ChanAmbColor_Color0) {
-  GXColor amb = {64, 128, 192, 255};
+  GXSetChanAmbColor(GX_ALPHA0, {1, 2, 3, 255});
+  GXColor amb = {64, 128, 192, 0};
   GXSetChanAmbColor(GX_COLOR0, amb);
   auto bytes = capture_fifo();
 
@@ -3436,7 +3437,8 @@ TEST_F(GXFifoTest, ChanAmbColor_Color0) {
 }
 
 TEST_F(GXFifoTest, ChanMatColor_Color0) {
-  GXColor mat = {255, 0, 128, 64};
+  GXSetChanMatColor(GX_ALPHA0, {1, 2, 3, 64});
+  GXColor mat = {255, 0, 128, 0};
   GXSetChanMatColor(GX_COLOR0, mat);
   auto bytes = capture_fifo();
 
@@ -3451,8 +3453,9 @@ TEST_F(GXFifoTest, ChanMatColor_Color0) {
 }
 
 TEST_F(GXFifoTest, ChanAmbColor_Color1) {
-  GXColor amb = {10, 20, 30, 40};
+  GXColor amb = {10, 20, 30, 0};
   GXSetChanAmbColor(GX_COLOR1, amb);
+  GXSetChanAmbColor(GX_ALPHA1, {1, 2, 3, 40});
   auto bytes = capture_fifo();
 
   reset_gx_state();
@@ -3466,8 +3469,9 @@ TEST_F(GXFifoTest, ChanAmbColor_Color1) {
 }
 
 TEST_F(GXFifoTest, ChanMatColor_Color1) {
-  GXColor mat = {100, 150, 200, 250};
+  GXColor mat = {100, 150, 200, 0};
   GXSetChanMatColor(GX_COLOR1, mat);
+  GXSetChanMatColor(GX_ALPHA1, {1, 2, 3, 250});
   auto bytes = capture_fifo();
 
   reset_gx_state();
@@ -3481,7 +3485,6 @@ TEST_F(GXFifoTest, ChanMatColor_Color1) {
 }
 
 TEST_F(GXFifoTest, ChanAmbColor_Color0A0_Compound) {
-  // GX_COLOR0A0 should write to both COLOR0 and ALPHA0 XF registers
   GXColor amb = {80, 160, 240, 128};
   GXSetChanAmbColor(GX_COLOR0A0, amb);
   auto bytes = capture_fifo();
