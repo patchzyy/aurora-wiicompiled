@@ -4,6 +4,7 @@
 #include "resources.hpp"
 #include "types.hpp"
 #include "tex_palette_conv.hpp"
+#include "tex_copy_conv.hpp"
 #include "texture.hpp"
 
 #include <array>
@@ -121,6 +122,7 @@ struct RenderPass {
   // The pass feeds a texture the guest keeps, so its draws wait for pipelines instead of skipping.
   bool requireReadyPipelines = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
+  std::vector<tex_copy_conv::ConvRequest> textureBlits;
 
   RenderTargetLayout target_layout() const noexcept;
   // target_layout() without the key, which is the costly part to compute.

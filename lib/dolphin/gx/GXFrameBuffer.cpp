@@ -157,23 +157,30 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
-  const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+  const auto src = g_gxState.texCopySrc;
   const auto texCopyFmt = g_gxState.texCopyFmt;
+  // a wider destination sets the row stride for a subrectangle of a tiled texture
+  const bool partial = (texCopyFmt == GX_TF_RGB5A3 || texCopyFmt == GX_TF_RGB565 || texCopyFmt == GX_TF_RGBA8) &&
+                       src.width > 0 && src.height > 0 && static_cast<u32>(src.width) < g_gxState.texCopyDstWidth &&
+                       static_cast<u32>(src.height) <= g_gxState.texCopyDstHeight;
+  const auto width = partial ? static_cast<u32>(src.width) : g_gxState.texCopyDstWidth;
+  const auto height = partial ? static_cast<u32>(src.height) : g_gxState.texCopyDstHeight;
+  const auto [dstWidth, dstHeight] = partial ? Vec2<u32>{width, height} : scale_copy_dst(width, height);
   const auto copy = texture::resolve_copy_texture({
       .dest = dest,
       .width = dstWidth,
       .height = dstHeight,
       .format = texCopyFmt,
+      .stridePixels = partial ? g_gxState.texCopyDstWidth : 0,
   });
   auto& current = g_gxState.copyTextures[dest];
-  current.width = g_gxState.texCopyDstWidth;
-  current.height = g_gxState.texCopyDstHeight;
+  current.width = width;
+  current.height = height;
   current.pixelFormat = g_gxState.pixelFmt;
 
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
-  const auto src = g_gxState.texCopySrc;
   const auto [fbWidth, fbHeight] = logical_fb_size();
   const bool smallCopy = static_cast<u64>(std::max(src.width, 0)) * std::max(src.height, 0) * SmallCopyAreaDivisor <=
                          static_cast<u64>(fbWidth) * fbHeight;

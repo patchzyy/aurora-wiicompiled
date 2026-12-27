@@ -208,6 +208,9 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     return;
   }
 
+  for (const auto& blit : passInfo.textureBlits) {
+    tex_copy_conv::blit(cmd, blit);
+  }
   for (const auto& conv : passInfo.paletteConvs) {
     tex_palette_conv::run(cmd, conv);
   }

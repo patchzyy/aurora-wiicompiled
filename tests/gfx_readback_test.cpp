@@ -769,6 +769,54 @@ uint32_t rgb_at(AuroraReadbackStream stream, uint32_t key) {
 
 constexpr uint32_t gray(uint8_t value) { return (uint32_t{value} << 16) | (uint32_t{value} << 8) | value; }
 
+TEST_F(ReadbackGpuTest, StridedCopiesUpdateTilesAcrossFramesWithoutChangingSharedPixels) {
+  aurora_set_skip_unready_pipelines(false);
+  alignas(32) static u8 atlas[1024 * 1024 * 2]{};
+  alignas(32) static u8 other[sizeof(atlas)]{};
+  alignas(32) u8 pixels[64];
+  const auto drawAtlas = [](u8* data, float y) {
+    GXTexObj obj;
+    GXInitTexObj(&obj, data, 1024, 1024, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GXLoadTexObj(&obj, GX_TEXMAP0);
+    draw_quad(0, y, 512);
+  };
+  // the two 32x32 regions start at (960, 0) and (960, 32) in 4x4 tiled memory
+  for (const u8 value : {0x40, 0xc0}) {
+    const auto stream = AuroraReadbackCreateStream();
+    std::memset(pixels, value, sizeof(pixels));
+    run_frame([&] {
+      setup_textured_quads(TevSource::Color);
+      GXInvalidateTexAll();
+      load_i8_texture(pixels, false);
+      draw_quad(0, 0, 32);
+      GXSetTexCopySrc(0, 0, 32, 32);
+      GXSetTexCopyDst(1024, 1024, GX_TF_RGB5A3, GX_FALSE);
+      GXCopyTex(atlas + 0x1e00, GX_FALSE);
+      if (value == 0x40) {
+        GXCopyTex(atlas + 0x11e00, GX_FALSE);
+      }
+      GXPixModeSync();
+      drawAtlas(atlas, 0);
+      drawAtlas(other, 64);
+      const AuroraReadbackPeekRequest peeks[] = {{0, AURORA_READBACK_PEEK_ARGB, 488, 8},
+                                                 {1, AURORA_READBACK_PEEK_ARGB, 488, 24},
+                                                 {2, AURORA_READBACK_PEEK_ARGB, 472, 8},
+                                                 {3, AURORA_READBACK_PEEK_ARGB, 488, 72}};
+      EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, peeks, 4));
+    });
+    ASSERT_TRUE(wait_published(stream));
+    EXPECT_EQ(rgb_at(stream, 0), gray(value));
+    EXPECT_EQ(rgb_at(stream, 1), gray(0x40));
+    EXPECT_EQ(rgb_at(stream, 2), 0u);
+    EXPECT_EQ(rgb_at(stream, 3), 0u);
+    AuroraReadbackDestroyStream(stream);
+  }
+  run_frame([&] {
+    GXDestroyCopyTex(atlas + 0x1e00);
+    GXDestroyCopyTex(atlas + 0x11e00);
+  });
+}
+
 TEST_F(ReadbackGpuTest, I8StaticTextureSamplesIntensityInEveryChannel) {
   aurora_set_skip_unready_pipelines(false);
   constexpr std::array<uint8_t, 8> Intensities{0x00, 0x01, 0x37, 0x7F, 0x80, 0xC9, 0xFE, 0xFF};

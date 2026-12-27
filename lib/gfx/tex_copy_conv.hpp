@@ -30,6 +30,7 @@ struct ConvRequest {
   Range uniformRange;        // Uniforms
   TextureHandle dst;         // Destination texture
   SampleFilter sampleFilter = SampleFilter::Nearest;
+  ClipRect dstRect{};
 };
 
 bool needs_conversion(GXTexFmt fmt);

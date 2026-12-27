@@ -931,6 +931,19 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
 
+void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, ClipRect dstRect) {
+  auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  AURORA_ASSERT(!pass.sealed, "Cannot blit into a sealed pass");
+  pass.textureBlits.push_back({
+      .fmt = GX_TF_RGBA8,
+      .srcFmt = GX_PF_RGBA6_Z24,
+      .srcView = src->sampleTextureView,
+      .uniformRange = push_uniform(tex_copy_conv::Uniforms{}),
+      .dst = dst,
+      .dstRect = dstRect,
+  });
+}
+
 void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!renderPass.sealed, "Attempted to append palette conversion to sealed render pass {}",

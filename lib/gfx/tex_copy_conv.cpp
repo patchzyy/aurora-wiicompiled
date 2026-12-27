@@ -727,7 +727,7 @@ static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, con
   const std::array colorAttachments{
       wgpu::RenderPassColorAttachment{
           .view = req.dst->attachmentTextureView,
-          .loadOp = wgpu::LoadOp::Clear,
+          .loadOp = req.dstRect.width ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear,
           .storeOp = wgpu::StoreOp::Store,
           .clearValue = {0.0, 0.0, 0.0, 0.0},
       },
@@ -739,6 +739,10 @@ static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, con
       .timestampWrites = webgpu::gpu_prof::pass_writes("EFB copy convert"),
   };
   const auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
+  if (req.dstRect.width) {
+    const auto& rect = req.dstRect;
+    pass.SetViewport(rect.x, rect.y, rect.width, rect.height, 0.f, 1.f);
+  }
   pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, bindGroup);
   pass.Draw(3);

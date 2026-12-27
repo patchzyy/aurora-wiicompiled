@@ -2,6 +2,7 @@
 
 #include "../gfx/lru_cache.hpp"
 #include "../gfx/presentation.hpp"
+#include "../gfx/readback/copy_layout.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/tex_copy_conv.hpp"
 #include "../gfx/tex_palette_conv.hpp"
@@ -165,6 +166,20 @@ absl::flat_hash_map<u32, TlutObjectCache> s_tlutObjectCaches;
 absl::flat_hash_map<SourceKeyCacheKey, SourceKeyCacheEntry> s_sourceKeyCache;
 absl::flat_hash_map<uint64_t, absl::flat_hash_set<u32>> s_replacementUsers;
 absl::flat_hash_map<StreamingSourceKey, StreamingSource> s_streamingSources;
+struct PartialCopy {
+  GXState::CopyTextureKey key;
+  gfx::TextureHandle handle;
+  uint64_t serial;
+};
+struct PatchedTexture {
+  std::weak_ptr<gfx::TextureRef> base;
+  u32 baseVersion = 0;
+  gfx::TextureHandle handle;
+  uint64_t serial = 0;
+};
+std::vector<PartialCopy> s_partialCopies;
+absl::flat_hash_map<StreamingSourceKey, PatchedTexture> s_patchedTextures;
+uint64_t s_copySerial = 0;
 TextureStats s_stats;
 gfx::LruCache<TextureContentKey, gfx::TextureHandle> s_contentCache{
     {.bytes = texture::ContentCacheBudgetBytes},
@@ -583,6 +598,9 @@ void sweep_object_caches() {
     return s_frameCount > lastUsedFrame && s_frameCount - lastUsedFrame > texture::ObjectCacheIdleFrames;
   };
 
+  absl::erase_if(s_patchedTextures, [&](const auto& entry) {
+    return expired(entry.second.handle->lastSampledFrame);
+  });
   for (auto it = s_textureObjectCaches.begin(); it != s_textureObjectCaches.end();) {
     if (expired(it->second.lastUsedFrame)) {
       const u32 texObjId = it->first;
@@ -738,12 +756,68 @@ gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureK
 
 const TextureStats& texture_stats() noexcept { return s_stats; }
 
+namespace {
+void forget_partial_copy(const void* dest) {
+  if (std::erase_if(s_partialCopies, [dest](const auto& copy) { return copy.key.dest == dest; })) {
+    s_patchedTextures.clear();
+  }
+}
+
+gfx::TextureHandle apply_partial_copies(const GXTexObj_& obj, const gfx::TextureHandle& base) {
+  if (s_partialCopies.empty() || !base || base->isReplacement || obj.mip_count() != 1) {
+    return base;
+  }
+  const auto layout = gfx::readback::format_info(obj.format());
+  if (!layout || !obj.width() || !obj.height()) {
+    return base;
+  }
+  const auto address = reinterpret_cast<uintptr_t>(obj.data);
+  const auto columns = gfx::readback::tiles_x(*layout, obj.width());
+  const auto rows = gfx::readback::tiles_y(*layout, obj.height());
+  PatchedTexture* result = nullptr;
+  for (const auto& copy : s_partialCopies) {
+    const auto& key = copy.key;
+    if (key.format != obj.format() || key.stridePixels != obj.width()) {
+      continue;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(key.dest) - address;
+    const auto tile = offset / layout->tileBytes;
+    if (offset % layout->tileBytes || tile >= columns * rows) {
+      continue;
+    }
+    const u32 x = (tile % columns) * layout->tileWidth;
+    const u32 y = (tile / columns) * layout->tileHeight;
+    if (x + key.width > obj.width() || y + key.height > obj.height()) {
+      continue;
+    }
+    if (!result) {
+      // the content cache can share the original pixels across unrelated addresses
+      result = &s_patchedTextures[streaming_key(obj)];
+      if (result->base.lock() != base || result->baseVersion != base->contentVersion) {
+        *result = {base, base->contentVersion, gfx::new_render_texture(obj.width(), obj.height(), GX_TF_RGBA8,
+                                                                     "GX patched texture")};
+        base->lastSampledFrame = s_frameCount;
+        gfx::queue_texture_blit(base, result->handle);
+      }
+    }
+    if (copy.serial > result->serial) {
+      gfx::queue_texture_blit(copy.handle, result->handle,
+                              {static_cast<int>(x), static_cast<int>(y), static_cast<int>(key.width),
+                               static_cast<int>(key.height)});
+      result->serial = copy.serial;
+    }
+  }
+  return result ? result->handle : base;
+}
+} // namespace
+
 namespace texture {
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept {
   ZoneScoped;
   auto* copy = s_copyCache.pin(key);
   auto& current = g_gxState.copyTextures[key.dest];
   if (current && current.key != key) {
+    forget_partial_copy(key.dest);
     s_copyCache.unpin(current.key);
   }
   if (copy) {
@@ -764,6 +838,11 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
   copy->producedFrame = s_frameCount;
   ++copy->revision;
   current = *copy;
+  if (key.stridePixels) {
+    // keep the most recent write to each destination in fifo order
+    std::erase_if(s_partialCopies, [&](const auto& old) { return old.key.dest == key.dest; });
+    s_partialCopies.push_back({key, copy->handle, ++s_copySerial});
+  }
   update_cache_stats();
   invalidate_bindings();
   return current;
@@ -1088,6 +1167,8 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
 }
 
 void clear_copy_texture_cache() noexcept {
+  s_partialCopies.clear();
+  s_patchedTextures.clear();
   g_gxState.copyTextures.clear();
   s_copyCache.clear();
   update_cache_stats();
@@ -1097,6 +1178,7 @@ void clear_copy_texture_cache() noexcept {
 void clear_static_texture_cache() noexcept { s_pendingCacheClears.fetch_add(1, std::memory_order_release); }
 
 void evict_copy_texture(const void* dest) noexcept {
+  forget_partial_copy(dest);
   g_gxState.copyTextures.erase(dest);
   s_copyCache.erase_if([&](const auto& key) { return key.dest == dest; });
   update_cache_stats();
@@ -1143,10 +1225,10 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
           }
         }
       }
-    } else if (copyRef != nullptr) {
+    } else if (copyRef != nullptr && !copyRef->key.stridePixels) {
       handle = copyRef->handle;
     } else if (obj.has_data()) {
-      handle = texture::resolve_static_texture(obj);
+      handle = apply_partial_copies(obj, texture::resolve_static_texture(obj));
     }
 
     obj.mFormat = resolved_format_for_handle(handle);

@@ -311,14 +311,13 @@ struct GXState {
     u32 width = 0;
     u32 height = 0;
     GXTexFmt format = GX_TF_I4;
+    u32 stridePixels = 0;
 
-    bool operator==(const CopyTextureKey& rhs) const {
-      return dest == rhs.dest && width == rhs.width && height == rhs.height && format == rhs.format;
-    }
+    bool operator==(const CopyTextureKey& rhs) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const CopyTextureKey& key) {
-      return H::combine(std::move(h), key.dest, key.width, key.height, key.format);
+      return H::combine(std::move(h), key.dest, key.width, key.height, key.format, key.stridePixels);
     }
   };
 
