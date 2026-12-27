@@ -1199,6 +1199,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         "\n    out.pos = vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);";
   }
 
+  if constexpr (UseReversedZ) {
+    // rounding a vertex on the near plane can put z one float above w
+    vtxXfrAttrsPre +=
+        "\n    if (out.pos.w > 0.0 && bitcast<u32>(out.pos.z) == bitcast<u32>(out.pos.w) + 1u) {"
+        "\n        out.pos.z = out.pos.w;"
+        "\n    }";
+  }
+
   vtxXfrAttrsPre += fmt::format(
       "\n    let nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
       "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
