@@ -796,9 +796,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
-  // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
-  const auto vertexData = reader.take(totalVtxBytes);
-  gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+  auto vertexData = reader.take(totalVtxBytes);
 
   // Try to merge with previous draw call
   if (canMerge) {
@@ -817,6 +815,40 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     }
     if (lastDraw->indexCount != 0) {
       numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
+    }
+
+    // collect adjacent short strips before writing to the staging buffers. each strip
+    // keeps its own index pattern so winding restarts at the original boundary.
+    static std::array<u8, 4096> batch;
+    const u8 opcode = static_cast<u8>(prim) | static_cast<u8>(fmt);
+    if (vtxSize && totalVtxBytes < batch.size() && reader.remaining() >= 3 &&
+        reader.data()[reader.offset()] == opcode &&
+        gfx::draw_space_available(batch.size(), indexBytes + batch.size() / vtxSize * 3 * sizeof(u16),
+                                  FogRangeLutReserve, 1, 2 * MaxUniformSize)) {
+      auto next = reader;
+      while (next.remaining() >= 3 && next.read<u8>() == opcode) {
+        const u16 count = next.read<u16>();
+        const u32 bytes = count * vtxSize;
+        if (!count || usable_vertex_count(prim, count) != count || bytes > next.remaining() ||
+            totalVtxBytes + bytes > batch.size() || u32(lastDraw->vtxCount) + vtxCount + count > UINT16_MAX) {
+          break;
+        }
+        if (vertexData.data() != batch.data()) {
+          std::memcpy(batch.data(), vertexData.data(), totalVtxBytes);
+        }
+        std::memcpy(batch.data() + totalVtxBytes, next.take(bytes).data(), bytes);
+        if (lastDraw->indexCount != 0) {
+          numIndices += prepare_idx_buffer(idxBuf, prim, static_cast<u16>(lastDraw->vtxCount + vtxCount), count);
+        }
+        vtxCount += count;
+        totalVtxBytes += bytes;
+        vertexData = {batch.data(), totalVtxBytes};
+        reader = next;
+        gfx::detail::increment_merged_draw_count();
+      }
+    }
+    const auto vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 0);
+    if (lastDraw->indexCount != 0) {
       idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
       idxBuf.clear();
     }
@@ -843,6 +875,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
+  const auto vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 

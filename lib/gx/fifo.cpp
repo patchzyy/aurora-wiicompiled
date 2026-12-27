@@ -37,6 +37,7 @@ constexpr uint32_t kPublishBytes = 8 * 1024;
 
 bool sFrameActive = false;
 uint32_t sPendingDraws = 0;
+uint32_t sFrameDrains = 0;
 std::atomic<uint64_t> sPublished{0};
 std::atomic<uint64_t> sProcessed{0};
 // Threads blocked in drain(); the processor only notifies sProcessed while this is non-zero.
@@ -79,9 +80,9 @@ void process_to(uint64_t target) noexcept {
     ProcessResult result{};
     {
       std::lock_guard lock{sBufferMutex};
-      AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferSize,
-                    "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, target, sStreamBase,
-                    sStreamBase + detail::sBufferSize);
+      AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferCapacity,
+                    "FIFO processing range [{}, {}) is outside allocated range [{}, {})", processed, target, sStreamBase,
+                    sStreamBase + detail::sBufferCapacity);
       const auto start = static_cast<uint32_t>(processed - sStreamBase);
       const auto size = static_cast<uint32_t>(target - processed);
       result = process(detail::sBufferData + start, size);
@@ -206,7 +207,10 @@ void init() {
 
 void shutdown() { stop_worker(); }
 
-void begin_frame() noexcept { sFrameActive = true; }
+void begin_frame() noexcept {
+  sFrameDrains = 0;
+  sFrameActive = true;
+}
 
 void end_frame() noexcept {
   sFrameActive = false;
@@ -224,6 +228,7 @@ void write_data_grow(const void* data, uint32_t length) {
     auto* resized = static_cast<uint8_t*>(realloc(detail::sBufferData, newCapacity));
     AURORA_ASSERT(resized != nullptr, "fifo::write_data: failed to allocate {} bytes", newCapacity);
     detail::sBufferData = resized;
+    detail::sBufferCapacity = newCapacity;
   };
   if (sWorkerThread.joinable()) {
     std::lock_guard lock{sBufferMutex};
@@ -233,7 +238,6 @@ void write_data_grow(const void* data, uint32_t length) {
   }
   std::memcpy(detail::sBufferData + detail::sBufferSize, data, length);
   detail::sBufferSize = needed;
-  detail::sBufferCapacity = newCapacity;
 }
 
 void publish() noexcept {
@@ -244,6 +248,13 @@ void publish() noexcept {
   const uint64_t target = sStreamBase + detail::sBufferSize;
   if (target > sPublished.load(std::memory_order_relaxed)) {
     sPendingDraws = 0;
+    // repeated draw barriers leave no work to overlap with the next batch.
+    if (sFrameDrains >= kDrawBatchSize &&
+        sProcessed.load(std::memory_order_acquire) == sPublished.load(std::memory_order_relaxed)) {
+      process_to(target);
+      sPublished.store(target, std::memory_order_release);
+      return;
+    }
     sPublished.store(target, std::memory_order_release);
     if (kProcessingMode == ProcessingMode::Thread) {
       wake_worker();
@@ -323,6 +334,7 @@ void drain() {
   }
 
   ZoneScoped;
+  ++sFrameDrains;
   const uint64_t target = sStreamBase + detail::sBufferSize;
 
   switch (kProcessingMode) {

@@ -1,6 +1,7 @@
 #include "gx_test_common.hpp"
 
 #include "aurora/dl.hpp"
+#include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
 #include "gx/pipeline.hpp"
 #include "gfx/resources.hpp"
@@ -16,6 +17,8 @@ extern uint32_t g_testDrawCount;
 namespace testing {
 extern std::vector<uint8_t> storageData;
 extern std::vector<uint8_t> mergedIndices;
+extern std::vector<uint8_t> mergedVertices;
+extern unsigned vertexUploads;
 extern bool mergeDraws;
 extern uint64_t guestGeneration;
 extern size_t generationSpan;
@@ -416,6 +419,7 @@ TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
   ASSERT_LE(first + 6, indices.size());
   EXPECT_EQ(indices[first + 3], 2u);
   stub::mergedIndices.clear();
+  stub::mergedVertices.clear();
   stub::mergeDraws = true;
   draw.clear();
   draw_cmd(draw, op(GX_TRIANGLEFAN, GX_VTXFMT0), 4, {4, 5, 6, 7});
@@ -426,6 +430,36 @@ TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
   EXPECT_EQ(last.indexCount, expected.size());
   EXPECT_EQ(last.idxRange.offset, 0u);
   EXPECT_EQ(last.idxRange.size, sizeof(expected));
+  ASSERT_EQ(stub::mergedIndices.size(), sizeof(expected));
+  EXPECT_EQ(std::memcmp(stub::mergedIndices.data(), expected.data(), sizeof(expected)), 0);
+}
+
+TEST_F(GXFifoTest, ShortStripBatchStopsAtDrawDoneAndRestartsWinding) {
+  namespace stub = aurora::gfx::testing;
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  std::vector<u8> draw;
+  const u8 strip = op(GX_TRIANGLESTRIP, GX_VTXFMT0);
+  draw_cmd(draw, strip, 3, {0, 1, 2});
+  decode_fifo(draw);
+  draw.clear();
+  draw_cmd(draw, strip, 4, {3, 4, 5, 6});
+  draw_cmd(draw, strip, 3, {7, 8, 9});
+  draw_cmd(draw, strip, 4, {10, 11, 12, 13});
+  draw.insert(draw.end(), {GX_LOAD_BP_REG, GX_BP_REG_DRAWDONE, 0, 0, 2});
+  const auto end = draw.size();
+  draw_cmd(draw, strip, 3, {14, 15, 16});
+  stub::mergedIndices.clear();
+  stub::mergedVertices.clear();
+  stub::vertexUploads = 0;
+  stub::mergeDraws = true;
+  const auto result = aurora::gx::fifo::process(draw.data(), static_cast<u32>(draw.size()));
+  stub::mergeDraws = false;
+  EXPECT_TRUE(result.drawDone);
+  EXPECT_EQ(result.bytesProcessed, end);
+  EXPECT_EQ(stub::vertexUploads, 1u);
+  EXPECT_EQ(stub::mergedVertices, (std::vector<u8>{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}));
+  const std::array<u16, 18> expected{0, 1, 2, 3, 4, 5, 5, 4, 6, 7, 8, 9, 10, 11, 12, 12, 11, 13};
+  EXPECT_EQ(aurora::gfx::g_testLastDraw.vtxCount, 14u);
   ASSERT_EQ(stub::mergedIndices.size(), sizeof(expected));
   EXPECT_EQ(std::memcmp(stub::mergedIndices.data(), expected.data(), sizeof(expected)), 0);
 }

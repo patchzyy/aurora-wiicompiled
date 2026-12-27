@@ -173,7 +173,6 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 
 // --- Buffer push stubs ---
 namespace aurora::gfx {
-Range push_verts(const uint8_t* data, size_t length, size_t alignment) { return {}; }
 bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
                           size_t uniformBytes) noexcept {
   return true;
@@ -182,6 +181,8 @@ namespace testing {
 std::vector<uint8_t> uniformData;
 std::vector<uint8_t> storageData;
 std::vector<uint8_t> mergedIndices;
+std::vector<uint8_t> mergedVertices;
+unsigned vertexUploads = 0;
 bool mergeDraws = false;
 uint64_t guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
 size_t generationSpan = 0;
@@ -192,6 +193,11 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
     target.insert(target.end(), data, data + length);
   }
   return {offset, static_cast<uint32_t>(length)};
+}
+Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
+  if (!testing::mergeDraws) return {};
+  ++testing::vertexUploads;
+  return push_test_data(testing::mergedVertices, data, length);
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }
