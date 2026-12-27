@@ -2,6 +2,7 @@
 
 #include "readback_test_util.hpp"
 
+#include "gfx/depth_peek.hpp"
 #include "gfx/frame.hpp"
 #include "gfx/frame_packet.hpp"
 #include "gfx/readback/copy_layout.hpp"
@@ -367,6 +368,31 @@ protected:
 
   static inline bool s_ready = false;
 };
+
+TEST_F(ReadbackGpuTest, PeekZCapturesTheSceneBeforeDisplayCopyClearsDepth) {
+  constexpr u32 sceneDepth = 0x3456bc;
+  gfx::depth_peek::testing::reset();
+  run_frame([] {
+    GXSetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GXSetCopyClear({}, sceneDepth);
+  });
+  u32 z = 0;
+  run_frame([&] {
+    GXPeekZ(100, 100, &z);
+    GXSetCopyClear({}, 0xffffff);
+    GXSetDispCopySrc(0, 0, EfbWidth, EfbHeight);
+    GXSetDispCopyDst(EfbWidth, EfbHeight);
+    GXCopyDisp(nullptr, GX_TRUE);
+  });
+  gfx::depth_peek::after_submit();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (!gfx::depth_peek::read_latest(100, 100, z) && std::chrono::steady_clock::now() < deadline) {
+    webgpu::g_instance.ProcessEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_TRUE(gfx::depth_peek::read_latest(100, 100, z));
+  EXPECT_NEAR(static_cast<double>(z), static_cast<double>(expected_z24(sceneDepth)), 1.0);
+}
 
 TEST_F(ReadbackGpuTest, CaptureObservesItsCommandStreamPosition) {
   // A stream keeps only its newest capture, so captures before and after "draw B" use separate streams.

@@ -1609,6 +1609,25 @@ TEST_F(GXFifoTest, VtxState_NormalAliasesRetainMetadataAndNbt3Bit) {
   EXPECT_EQ(g_gxState.vtxFmts[0].attrs[GX_VA_NRM].cnt, GX_NRM_NBT3);
 }
 
+TEST_F(GXFifoTest, VtxState_NormalIndex3AloneKeepsTheNextCommandAligned) {
+  const std::array<s8, 9> normals{64, 0, 0, 0, 64, 0, 0, 0, 64};
+  GXSetArray(GX_VA_NRM, normals.data(), sizeof(normals), 3);
+  const u8 list[]{
+      0x08, 0x50, 0x00, 0x00, 0x1a, 0x00, // direct position and indexed normal
+      0x08, 0x60, 0x00, 0x00, 0x00, 0x00,
+      0x08, 0x70, 0x80, 0x00, 0x04, 0x01, // xyz u8, normal s8, index3 without nbt
+      GX_TRIANGLES, 0, 3,
+      0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 2,
+      GX_LOAD_BP_REG, 0x41, 0x12, 0x34, 0x56,
+  };
+  const auto before = aurora::gfx::g_testDrawCount;
+  GXCallDisplayList(list, sizeof(list));
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(g_gxState.vtxFmts[0].attrs[GX_VA_NRM].cnt, GX_NRM_XYZ);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, before + 1);
+  EXPECT_EQ(g_gxState.bpRegCache[0x41], 0x41123456u);
+}
+
 TEST_F(GXFifoTest, VtxState_InvalidUnmaskedVatArgumentsStillUseSetterMasks) {
   GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XY, GX_S8, 0);
   __GXSetDirtyState();
@@ -3440,7 +3459,8 @@ TEST_F(GXFifoTest, TexCoordGen_Identity) {
 // --- GXSetChanAmbColor / GXSetChanMatColor (XF 0x100A-0x100D) ---
 
 TEST_F(GXFifoTest, ChanAmbColor_Color0) {
-  GXColor amb = {64, 128, 192, 255};
+  GXSetChanAmbColor(GX_ALPHA0, {0, 0, 0, 255});
+  GXColor amb = {64, 128, 192, 0};
   GXSetChanAmbColor(GX_COLOR0, amb);
   auto bytes = capture_fifo();
 
@@ -3455,8 +3475,9 @@ TEST_F(GXFifoTest, ChanAmbColor_Color0) {
 }
 
 TEST_F(GXFifoTest, ChanMatColor_Color0) {
-  GXColor mat = {255, 0, 128, 64};
+  GXColor mat = {255, 0, 128, 0};
   GXSetChanMatColor(GX_COLOR0, mat);
+  GXSetChanMatColor(GX_ALPHA0, {0, 0, 0, 64});
   auto bytes = capture_fifo();
 
   reset_gx_state();
@@ -3470,8 +3491,9 @@ TEST_F(GXFifoTest, ChanMatColor_Color0) {
 }
 
 TEST_F(GXFifoTest, ChanAmbColor_Color1) {
-  GXColor amb = {10, 20, 30, 40};
+  GXColor amb = {10, 20, 30, 0};
   GXSetChanAmbColor(GX_COLOR1, amb);
+  GXSetChanAmbColor(GX_ALPHA1, {0, 0, 0, 40});
   auto bytes = capture_fifo();
 
   reset_gx_state();
@@ -3485,7 +3507,8 @@ TEST_F(GXFifoTest, ChanAmbColor_Color1) {
 }
 
 TEST_F(GXFifoTest, ChanMatColor_Color1) {
-  GXColor mat = {100, 150, 200, 250};
+  GXSetChanMatColor(GX_ALPHA1, {0, 0, 0, 250});
+  GXColor mat = {100, 150, 200, 0};
   GXSetChanMatColor(GX_COLOR1, mat);
   auto bytes = capture_fifo();
 
@@ -3500,10 +3523,10 @@ TEST_F(GXFifoTest, ChanMatColor_Color1) {
 }
 
 TEST_F(GXFifoTest, ChanAmbColor_Color0A0_Compound) {
-  // GX_COLOR0A0 should write to both COLOR0 and ALPHA0 XF registers
   GXColor amb = {80, 160, 240, 128};
   GXSetChanAmbColor(GX_COLOR0A0, amb);
   auto bytes = capture_fifo();
+  ASSERT_EQ(bytes.size(), 9u);
 
   reset_gx_state();
   decode_fifo(bytes);
@@ -3523,6 +3546,7 @@ TEST_F(GXFifoTest, ChanMatColor_Color1A1_Compound) {
   GXColor mat = {32, 64, 96, 128};
   GXSetChanMatColor(GX_COLOR1A1, mat);
   auto bytes = capture_fifo();
+  ASSERT_EQ(bytes.size(), 9u);
 
   reset_gx_state();
   decode_fifo(bytes);
@@ -3959,6 +3983,22 @@ TEST_F(GXFifoTest, TexCoordScale_Isolation) {
 }
 
 // ============================================================================
+TEST_F(GXFifoTest, CopyClampUpdatesDisplayAndTextureCopiesIndependentlyOfGamma) {
+  GXSetDispCopyGamma(GX_GM_2_2);
+  for (u32 bits : {3u, 1u, 2u, 0u}) {
+    GXSetCopyClamp(static_cast<GXFBClamp>(bits));
+    EXPECT_EQ(__gx->cpTex & 3u, bits);
+    GXCopyDisp(nullptr, GX_FALSE);
+    const auto bytes = capture_fifo();
+    ASSERT_GE(bytes.size(), 5u);
+    EXPECT_EQ(bytes[bytes.size() - 4], 0x52);
+    const u32 control = (bytes[bytes.size() - 2] << 8) | bytes.back();
+    EXPECT_EQ(control & 3u, bits);
+    EXPECT_EQ((control >> 7) & 3u, GX_GM_2_2);
+    EXPECT_NE(control & (1u << 14), 0u);
+  }
+}
+
 // GX copy scaling uses a quantized 9-bit reciprocal, rather than height * scale.
 TEST_F(GXFifoTest, GetNumXfbLines_QuantizesAndClamps) {
   EXPECT_EQ(GXGetNumXfbLines(480, 1.0f), 480);

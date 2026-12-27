@@ -169,55 +169,20 @@ void GXLoadLightObjImm(GXLightObj* light_, GXLightID id) {
   GX_WRITE_F32(light->nz);
 }
 
-void GXSetChanAmbColor(GXChannelID id, GXColor color) {
-  if (id == GX_COLOR0A0) {
-    GXSetChanAmbColor(GX_COLOR0, color);
-    GXSetChanAmbColor(GX_ALPHA0, color);
-    return;
-  } else if (id == GX_COLOR1A1) {
-    GXSetChanAmbColor(GX_COLOR1, color);
-    GXSetChanAmbColor(GX_ALPHA1, color);
-    return;
-  }
-  CHECK(id >= GX_COLOR0 && id <= GX_ALPHA1, "bad channel {}", static_cast<int>(id));
-
-  // XF ambient color registers: 0x100A (chan 0), 0x100B (chan 1)
-  u32 packed = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
-               (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
-  if (id == GX_COLOR0 || id == GX_ALPHA0) {
-    __gx->ambColor[0] = packed;
-    GX_WRITE_XF_REG(0xA, packed);
-  } else {
-    __gx->ambColor[1] = packed;
-    GX_WRITE_XF_REG(0xB, packed);
-  }
+static void set_chan_color(GXChannelID id, GXColor color, u32* colors, u32 reg) {
+  CHECK(id >= GX_COLOR0 && id <= GX_COLOR1A1, "bad channel {}", static_cast<int>(id));
+  const u32 index = static_cast<u32>(id) & 1u;
+  const u32 rgba = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
+                   (static_cast<u32>(color.b) << 8) | color.a;
+  const u32 mask = id <= GX_COLOR1 ? 0xffffff00u : id <= GX_ALPHA1 ? 0xffu : 0xffffffffu;
+  colors[index] = (colors[index] & ~mask) | (rgba & mask);
+  GX_WRITE_XF_REG(reg + index, colors[index]);
   __gx->bpSent = 0;
 }
 
-void GXSetChanMatColor(GXChannelID id, GXColor color) {
-  if (id == GX_COLOR0A0) {
-    GXSetChanMatColor(GX_COLOR0, color);
-    GXSetChanMatColor(GX_ALPHA0, color);
-    return;
-  } else if (id == GX_COLOR1A1) {
-    GXSetChanMatColor(GX_COLOR1, color);
-    GXSetChanMatColor(GX_ALPHA1, color);
-    return;
-  }
-  CHECK(id >= GX_COLOR0 && id <= GX_ALPHA1, "bad channel {}", static_cast<int>(id));
+void GXSetChanAmbColor(GXChannelID id, GXColor color) { set_chan_color(id, color, __gx->ambColor, 0xA); }
 
-  // XF material color registers: 0x100C (chan 0), 0x100D (chan 1)
-  u32 packed = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
-               (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
-  if (id == GX_COLOR0 || id == GX_ALPHA0) {
-    __gx->matColor[0] = packed;
-    GX_WRITE_XF_REG(0xC, packed);
-  } else {
-    __gx->matColor[1] = packed;
-    GX_WRITE_XF_REG(0xD, packed);
-  }
-  __gx->bpSent = 0;
-}
+void GXSetChanMatColor(GXChannelID id, GXColor color) { set_chan_color(id, color, __gx->matColor, 0xC); }
 
 void GXSetNumChans(u8 num) {
   SET_REG_FIELD(0, __gx->genMode, 3, 4, num);

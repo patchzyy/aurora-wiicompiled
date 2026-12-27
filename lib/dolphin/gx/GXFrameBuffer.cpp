@@ -151,6 +151,7 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
+                             .captureDepthSnapshot = true,
                          });
   g_gxState.displayCopyProduced = true;
 }
@@ -330,8 +331,8 @@ void GXSetDispCopyFrame2Field(u32 mode) {
 }
 
 void GXSetCopyClamp(GXFBClamp clamp) {
-	SET_REG_FIELD(0, __gx->cpTex, 1, 0, (clamp & GX_CLAMP_TOP) != 0);
-	SET_REG_FIELD(0, __gx->cpTex, 1, 1, (clamp & GX_CLAMP_BOTTOM) != 0);
+  SET_REG_FIELD(0, __gx->cpDisp, 2, 0, clamp);
+  SET_REG_FIELD(0, __gx->cpTex, 2, 0, clamp);
 }
 
 u32 GXSetDispCopyYScale(f32 vscale) {

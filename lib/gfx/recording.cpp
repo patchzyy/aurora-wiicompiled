@@ -48,6 +48,7 @@ struct FrameRecorder {
   uint32_t currentRenderPass = UINT32_MAX;
   uint32_t drawCallCount = 0;
   uint32_t mergedDrawCallCount = 0;
+  bool hasDepthSnapshotPass = false;
   bool inOffscreen = false;
   std::optional<RenderPass> suspendedEfbPass;
   Viewport suspendedEfbViewport;
@@ -580,6 +581,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_passSnapshotPools[frameSlot].used = 0;
   g_recorder.drawCallCount = 0;
   g_recorder.mergedDrawCallCount = 0;
+  g_recorder.hasDepthSnapshotPass = false;
   g_recorder.suspendedEfbPass.reset();
 
   current_render_passes().emplace_back();
@@ -842,6 +844,9 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.requireReadyPipelines |= options.persistent;
+  // sample the displayed scene before the copy's clear starts the next pass
+  prevPass.captureDepthSnapshot = options.captureDepthSnapshot && prevPass.msaaSamples == 1;
+  g_recorder.hasDepthSnapshotPass |= prevPass.captureDepthSnapshot;
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;
@@ -1254,7 +1259,8 @@ void finish() {
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
     std::ranges::fill(map_uniform(gx::MaxUniformSize).first, uint8_t{0});
-    frame.renderPasses[g_recorder.currentRenderPass].captureDepthSnapshot = true;
+    auto& lastPass = frame.renderPasses[g_recorder.currentRenderPass];
+    lastPass.captureDepthSnapshot = !g_recorder.hasDepthSnapshotPass && lastPass.msaaSamples == 1;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
   }
