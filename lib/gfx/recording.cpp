@@ -1258,7 +1258,6 @@ void finish() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
-    std::ranges::fill(map_uniform(gx::MaxUniformSize).first, uint8_t{0});
     auto& lastPass = frame.renderPasses[g_recorder.currentRenderPass];
     lastPass.captureDepthSnapshot = !g_recorder.hasDepthSnapshotPass && lastPass.msaaSamples == 1;
     enqueue_pass(frame, g_recorder.currentRenderPass);

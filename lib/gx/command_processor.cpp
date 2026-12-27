@@ -337,7 +337,7 @@ bool prepare_draw_staging(size_t vertBytes, size_t indexBytes) noexcept {
       spare += capacity - array.size;
     }
   }
-  // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
+  // leave room for a late resolve after the last draw.
   const auto fits = [&](size_t bytes) {
     return gfx::draw_space_available(vertBytes, indexBytes, bytes, count + 1, 2 * MaxUniformSize);
   };

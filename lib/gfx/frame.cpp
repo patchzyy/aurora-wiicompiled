@@ -571,8 +571,9 @@ void initialize() {
     out = g_device.CreateBuffer(&descriptor);
   };
 
-  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
-               "Shared Uniform Buffer");
+  // dynamic bindings span the maximum block even when the final draw uses fewer bytes.
+  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+               UniformBufferSize + gx::MaxUniformSize, "Shared Uniform Buffer");
   createBuffer(g_resources.vertexBuffer,
                wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
                "Shared Vertex Buffer");

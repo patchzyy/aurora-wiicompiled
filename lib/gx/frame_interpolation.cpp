@@ -4,6 +4,7 @@
 #include "aurora/aurora.h"
 #include "aurora/gfx.h"
 #include "../gfx/recording.hpp"
+#include "../gfx/resources.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
 // out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
@@ -2030,11 +2031,10 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
       (uniformLayout.indexedMatrices && s_previousFrameHasIndexedMatrices);
   // A frame already split by a submitted prefix duplicates its slots instead of
   // replaying, so staging copies for the resumed suffix would only waste space.
-  // Interpolated copies multiply uniform usage; past the staging budget the draw just presents uninterpolated.
-  constexpr size_t UniformReserve = 2u << 20;
+  // optional samples must leave a full frame's budget for subsequent draws and resolves.
   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
   if (frame_interpolation_replay_safe() && stageInterpolation &&
-      gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
+      gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, gfx::BaseUniformBudget)) {
     // One block for all samples: the replay finds sample k at k strides past the first.
     const auto uniformSize = static_cast<uint32_t>(uniformLayout.uniformSize);
     const uint32_t stride = gfx::align_uniform(uniformSize);

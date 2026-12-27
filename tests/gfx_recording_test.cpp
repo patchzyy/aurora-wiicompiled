@@ -63,7 +63,6 @@ protected:
   }
 
   void begin_frame() {
-    // Every finished frame writes uniforms.
     frame.uniforms.chunks = {staging_chunk(uniformMemory)};
     detail::begin_recording(frame, 0);
   }
@@ -162,6 +161,23 @@ TEST_F(GfxRecordingTest, MappedUniformsNeverStraddleChunks) {
   EXPECT_TRUE(uniform_space_available(512, 1, detail::StagingChunkSize - 512));
   EXPECT_FALSE(uniform_space_available(512, 1, detail::StagingChunkSize - 256));
   frame.uniforms.size = 0;
+}
+
+TEST_F(GfxRecordingTest, FinishWithFullUniformStaging) {
+  frame.uniforms.size = frame.uniforms.capacity;
+  EXPECT_FALSE(uniform_space_available(256, 1, 0));
+  finish();
+  EXPECT_EQ(frame.uniforms.size, frame.uniforms.capacity);
+  EXPECT_FALSE(frame.ops.empty());
+}
+
+TEST_F(GfxRecordingTest, LastInterpolationBlockLeavesSpaceForBaseDraws) {
+  frame.uniforms.size = UniformBufferSize - BaseUniformBudget - 5 * 1024;
+  EXPECT_TRUE(uniform_space_available(1024, 5, BaseUniformBudget));
+  EXPECT_FALSE(uniform_space_available(1025, 5, BaseUniformBudget));
+  frame.uniforms.size += 5 * 1024;
+  EXPECT_FALSE(uniform_space_available(256, 1, BaseUniformBudget));
+  EXPECT_TRUE(draw_space_available(0, 0, 0, 0, 7680));
 }
 
 TEST_F(GfxRecordingTest, CreateRestoreReturnsToEfb) {
