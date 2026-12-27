@@ -76,6 +76,13 @@ enum DirtyFlag : u8 {
   DirtyAll = DirtyPipeline | DirtyTextures | DirtyUniform | DirtyImmediates,
 };
 
+struct InterpolatedVertices {
+  u32 base = UINT32_MAX;
+  u32 normalBytes = 0;
+  u32 normalOffset() const { return (2 * normalBytes + 3) & ~3u; }
+  u32 stride() const { return (normalOffset() + normalBytes + 3) & ~3u; }
+};
+
 struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;

@@ -13,10 +13,11 @@ struct DrawData {
   gfx::Range uniformRange;
   // First interpolated copy of the uniform block; slot k follows at k aligned block sizes.
   uint32_t interpUniformBase = UINT32_MAX;
+  InterpolatedVertices interpVertices;
   DrawImmediateData immediateData;
-  uint32_t vtxCount;
+  uint16_t vtxCount;
+  uint16_t instanceCount;
   uint32_t indexCount;
-  uint32_t instanceCount;
   uint32_t dstAlpha;
 };
 

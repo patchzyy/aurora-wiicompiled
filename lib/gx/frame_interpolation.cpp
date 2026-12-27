@@ -198,6 +198,16 @@ struct PendingUniformInterpolation {
   bool indexedMatrices = false;
 };
 
+// cpu-skinned meshes keep the same indices and rewrite the indexed arrays.
+struct VertexSnapshot {
+  std::vector<uint8_t> bytes;
+  InterpolatedVertices replay;
+  u32 positionStart;
+  u32 normalStart;
+};
+std::unordered_map<HashType, VertexSnapshot> s_previousVertices, s_currentVertices;
+size_t s_snapshotBytes = 0;
+
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
 std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
@@ -241,6 +251,7 @@ void retire_frame_transforms() noexcept {
                   [](const FrameTransformEntry& entry) noexcept {
                     return static_cast<bool>(entry.transform.indexedMatrices);
                   });
+  s_previousVertices.swap(s_currentVertices);
   s_previousFrameTransforms.swap(s_currentFrameTransforms);
   recycle_transform_entries(s_currentFrameTransforms);
 }
@@ -269,6 +280,7 @@ uint32_t s_previousInterpolationFps = 0;
 
 // Adaptive slot count: the target moves at most one step per pacing window, while
 // s_activeInterpolationSamples is latched per frame and must not move mid-frame.
+std::atomic_uint32_t s_sourceFps{60};
 std::atomic_uint32_t s_interpolationSampleTarget{0};
 std::atomic_uint32_t s_activeInterpolationSamples{0};
 
@@ -289,7 +301,9 @@ uint32_t maximum_interpolation_samples() noexcept {
   if (targetFps == 0) {
     return 0;
   }
-  return std::min(targetFps / 60 - 1, MaxInterpolatedFrames);
+  const uint32_t source = s_sourceFps.load(std::memory_order_acquire);
+  const uint32_t images = (targetFps + source / 2) / source;
+  return images > 1 ? std::min(images - 1, MaxInterpolatedFrames) : 0;
 }
 
 constexpr float kMinimumScale = 1.0e-5f;
@@ -957,8 +971,7 @@ void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
   }
   detail::g_frameInterpolationFps.store(targetFps, std::memory_order_release);
   // Start at the configured quality; the controller only ever backs off from here.
-  s_interpolationSampleTarget.store(targetFps == 0 ? 0u : std::min(targetFps / 60 - 1, MaxInterpolatedFrames),
-                                    std::memory_order_release);
+  s_interpolationSampleTarget.store(maximum_interpolation_samples(), std::memory_order_release);
   s_dropInterpolationAtSeal.store(false, std::memory_order_release);
   s_pacingWindowFrames.store(0, std::memory_order_release);
   s_pacingWindowMisses.store(0, std::memory_order_release);
@@ -970,7 +983,17 @@ void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
   s_diagLateSealDrops.store(0, std::memory_order_relaxed);
 }
 
-void report_producer_paced(bool paced) noexcept {
+void report_producer_paced(bool paced, uint64_t intervalNanos) noexcept {
+  // the schedule describes a logical frame, which can span multiple retraces.
+  // start a new budget on a cadence change. already staged draws keep their slot count.
+  const auto source = intervalNanos ? static_cast<uint32_t>((1'000'000'000ull + intervalNanos / 2) / intervalNanos) : 60u;
+  if (source && source != s_sourceFps.load(std::memory_order_relaxed)) {
+    s_sourceFps.store(source, std::memory_order_release);
+    s_interpolationSampleTarget.store(maximum_interpolation_samples(), std::memory_order_release);
+    s_pacingWindowFrames.store(0, std::memory_order_release);
+    s_pacingWindowMisses.store(0, std::memory_order_release);
+    Log.info("interpolation source changed to {} fps", source);
+  }
   const uint32_t maximumSamples = maximum_interpolation_samples();
   if (maximumSamples == 0) {
     s_dropInterpolationAtSeal.store(false, std::memory_order_release);
@@ -1016,9 +1039,12 @@ void report_producer_paced(bool paced) noexcept {
 }
 
 void begin_frame_interpolation() noexcept {
+  s_currentVertices.clear();
+  s_snapshotBytes = 0;
   const uint32_t targetFps = frame_interpolation_fps();
   if (targetFps != s_previousInterpolationFps) {
     recycle_transform_entries(s_previousFrameTransforms);
+    s_previousVertices.clear();
     s_previousInterpolationFps = targetFps;
   }
   // The presenter drops every slot on a display no faster than the native frame rate, so such
@@ -1836,6 +1862,81 @@ void mark_frame_interpolation_replay_unsafe() noexcept {
 
 bool frame_interpolation_replay_safe() noexcept {
   return s_frameInterpolationReplaySafe.load(std::memory_order_acquire);
+}
+
+InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept {
+  const u32 samples = s_activeInterpolationSamples.load(std::memory_order_relaxed);
+  if (!samples || s_currentFrameTransforms.empty() || !frame_interpolation_replay_safe()) return {};
+  const auto& state = g_gxState;
+  const auto& pos = state.arrays[GX_VA_POS];
+  const auto& nrm = state.arrays[GX_VA_NRM];
+  const auto& attrs = state.vtxFmts[fmt].attrs;
+  const auto indexed = [&](GXAttr attr) {
+    return state.vtxDesc[attr] == GX_INDEX8 || state.vtxDesc[attr] == GX_INDEX16;
+  };
+  if (!indexed(GX_VA_POS) || !indexed(GX_VA_NRM) || !pos.data || !nrm.data ||
+      attrs[GX_VA_POS].cnt != GX_POS_XYZ || attrs[GX_VA_POS].type != GX_S16 || pos.stride != 6 ||
+      attrs[GX_VA_NRM].cnt != GX_NRM_XYZ || attrs[GX_VA_NRM].type != GX_S8 || nrm.stride != 3 ||
+      !pos.size || pos.size > 6 * 65536 || pos.size % 6 || nrm.size != pos.size / 2) return {};
+
+  const std::array<uintptr_t, 4> key{reinterpret_cast<uintptr_t>(pos.data), reinterpret_cast<uintptr_t>(nrm.data),
+                                    pos.size, uintptr_t(attrs[GX_VA_POS].frac) * 2 + pos.le};
+  const HashType id = xxh3_hash_s(key.data(), sizeof(key));
+  const auto& identity = s_currentFrameTransforms.back().identity;
+  const auto match = s_previousTransformIndices.find(identity.combined);
+  const bool sameMesh = match != s_previousTransformIndices.end() && !match->second.empty();
+  const auto found = s_currentVertices.find(id);
+  if (found != s_currentVertices.end()) {
+    const auto& cached = found->second;
+    if (cached.positionStart == pos.cachedRange.offset && cached.normalStart == nrm.cachedRange.offset) {
+      return sameMesh ? cached.replay : InterpolatedVertices{};
+    }
+    // a scratch array reused for another draw has no unique previous pose.
+    return {};
+  }
+
+  constexpr size_t budget = 2u << 20;
+  const u32 size = pos.size + nrm.size;
+  if (s_snapshotBytes + size > budget) return {};
+  s_snapshotBytes += size;
+  auto& current = s_currentVertices[id];
+  current.positionStart = pos.cachedRange.offset;
+  current.normalStart = nrm.cachedRange.offset;
+  current.bytes.resize(size);
+  auto* dst = current.bytes.data();
+  std::memcpy(dst, pos.data, pos.size);
+  std::memcpy(dst + pos.size, nrm.data, nrm.size);
+  const auto previous = s_previousVertices.find(id);
+  if (!sameMesh || previous == s_previousVertices.end() || previous->second.bytes.size() != size ||
+      previous->second.bytes == current.bytes) return {};
+
+  const InterpolatedVertices layout{0, nrm.size};
+  const u32 normalOffset = layout.normalOffset();
+  const u32 stride = layout.stride();
+  if (!gfx::draw_space_available(0, 0, stride * samples + budget, 1, 0)) return {};
+  const auto* src = previous->second.bytes.data();
+  static std::vector<uint8_t> output;
+  output.resize(stride * samples);
+  const auto read = [le = pos.le](const uint8_t* p) {
+    return static_cast<int16_t>((p[le] << 8) | p[!le]);
+  };
+  for (u32 slot = 0; slot < samples; ++slot) {
+    auto* out = output.data() + slot * stride;
+    const float t = float(slot + 1) / float(samples + 1);
+    auto blend = [t](int a, int b) { return static_cast<int>(std::nearbyint(a + (b - a) * t)); };
+    for (u32 i = 0; i < pos.size; i += 2) {
+      const auto v = static_cast<uint16_t>(blend(read(src + i), read(dst + i)));
+      out[i + pos.le] = static_cast<uint8_t>(v >> 8);
+      out[i + !pos.le] = static_cast<uint8_t>(v);
+    }
+    for (u32 i = 0; i < nrm.size; ++i) {
+      out[normalOffset + i] = static_cast<uint8_t>(
+          blend(static_cast<int8_t>(src[pos.size + i]), static_cast<int8_t>(dst[pos.size + i])));
+    }
+  }
+  const auto range = gfx::push_storage(output.data(), output.size());
+  if (range.size) current.replay = {range.offset, nrm.size};
+  return current.replay;
 }
 
 void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {

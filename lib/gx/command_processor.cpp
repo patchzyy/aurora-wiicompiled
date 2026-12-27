@@ -19,6 +19,7 @@
 #include <tracy/Tracy.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <numeric>
@@ -162,23 +163,36 @@ void resolve_staged_array(AttrArray& array) noexcept {
     return;
   }
   const auto it = sStagedArrays.find(array.data);
-  if (it == sStagedArrays.end() || array.size > it->second.size) {
+  if (it == sStagedArrays.end()) {
     return;
   }
-  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, it->second.size);
-  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != it->second.generation) {
+  auto& staged = it->second;
+  // sample the longer range first so a racing prefix write cannot validate stale data.
+  const bool growing = array.size > staged.size;
+  const auto nextGeneration = growing ? gfx::presentation::guest_write_generation(array.data, array.size)
+                                      : staged.generation;
+  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, staged.size);
+  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != staged.generation) {
     sStagedArrays.erase(it);
     return;
   }
-  array.cachedRange = it->second.range;
+  if (growing) {
+    if (nextGeneration == AURORA_GUEST_WRITE_UNTRACKED ||
+        !gfx::extend_storage_array(staged.range, staged.size, static_cast<const u8*>(array.data), array.size)) {
+      return;
+    }
+    staged.size = array.size;
+    staged.generation = nextGeneration;
+  }
+  array.cachedRange = {staged.range.offset, staged.size};
 }
 
-void stage_array(AttrArray& array) noexcept {
-  // Read the generation before copying, so a write racing the copy restages next time.
+void stage_array(AttrArray& array, u32 capacity) noexcept {
   const uint64_t generation = gfx::presentation::guest_write_generation(array.data, array.size);
-  array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
-  if (generation != AURORA_GUEST_WRITE_UNTRACKED && array.cachedRange.size != 0) {
-    sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, array.cachedRange});
+  const auto range = gfx::push_storage_array(static_cast<const u8*>(array.data), array.size, capacity);
+  array.cachedRange = {range.offset, std::min(range.size, array.size)};
+  if (generation != AURORA_GUEST_WRITE_UNTRACKED && range.size != 0) {
+    sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, range});
   }
 }
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
@@ -295,9 +309,15 @@ constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
 
 // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
 // large draws and renders incomplete, instead of aborting the process.
-bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
+bool prepare_draw_staging(size_t vertBytes, size_t indexBytes) noexcept {
   size_t storageBytes = FogRangeLutReserve;
-  size_t storageAllocations = 1;
+  struct Upload {
+    AttrArray* array;
+    u32 capacity;
+  };
+  Upload uploads[GX_VA_TEX7 - GX_VA_POS + 1];
+  size_t count = 0;
+  size_t spare = 0;
   auto& state = g_gxState;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
@@ -307,12 +327,27 @@ bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
     auto& array = state.arrays[i];
     resolve_staged_array(array);
     if (array.cachedRange.size == 0) {
+      // successive lists often reference longer prefixes of the same array.
+      // limit spare space so a large array cannot take the rest of the frame.
+      constexpr u32 maxSpare = 64 * 1024;
+      const bool growing = array.size <= gfx::StorageBufferSize && sStagedArrays.contains(array.data);
+      const u32 capacity = growing ? std::min(std::bit_ceil(array.size), array.size + maxSpare) : array.size;
+      uploads[count++] = {&array, capacity};
       storageBytes += array.size;
-      ++storageAllocations;
+      spare += capacity - array.size;
     }
   }
   // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
-  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize)) {
+  const auto fits = [&](size_t bytes) {
+    return gfx::draw_space_available(vertBytes, indexBytes, bytes, count + 1, 2 * MaxUniformSize);
+  };
+  const bool reserve = fits(storageBytes + spare);
+  if (reserve || (spare && fits(storageBytes))) {
+    for (size_t i = 0; i < count; ++i) {
+      auto& [array, capacity] = uploads[i];
+      if (i) resolve_staged_array(*array);
+      if (!array->cachedRange.size) stage_array(*array, reserve ? capacity : array->size);
+    }
     return true;
   }
   static u64 sSkippedDraws = 0;
@@ -557,12 +592,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
       continue;
     }
-    auto& array = state.arrays[i];
-    resolve_staged_array(array);
-    if (array.cachedRange.size == 0) {
-      stage_array(array);
-    }
-    immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
+    immediates.arrayStart[i - GX_VA_POS] = state.arrays[i].cachedRange.offset;
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
@@ -670,7 +700,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
   state.dirty &= ~DirtyImmediates;
 
-  uint32_t instanceCount = 1;
+  uint16_t instanceCount = 1;
   if (prim == GX_LINES) {
     instanceCount = vtxCount / 2;
   } else if (prim == GX_LINESTRIP) {
@@ -686,10 +716,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       .idxRange = idxRange,
       .uniformRange = cache.uniformRange,
       .interpUniformBase = cache.interpUniformBase,
+      .interpVertices = interpolate && cache.interpRecorded && !indexedMatrices
+                            ? record_interpolated_vertices(fmt)
+                            : InterpolatedVertices{},
       .immediateData = immediates,
       .vtxCount = vtxCount,
-      .indexCount = numIndices,
       .instanceCount = instanceCount,
+      .indexCount = numIndices,
       .dstAlpha = state.dstAlpha,
   });
 }
@@ -758,7 +791,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       indexBytes += lastDraw->vtxCount * sizeof(u16);
     }
   }
-  if (!draw_fits_staging(totalVtxBytes, indexBytes)) {
+  if (!prepare_draw_staging(totalVtxBytes, indexBytes)) {
     reader.skip(totalVtxBytes);
     return;
   }
@@ -1046,7 +1079,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
-    if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
+    if (!prepare_draw_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);
       return;

@@ -93,20 +93,26 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto& resources = gfx::detail::resources();
   static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
   constexpr size_t vtxStartBytes = sizeof(DrawImmediateData::vtxStart);
+  auto immediates = data.immediateData;
+  const auto& vertices = data.interpVertices;
+  if (g_interpolationEncodeSlot >= 0 && vertices.base != UINT32_MAX) {
+    immediates.arrayStart[0] = vertices.base + static_cast<u32>(g_interpolationEncodeSlot) * vertices.stride();
+    immediates.arrayStart[1] = immediates.arrayStart[0] + vertices.normalOffset();
+  }
   if (!state.hasImmediates) {
-    pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
-    state.immediates = data.immediateData;
+    pass.SetImmediates(0, &immediates, sizeof(immediates));
+    state.immediates = immediates;
     state.hasImmediates = true;
-  } else if (std::memcmp(&state.immediates, &data.immediateData, sizeof(data.immediateData)) != 0) {
+  } else if (std::memcmp(&state.immediates, &immediates, sizeof(immediates)) != 0) {
     // Immediates persist through the pass, so a draw that only moves its vertex range rewrites just that word.
     const auto* previous = reinterpret_cast<const uint8_t*>(&state.immediates);
-    const auto* next = reinterpret_cast<const uint8_t*>(&data.immediateData);
-    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(data.immediateData) - vtxStartBytes) == 0) {
-      pass.SetImmediates(0, &data.immediateData.vtxStart, vtxStartBytes);
+    const auto* next = reinterpret_cast<const uint8_t*>(&immediates);
+    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(immediates) - vtxStartBytes) == 0) {
+      pass.SetImmediates(0, &immediates.vtxStart, vtxStartBytes);
     } else {
-      pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+      pass.SetImmediates(0, &immediates, sizeof(immediates));
     }
-    state.immediates = data.immediateData;
+    state.immediates = immediates;
   }
   uint32_t uniformOffset = data.uniformRange.offset;
   if (const int slot = g_interpolationEncodeSlot; slot >= 0 && data.interpUniformBase != UINT32_MAX) {

@@ -116,6 +116,27 @@ TEST_F(GfxRecordingTest, StorageOffsetsAreAbsoluteAndCopySizesStayLocal) {
   EXPECT_EQ(frame.stats.lastStorageSize, 260u);
 }
 
+TEST_F(GfxRecordingTest, GrowingStorageDoesNotOverwriteOtherArraysOrSealedFrames) {
+  std::array<std::vector<uint8_t>, 2> memory;
+  frame.storage.chunks = {staging_chunk(memory[0]), staging_chunk(memory[1])};
+  frame.storage.size = detail::StagingChunkSize - 256;
+  frame.storageBase = 4096;
+  std::array<uint8_t, 512> data{};
+  data.fill(42);
+  const auto region = push_storage_array(data.data(), 16, 512);
+  const auto other = push_storage(data.data(), 4);
+  ASSERT_EQ(other.offset, region.offset + 512);
+  data.fill(13);
+  EXPECT_FALSE(extend_storage_array({0, 512}, 16, data.data(), 300));
+  EXPECT_FALSE(extend_storage_array(region, 16, data.data(), 513));
+  ASSERT_TRUE(extend_storage_array(region, 16, data.data(), 300));
+  EXPECT_EQ(memory[0][memory[0].size() - 256], 42);
+  EXPECT_EQ(memory[0].back(), 13);
+  EXPECT_EQ(memory[1][43], 13);
+  EXPECT_EQ(memory[1][44], 0);
+  EXPECT_EQ(memory[1][256], 42);
+}
+
 TEST_F(GfxRecordingTest, PushSplitsAcrossChunksWithoutPadding) {
   std::array<std::vector<uint8_t>, 2> memory;
   frame.verts.chunks = {staging_chunk(memory[0]), staging_chunk(memory[1])};

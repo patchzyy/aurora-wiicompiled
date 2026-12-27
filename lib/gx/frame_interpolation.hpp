@@ -6,10 +6,10 @@
 
 #include <atomic>
 
-// Frame interpolation: generates intermediate presentation frames between two consecutive 60 Hz
+// Frame interpolation: generates intermediate presentation frames between two consecutive
 // guest frames by re-staging each perspective draw's uniform block with interpolated transforms.
 namespace aurora::gx {
-constexpr uint32_t MaxInterpolatedFrames = 5;
+constexpr uint32_t MaxInterpolatedFrames = 13; // 360 fps at 25 hz, rounded to 14 images
 
 // Identifies a draw across frames. `combined` includes the geometry signature and is exact but
 // leaves the texture out, so a texture animation keeps it; `pipeline`/`texture` is the
@@ -67,7 +67,7 @@ extern thread_local int g_interpolationEncodeSlot;
 
 // Feedback for the adaptive slot controller: whether the producer met its
 // retrace boundary for the frame that just presented.
-void report_producer_paced(bool paced) noexcept;
+void report_producer_paced(bool paced, uint64_t intervalNanos) noexcept;
 
 void begin_frame_interpolation() noexcept;
 void finalize_frame_interpolation() noexcept;
@@ -90,6 +90,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.
 void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept;
+InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                            float weight, Mat3x4<float>& output) noexcept;

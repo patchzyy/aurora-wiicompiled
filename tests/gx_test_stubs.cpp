@@ -155,6 +155,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
     const InterpolatedUniformLayout&) noexcept { return {}; }
 void extend_interpolation_draw(uint16_t) noexcept {}
+InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
@@ -194,6 +195,16 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }
+Range push_storage_array(const uint8_t* data, uint32_t length, uint32_t capacity) {
+  auto range = push_storage(data, length);
+  testing::storageData.resize(range.offset + capacity);
+  return {range.offset, capacity};
+}
+bool extend_storage_array(Range allocation, uint32_t used, const uint8_t* data, uint32_t length) {
+  if (length > allocation.size || used >= length) return false;
+  std::memcpy(testing::storageData.data() + allocation.offset + used, data + used, length - used);
+  return true;
+}
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return testing::mergeDraws ? push_test_data(testing::mergedIndices, data, length) : Range{};
 }

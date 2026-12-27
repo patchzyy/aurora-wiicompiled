@@ -287,16 +287,21 @@ uint8_t* region_data(StagingRegion& region, size_t at) {
   return region.chunks[index].data + at % StagingChunkSize;
 }
 
+void write_region(StagingRegion& region, size_t at, const uint8_t* data, size_t length) {
+  while (length != 0) {
+    const size_t bytes = std::min(length, StagingChunkSize - at % StagingChunkSize);
+    std::memcpy(region_data(region, at), data, bytes);
+    data += bytes;
+    at += bytes;
+    length -= bytes;
+  }
+}
+
 Range push(StagingRegion& region, const uint8_t* data, size_t length, size_t alignment) {
   const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size, alignment) : region.size;
   const size_t end = begin + length;
   AURORA_ASSERT(end <= region.capacity, "Staging region overflow: {} of {} bytes", end, region.capacity);
-  for (size_t at = begin; at < end;) {
-    const size_t bytes = std::min(end - at, StagingChunkSize - at % StagingChunkSize);
-    std::memcpy(region_data(region, at), data, bytes);
-    data += bytes;
-    at += bytes;
-  }
+  write_region(region, begin, data, length);
   region.size = end;
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
@@ -1334,6 +1339,32 @@ Range push_storage(const uint8_t* data, size_t length) {
   auto range = push(frame.storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
   range.offset += frame.storageBase;
   return range;
+}
+
+Range push_storage_array(const uint8_t* data, uint32_t length, uint32_t capacity) {
+  auto range = push_storage(data, length);
+  if (!range.size || capacity <= length) return range;
+  auto& storage = current_frame_packet().storage;
+  const size_t end = storage.size + (capacity - length);
+  AURORA_ASSERT(end <= storage.capacity, "Array reservation exceeds staging capacity");
+  while (storage.size < end) {
+    const size_t bytes = std::min(end - storage.size, StagingChunkSize - storage.size % StagingChunkSize);
+    std::memset(region_data(storage, storage.size), 0, bytes);
+    storage.size += bytes;
+  }
+  range.size = capacity;
+  return range;
+}
+
+bool extend_storage_array(Range allocation, uint32_t used, const uint8_t* data, uint32_t length) {
+  if (!g_recorder.active() || used >= length || length > allocation.size) return false;
+  auto& frame = current_frame_packet();
+  // offsets from earlier frames are still readable, but their uploads are sealed.
+  if (allocation.offset < frame.storageBase) return false;
+  const size_t start = allocation.offset - frame.storageBase;
+  if (start + allocation.size > frame.storage.size) return false;
+  write_region(frame.storage, start + used, data + used, length - used);
+  return true;
 }
 
 uint32_t align_uniform(uint32_t value) {

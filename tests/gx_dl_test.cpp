@@ -351,6 +351,58 @@ TEST_F(GXFifoTest, TrackedArraysSurviveFrameBoundariesUntilWriteOrWrap) {
   stub::storageData.clear();
 }
 
+TEST_F(GXFifoTest, GrowingIndexedArraysReuseUnchangedPrefixes) {
+  namespace stub = aurora::gfx::testing;
+  namespace fifo = aurora::gx::fifo;
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+  stub::guestGeneration = 0;
+  std::array<u8, 4096> pos{};
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX16;
+  auto& array = gxState().arrays[GX_VA_POS];
+  const std::vector<u8> draw{op(GX_TRIANGLES, GX_VTXFMT0), 0, 3, 0, 0, 0, 1, 0, 2};
+  for (u32 size = 12; size <= pos.size(); size += 4) {
+    pos[size - 1] = static_cast<u8>(size / 4);
+    array = {.data = pos.data(), .size = size, .stride = 4};
+    decode_fifo(draw);
+    ASSERT_EQ(array.cachedRange.size, size);
+    ASSERT_LE(array.cachedRange.offset + size, stub::storageData.size());
+    ASSERT_EQ(std::memcmp(stub::storageData.data() + array.cachedRange.offset, pos.data(), size), 0);
+  }
+  EXPECT_LE(stub::storageData.size(), 3 * pos.size());
+  ++stub::guestGeneration;
+  pos[0] = 77;
+  array.cachedRange = {};
+  decode_fifo(draw);
+  EXPECT_EQ(stub::storageData[array.cachedRange.offset], 77);
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+  stub::guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+}
+
+TEST_F(GXFifoTest, LargeArrayGrowthLeavesSpaceForOtherArrays) {
+  namespace stub = aurora::gfx::testing;
+  namespace fifo = aurora::gx::fifo;
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+  stub::guestGeneration = 0;
+  constexpr u32 mib = 1024 * 1024;
+  std::vector<u8> data(7 * mib);
+  const std::vector<u8> draw{op(GX_TRIANGLES, GX_VTXFMT0), 0, 3, 0, 1, 2};
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  auto& array = gxState().arrays[GX_VA_POS];
+  array = {.data = data.data(), .size = 12, .stride = 4};
+  decode_fifo(draw);
+  array = {.data = data.data(), .size = 2 * mib + 4, .stride = 4};
+  decode_fifo(draw);
+  array = {.data = data.data() + 3 * mib, .size = 4 * mib, .stride = 4};
+  decode_fifo(draw);
+  EXPECT_LT(stub::storageData.size(), aurora::gfx::StorageBufferSize);
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+  stub::guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+}
+
 TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
   namespace stub = aurora::gfx::testing;
   gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;

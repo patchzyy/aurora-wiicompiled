@@ -145,7 +145,7 @@ void worker_main(std::stop_token token) noexcept {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
-    if (published != processed) {
+    if (published > processed) {
       process_to(published);
       continue;
     }
@@ -332,6 +332,13 @@ void drain() {
     process_to(target);
     break;
   case ProcessingMode::Thread: {
+    // when the worker is caught up, only the producer can see the unpublished tail.
+    // advance the published position after processing so the worker never claims it.
+    if (sProcessed.load(std::memory_order_acquire) == sPublished.load(std::memory_order_relaxed)) {
+      process_to(target);
+      sPublished.store(target, std::memory_order_release);
+      break;
+    }
     sPublished.store(target, std::memory_order_release);
     wake_worker();
 

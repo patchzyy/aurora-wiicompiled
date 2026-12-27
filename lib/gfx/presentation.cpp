@@ -506,7 +506,8 @@ bool aurora_display_shows_interpolation() {
 
 void aurora_report_producer_paced(bool paced) {
   aurora::gfx::presentation::g_producerPaced.store(paced, std::memory_order_release);
-  aurora::gx::report_producer_paced(paced);
+  aurora::gx::report_producer_paced(
+      paced, aurora::gfx::presentation::g_nativeIntervalNanos.load(std::memory_order_relaxed));
 }
 
 void aurora_get_present_timing(AuroraPresentTiming* timing) {

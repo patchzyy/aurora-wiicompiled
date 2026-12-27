@@ -105,6 +105,8 @@ Range push_uniform(const T& data) {
 bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
                           size_t uniformBytes) noexcept;
 Range push_storage(const uint8_t* data, size_t length);
+Range push_storage_array(const uint8_t* data, uint32_t length, uint32_t capacity);
+bool extend_storage_array(Range allocation, uint32_t used, const uint8_t* data, uint32_t length);
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
   return push_storage(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));

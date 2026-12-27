@@ -217,6 +217,25 @@ TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {
   aurora::gx::fifo::end_frame();
 }
 
+TEST_F(GXFifoTest, RepeatedDrainsAndPublishedCommandsRunExactlyOnce) {
+  static std::atomic<unsigned> callbacks;
+  callbacks.store(0);
+  aurora::gx::fifo::init();
+  aurora::gx::fifo::begin_frame();
+  GXSetDrawDoneCallback([] { ++callbacks; });
+  unsigned expected = 0;
+  for (int i = 0; i < 2048; ++i) {
+    if (i % 8 == 0) {
+      GXSetDrawDone();
+      ++expected;
+    }
+    GXDrawDone();
+    EXPECT_EQ(callbacks.load(), ++expected);
+  }
+  GXSetDrawDoneCallback(nullptr);
+  aurora::gx::fifo::end_frame();
+}
+
 TEST_F(GXFifoTest, SetDrawDonePublishesTailWithoutDraining) {
   sDrawDoneCallbackCalled.store(false, std::memory_order_relaxed);
   sDrawDoneCallbackSawProcessedCommand.store(false, std::memory_order_relaxed);

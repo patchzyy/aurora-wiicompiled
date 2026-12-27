@@ -41,12 +41,14 @@ static inline void SETVCDATTR(GXAttr attr, GXAttrType type) {
   case GX_VA_NRM:
     __gx->hasNrms = (type != 0);
     if (type != GX_NONE) {
+      __gx->hasBiNrms = false;
       __gx->nrmType = type;
     }
     break;
   case GX_VA_NBT:
     __gx->hasBiNrms = (type != 0);
     if (type != GX_NONE) {
+      __gx->hasNrms = false;
       __gx->nrmType = type;
     }
     break;

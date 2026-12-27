@@ -29,9 +29,16 @@ GXState g_gxState{};
 
 namespace {
 std::deque<std::vector<uint8_t>> g_mappedUniforms;
+std::vector<uint8_t> g_vertexStorage;
+bool g_hasSpace = true;
 } // namespace
 
 namespace aurora::gfx {
+bool draw_space_available(size_t, size_t, size_t, size_t, size_t) noexcept { return g_hasSpace; }
+Range push_storage(const uint8_t* data, size_t size) {
+  g_vertexStorage.assign(data, data + size);
+  return {128, static_cast<uint32_t>(size)};
+}
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   auto& block = g_mappedUniforms.emplace_back(length);
   return {std::span{block}, Range{static_cast<uint32_t>(g_mappedUniforms.size() - 1),
@@ -79,7 +86,10 @@ protected:
     run_frame({});
     run_frame({});
   }
-  void TearDown() override { set_frame_interpolation_fps(0); }
+  void TearDown() override {
+    set_frame_interpolation_fps(0);
+    report_producer_paced(true, 16'666'000);
+  }
 
   // Records a frame and returns, per draw, the uniform copy staged for the inserted slot
   // (empty when the draw had nothing to interpolate from).
@@ -132,6 +142,108 @@ Mat4x4<float> staged_projection(const uint8_t* uniform) {
   Mat4x4<float> matrix{};
   std::memcpy(static_cast<void*>(&matrix), uniform + kProjectionOffset, sizeof(matrix));
   return matrix;
+}
+
+TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelatedDraws) {
+  report_producer_paced(true, 33'332'000);
+  std::array<u8, 6> pos{0xff, 0x00, 0, 0, 0, 8};
+  std::array<u8, 3> nrm{192, 0, 64};
+  auto& state = g_gxState;
+  state.vtxDesc[GX_VA_POS] = state.vtxDesc[GX_VA_NRM] = GX_INDEX16;
+  state.arrays[GX_VA_POS] = {pos.data(), 6, 6, false, {}};
+  state.arrays[GX_VA_NRM] = {nrm.data(), 3, 3, false, {}};
+  auto& attrs = state.vtxFmts[0].attrs;
+  attrs[GX_VA_POS] = {GX_POS_XYZ, GX_S16, 0};
+  attrs[GX_VA_NRM] = {GX_NRM_XYZ, GX_S8, 0};
+  auto frame = [&](HashType geometry) {
+    begin_frame_interpolation();
+    std::array<uint8_t, kUniformSize> uniform{};
+    record_interpolation_draw(make_interpolation_draw_identity(geometry, 7, 0, 0), projection(), 1,
+                              {uniform.data(), kUniformSize, kProjectionOffset, kPositionOffset, kNormalOffset});
+    const auto replay = record_interpolated_vertices(GX_VTXFMT0);
+    finalize_frame_interpolation();
+    return replay;
+  };
+  EXPECT_EQ(frame(1).base, UINT32_MAX);
+  pos = {1, 0, 0, 0, 0, 8};
+  nrm = {64, 0, 192};
+  const auto replay = frame(1);
+  EXPECT_EQ(replay.base, 128u);
+  EXPECT_EQ(replay.normalOffset(), 8u);
+  EXPECT_EQ(replay.stride(), 12u);
+  EXPECT_EQ(g_vertexStorage.size(), 36u);
+  if (g_vertexStorage.size() == 36) {
+    EXPECT_EQ(g_vertexStorage[0], 255);
+    EXPECT_EQ(g_vertexStorage[1], 128);
+    EXPECT_EQ(g_vertexStorage[8], 224);
+    EXPECT_EQ(g_vertexStorage[12], 0);
+    EXPECT_EQ(g_vertexStorage[20], 0);
+    EXPECT_EQ(g_vertexStorage[25], 128);
+    EXPECT_EQ(g_vertexStorage[34], 224);
+  }
+  EXPECT_EQ(frame(1).base, UINT32_MAX);
+  pos[0] = 2;
+  EXPECT_EQ(frame(2).base, UINT32_MAX);
+  pos[0] = 3;
+  g_hasSpace = false;
+  EXPECT_EQ(frame(2).base, UINT32_MAX);
+  g_hasSpace = true;
+  state.arrays[GX_VA_POS].le = true;
+  EXPECT_EQ(frame(2).base, UINT32_MAX);
+  pos[0] = 7;
+  EXPECT_EQ(frame(2).base, 128u);
+  if (g_vertexStorage.size() == 36) {
+    EXPECT_EQ(g_vertexStorage[12], 5);
+    EXPECT_EQ(g_vertexStorage[13], 0);
+  }
+  state.arrays[GX_VA_NRM].size = 2;
+  pos[0] = 8;
+  EXPECT_EQ(frame(2).base, UINT32_MAX);
+  state.arrays[GX_VA_POS] = {};
+  state.arrays[GX_VA_NRM] = {};
+  state.vtxDesc[GX_VA_POS] = state.vtxDesc[GX_VA_NRM] = GX_NONE;
+}
+
+TEST_F(FrameInterpolationTest, HalfRateGameplayUsesFiveEvenlySpacedSamplesAt180) {
+  set_frame_interpolation_fps(180);
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  report_producer_paced(true, 33'332'000);
+  run_frame({{.slots = {translation(60.f, 0.f, -500.f)}}});
+  ASSERT_EQ(interpolated_frame_count(), 5u);
+  ASSERT_EQ(g_mappedUniforms.size(), 1u);
+  for (uint32_t slot = 0; slot < 5; ++slot) {
+    const auto* data = g_mappedUniforms.front().data() + slot * gfx::align_uniform(kUniformSize);
+    EXPECT_NEAR(staged_position(data).m0.w(), (slot + 1) * 10.f, 1e-3f);
+  }
+  report_producer_paced(true, 16'666'000);
+  EXPECT_EQ(interpolated_frame_count(), 5u);
+  run_frame({{.slots = {translation(120.f, 0.f, -500.f)}}});
+  EXPECT_EQ(interpolated_frame_count(), 2u);
+}
+
+TEST_F(FrameInterpolationTest, CadenceChangeResetsOverloadHistoryButStillDropsLateFrames) {
+  set_frame_interpolation_fps(120);
+  for (int i = 0; i < 60; ++i) report_producer_paced(false, 16'666'000);
+  AuroraFrameInterpolationDiagnostics stats{};
+  get_frame_interpolation_diagnostics(stats);
+  EXPECT_EQ(stats.targetSamples, 0u);
+  report_producer_paced(true, 33'332'000);
+  get_frame_interpolation_diagnostics(stats);
+  EXPECT_EQ(stats.targetSamples, 3u);
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  report_producer_paced(false, 33'332'000);
+  run_frame({{.slots = {translation(60.f, 0.f, -500.f)}}});
+  EXPECT_EQ(interpolated_frame_count(), 0u);
+  report_producer_paced(true, 33'332'000);
+  run_frame({{.slots = {translation(120.f, 0.f, -500.f)}}});
+  EXPECT_EQ(interpolated_frame_count(), 3u);
+  set_frame_interpolation_fps(360);
+  run_frame({{.slots = {translation(180.f, 0.f, -500.f)}}});
+  EXPECT_EQ(interpolated_frame_count(), 11u);
+  set_frame_interpolation_fps(0);
+  report_producer_paced(true, 40'000'000);
+  run_frame({});
+  EXPECT_EQ(interpolated_frame_count(), 0u);
 }
 
 TEST_F(FrameInterpolationTest, AnimatedTextureKeepsDrawHistory) {
