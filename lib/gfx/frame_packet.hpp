@@ -119,8 +119,6 @@ struct RenderPass {
   bool hasDraws = false;
   bool discardable = false;
   bool sealed = false;
-  // The pass feeds a texture the guest keeps, so its draws wait for pipelines instead of skipping.
-  bool requireReadyPipelines = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
   std::vector<tex_copy_conv::ConvRequest> textureBlits;
 

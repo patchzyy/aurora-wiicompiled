@@ -47,8 +47,6 @@ Light prepare_shader_light(Light light) noexcept {
 namespace {
 constexpr Module Log{"aurora::gx"};
 
-bool is_alpha_bump_channel(GXChannelID id) { return id == GX_ALPHA_BUMP || id == GX_ALPHA_BUMPN; }
-
 Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
   auto width = static_cast<float>(tex.texObj.width());
   auto height = static_cast<float>(tex.texObj.height());
@@ -255,15 +253,7 @@ u32 line_texcoord_mask() noexcept {
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   ZoneScoped;
 
-  ShaderInfo info{
-      // render/logical viewport size, proj
-      .uniformSize = 8 + 8 + 64,
-  };
-
-  if (config.lineMode != 0) {
-    info.uniformSize += 4 + 4 + 4 + 4; // line_width, line_aspect_y, line_tex_offset, line_texcoord_mask
-    info.lineMode = config.lineMode;
-  }
+  ShaderInfo info{.lineMode = config.lineMode};
 
   for (int attr = 0; attr < config.attrs.size(); attr++) {
     const auto attrType = config.attrs[attr].attrType;
@@ -273,9 +263,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       info.indexAttr.set(attr);
     }
   }
-
-  // 10 position matrices, 10 texture matrices, 10 normal matrices.
-  info.uniformSize += sizeof(Mat3x4<float>) * 30;
 
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
@@ -361,7 +348,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-  info.uniformSize += info.loadsTevReg.count() * sizeof(Vec4<float>);
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
     if (info.sampledColorChannels.test(i)) {
       const auto& cc = config.colorChannels[i];
@@ -371,29 +357,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       }
     }
   }
-  if (info.lightingEnabled) {
-    // Lights + light state for all channels
-    info.uniformSize += 16 + sizeof(Light) * GX::MaxLights;
-  }
-  for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
-    if (info.sampledColorChannels.test(i)) {
-      const auto& cc = config.colorChannels[i];
-      if (cc.lightingEnabled && cc.ambSrc == GX_SRC_REG) {
-        info.uniformSize += sizeof(Vec4<float>);
-      }
-      if (cc.matSrc == GX_SRC_REG) {
-        info.uniformSize += sizeof(Vec4<float>);
-      }
-      const auto& cca = config.colorChannels[i + GX_ALPHA0];
-      if (cca.lightingEnabled && cca.ambSrc == GX_SRC_REG) {
-        info.uniformSize += sizeof(Vec4<float>);
-      }
-      if (cca.matSrc == GX_SRC_REG) {
-        info.uniformSize += sizeof(Vec4<float>);
-      }
-    }
-  }
-  info.uniformSize += info.sampledKColors.count() * sizeof(Vec4<float>);
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
@@ -404,26 +367,137 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       info.usesPTTexMtx.set(postMtxIdx);
     }
   }
-  if (info.usesPTTexMtx.any()) {
-    info.uniformSize += sizeof(Mat3x4<float>) * MaxPTTexMtx;
-  }
-  if (config.fogType != GX_FOG_NONE) {
-    info.usesFog = true;
-    info.uniformSize += sizeof(Fog);
-  }
-	if (info.usesZTexture) {
-		info.uniformSize += sizeof(Vec4<u32>);
-	}
-  info.uniformSize += MaxTexCoord * sizeof(Vec4<float>);
-  if (info.usedIndTexMtxs.any()) {
-    info.uniformSize += MaxIndTexMtxs * sizeof(Mat2x4<float>);
-  }
-  info.uniformSize += info.sampledTextures.count() * sizeof(Vec4<float>);
-  info.uniformSize = gfx::align_uniform(info.uniformSize);
+  info.usesFog = config.fogType != GX_FOG_NONE;
+  info.uniformSize = gfx::align_uniform(build_uniform_layout(config, info).size * sizeof(Vec4<float>));
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
   }
   return info;
+}
+
+UniformLayout build_uniform_layout(const ShaderConfig& config, const ShaderInfo& info) noexcept {
+  UniformLayout layout;
+  const auto add = [&layout](size_t bytes) {
+    const auto offset = static_cast<u8>(layout.size);
+    layout.size += bytes / sizeof(Vec4<float>);
+    return offset;
+  };
+  add(sizeof(Vec4<float>)); // render/logical viewport size
+  if (info.lineMode != 0) {
+    layout.line = add(sizeof(Vec4<float>));
+  }
+  layout.proj = add(sizeof(Mat4x4<float>));
+  layout.posTexMtxs = add(sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx));
+  layout.nrmMtxs = add(sizeof(Mat3x4<float>) * MaxPnMtx);
+  for (u32 i = 0; i < MaxTevRegs; ++i) {
+    if (info.loadsTevReg.test(i)) {
+      layout.tevRegs[i] = add(sizeof(Vec4<float>));
+    }
+  }
+  if (info.lightingEnabled) {
+    layout.lights = add(sizeof(Light) * GX::MaxLights);
+    layout.lightState = add(sizeof(Vec4<u32>));
+  }
+  for (u32 i = 0; i < info.sampledColorChannels.size(); ++i) {
+    if (!info.sampledColorChannels.test(i)) {
+      continue;
+    }
+    for (const u32 channel : {i, i + GX_ALPHA0}) {
+      const auto& cc = config.colorChannels[channel];
+      if (cc.lightingEnabled && cc.ambSrc == GX_SRC_REG) {
+        layout.ambColors[channel] = add(sizeof(Vec4<float>));
+      }
+      if (cc.matSrc == GX_SRC_REG) {
+        layout.matColors[channel] = add(sizeof(Vec4<float>));
+      }
+    }
+  }
+  for (u32 i = 0; i < MaxKColors; ++i) {
+    if (info.sampledKColors.test(i)) {
+      layout.kcolors[i] = add(sizeof(Vec4<float>));
+    }
+  }
+  if (info.usesPTTexMtx.any()) {
+    layout.ptTexMtxs = add(sizeof(Mat3x4<float>) * MaxPTTexMtx);
+  }
+  if (info.usesFog) {
+    layout.fog = add(sizeof(Fog));
+  }
+  if (info.usesZTexture) {
+    layout.zTexture = add(sizeof(Vec4<u32>));
+  }
+  layout.texCoordScales = add(sizeof(Vec4<float>) * MaxTexCoord);
+  if (info.usedIndTexMtxs.any()) {
+    layout.indTexMtxs = add(sizeof(Mat2x4<float>) * MaxIndTexMtxs);
+  }
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    if (info.sampledTextures.test(i)) {
+      layout.textures[i] = add(sizeof(Vec4<float>));
+    }
+  }
+  return layout;
+}
+
+GXAttr vertex_color_attr(const ShaderConfig& config, u32 channel) noexcept {
+  const bool hasColor0 = config.attrs[GX_VA_CLR0].attrType != GX_NONE;
+  const bool hasColor1 = config.attrs[GX_VA_CLR1].attrType != GX_NONE;
+  if (channel == 0 && (hasColor0 || hasColor1)) {
+    return hasColor0 ? GX_VA_CLR0 : GX_VA_CLR1;
+  }
+  if (channel == 1 && hasColor0 && hasColor1) {
+    return GX_VA_CLR1;
+  }
+  return GX_VA_NULL;
+}
+
+bool uses_texture_sample(const TevStage& stage) noexcept {
+  if (stage.texMapId == GX_TEXMAP_NULL) {
+    return false;
+  }
+
+  const auto& c = stage.colorPass;
+  const auto& a = stage.alphaPass;
+  return c.a == GX_CC_TEXC || c.a == GX_CC_TEXA || c.b == GX_CC_TEXC || c.b == GX_CC_TEXA || c.c == GX_CC_TEXC ||
+         c.c == GX_CC_TEXA || c.d == GX_CC_TEXC || c.d == GX_CC_TEXA || a.a == GX_CA_TEXA || a.b == GX_CA_TEXA ||
+         a.c == GX_CA_TEXA || a.d == GX_CA_TEXA;
+}
+
+bool TevNormalized::test(GXTevColorArg arg) const noexcept {
+  switch (arg) {
+  case GX_CC_CPREV:
+    return color[GX_TEVPREV];
+  case GX_CC_APREV:
+    return alpha[GX_TEVPREV];
+  case GX_CC_C0:
+    return color[GX_TEVREG0];
+  case GX_CC_A0:
+    return alpha[GX_TEVREG0];
+  case GX_CC_C1:
+    return color[GX_TEVREG1];
+  case GX_CC_A1:
+    return alpha[GX_TEVREG1];
+  case GX_CC_C2:
+    return color[GX_TEVREG2];
+  case GX_CC_A2:
+    return alpha[GX_TEVREG2];
+  default:
+    return true;
+  }
+}
+
+bool TevNormalized::test(GXTevAlphaArg arg) const noexcept {
+  switch (arg) {
+  case GX_CA_APREV:
+    return alpha[GX_TEVPREV];
+  case GX_CA_A0:
+    return alpha[GX_TEVREG0];
+  case GX_CA_A1:
+    return alpha[GX_TEVREG1];
+  case GX_CA_A2:
+    return alpha[GX_TEVREG2];
+  default:
+    return true;
+  }
 }
 
 static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
@@ -553,6 +627,8 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     }
     buf.append(texture_size_bias(get_texture(static_cast<GXTexMapID>(i))));
   }
+  CHECK(gfx::align_uniform(buf.size()) == info.uniformSize, "uniform block is {} bytes, layout says {}", buf.size(),
+        info.uniformSize);
 }
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {

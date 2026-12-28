@@ -9,27 +9,32 @@
 
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
+#include "uber_shader.hpp"
 
 #include <cstddef>
 #include <cstring>
+#include <string_view>
+#include <utility>
 
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gx {
 
-gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
-  ZoneScoped;
-  const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GX)));
+namespace {
+// the exact shader and the ubershader both come through here, so their fixed state can't drift apart.
+template <typename ShaderFor>
+gfx::CompiledPipeline create_passes(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
+                                    std::string_view name, bool optional, ShaderFor&& shaderFor) {
   const auto create = [&](const PipelineOptions& options, const char* passName) {
-    const auto shader = build_shader(config.shaderConfig, layout, options.dstAlphaMode);
-    const auto label = fmt::format("GX Pipeline {:x} {}", hash, passName);
-    return build_pipeline(config, layout, options, {}, shader, label.c_str());
+    const auto label = fmt::format("{} {}", name, passName);
+    return build_pipeline(config, layout, options, {}, shaderFor(options.dstAlphaMode), label.c_str());
   };
 
   PipelineOptions options{
       .colorUpdate = config.colorUpdate,
       .alphaUpdate = config.alphaUpdate,
       .depthUpdate = config.depthUpdate,
+      .optional = optional,
   };
   gfx::CompiledPipeline pipeline;
   if (config.alphaUpdate && config.dstAlpha != UINT32_MAX && config.dstAlpha != 0) {
@@ -61,6 +66,71 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
   }
   return pipeline;
 }
+} // namespace
+
+gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
+  ZoneScoped;
+  const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GX)));
+  return create_passes(config, layout, fmt::format("GX Pipeline {:x}", hash), false, [&](DstAlphaMode dstAlphaMode) {
+    return build_shader(config.shaderConfig, layout, dstAlphaMode);
+  });
+}
+
+gfx::CompiledPipeline create_pipeline(const UberPipelineConfig& config, const gfx::RenderTargetLayout& layout) {
+  ZoneScoped;
+  const PipelineConfig fixedState{
+      .depthFunc = config.depthFunc,
+      .cullMode = config.cullMode,
+      .blendMode = config.blendMode,
+      .blendFacSrc = config.blendFacSrc,
+      .blendFacDst = config.blendFacDst,
+      .blendOp = GX_LO_OR,
+      .dstAlpha = config.dstAlpha,
+      .polygonOffsetBits = config.polygonOffsetBits,
+      .polygonOffsetScaleBits = config.polygonOffsetScaleBits,
+      .polygonOffsetClampBits = config.polygonOffsetClampBits,
+      .depthCompare = true,
+      .depthUpdate = (config.flags & UberDepth) != 0,
+      .alphaUpdate = (config.flags & UberAlpha) != 0,
+      .colorUpdate = (config.flags & UberColor) != 0,
+  };
+  const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GXUber)));
+  const auto name = fmt::format("GX Uber Pipeline {:x}", hash);
+  return create_passes(fixedState, layout, name, true, [&](DstAlphaMode dstAlphaMode) {
+    return build_uber_shader({
+        .dualSource = dstAlphaMode == DstAlphaMode::DualSource,
+        .dstAlphaReplace = dstAlphaMode == DstAlphaMode::Replace,
+        .zTexture = (config.flags & UberZTexture) != 0,
+        .normalAttachment = normal_attachment(layout),
+    });
+  });
+}
+
+UberPipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
+  UberPipelineConfig out{
+      .cullMode = config.cullMode,
+      .flags = (config.colorUpdate ? UberColor : 0u) | (config.alphaUpdate ? UberAlpha : 0u) |
+               (config.shaderConfig.zTextureOp != GX_ZT_DISABLE ? UberZTexture : 0u),
+      .polygonOffsetBits = config.polygonOffsetBits,
+      .polygonOffsetScaleBits = config.polygonOffsetScaleBits,
+      .polygonOffsetClampBits = config.polygonOffsetClampBits,
+  };
+  if (config.depthCompare) {
+    out.depthFunc = config.depthFunc;
+    out.flags |= config.depthUpdate ? UberDepth : 0u;
+  }
+  if (config.alphaUpdate && config.dstAlpha != UINT32_MAX) {
+    out.dstAlpha = config.dstAlpha != 0 ? 255 : 0;
+  }
+  // a fixed destination alpha doesn't blend, so without color writes nothing does
+  if (config.colorUpdate || (config.alphaUpdate && out.dstAlpha == UINT32_MAX)) {
+    const auto blend = resolve_blend(config.blendMode, config.blendFacSrc, config.blendFacDst, config.blendOp);
+    out.blendMode = blend.mode;
+    out.blendFacSrc = blend.src;
+    out.blendFacDst = blend.dst;
+  }
+  return out;
+}
 
 namespace {
 // Pass state set by the previous GX draw, so consecutive draws skip redundant encoder calls and the
@@ -76,18 +146,26 @@ struct EncodeState {
   uint32_t dstAlpha = UINT32_MAX;
 };
 EncodeState sEncodeState;
+uint32_t sUberDrawCount = 0;
 } // namespace
 
 void reset_encode_state() noexcept { sEncodeState = {}; }
 
+uint32_t take_uber_draw_count() noexcept { return std::exchange(sUberDrawCount, 0); }
+
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   auto& state = sEncodeState;
   if (!state.pipeline.main || state.pipelineRef != data.pipeline) {
+    // holds the ubershader's ref while that stands in, so the next draw asks for its own pipeline again.
     state.pipeline = {};
-    if (!gfx::get_pipeline(data.pipeline, state.pipeline)) {
+    state.pipelineRef = gfx::get_pipeline(data.pipeline, data.uberPipeline, state.pipeline);
+    if (state.pipelineRef == 0) {
       return;
     }
-    state.pipelineRef = data.pipeline;
+  }
+  // replayed slots draw the frame again and don't count.
+  if (state.pipelineRef == data.uberPipeline && g_interpolationEncodeSlot < 0) {
+    ++sUberDrawCount;
   }
   const auto& pipeline = state.pipeline;
   const auto& resources = gfx::detail::resources();

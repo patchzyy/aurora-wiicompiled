@@ -20,9 +20,11 @@ void pop_debug_group();
 
 typedef struct {
   uint32_t queuedPipelines;
+  uint32_t queuedUberPipelines; // part of queuedPipelines, clears included
   uint32_t createdPipelines;
   uint32_t drawCallCount;
   uint32_t mergedDrawCallCount;
+  uint32_t uberDrawCallCount; // of the last frame's draws, those drawn with the ubershader
   uint32_t lastVertSize;
   uint32_t lastUniformSize;
   uint32_t lastIndexSize;
@@ -120,10 +122,19 @@ void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnost
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
 
-// When enabled, draws whose pipeline is still compiling are skipped instead of stalling.
-void aurora_set_skip_unready_pipelines(bool enabled);
-bool aurora_get_skip_unready_pipelines();
+// every GX state gets its own shader. while that one compiles, a slower ubershader that can draw any state stands in.
+typedef enum {
+  AURORA_SHADER_MODE_AUTO = 0,
+  AURORA_SHADER_MODE_EXACT = 1, // never use the ubershader, wait for the draw's own shader
+  AURORA_SHADER_MODE_UBER = 2,  // always use the ubershader
+} AuroraShaderMode;
+
+// applies to draws processed from now on, so set it between frames to switch whole frames.
+void aurora_set_shader_mode(AuroraShaderMode mode);
+AuroraShaderMode aurora_get_shader_mode();
 uint32_t aurora_get_queued_pipeline_count();
+// the ubershader part of that count. once it's 0, no expected state has to wait for a shader.
+uint32_t aurora_get_queued_uber_pipeline_count();
 
 // Controls whether display copies bypass the vertical copy filter.
 void aurora_set_disable_copy_filter(bool disabled);

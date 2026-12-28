@@ -87,7 +87,7 @@ struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  u32 uberConfig = UINT32_MAX; // word index into the storage buffer, unset while the draw has its own shader
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
@@ -336,8 +336,6 @@ struct GXState {
     u32 height = 0;
     GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
     uint64_t producedFrame = 0;
-    // Frames in a row this copy has been produced; resets after a gap.
-    u32 consecutiveFrames = 0;
 
     operator bool() const noexcept { return handle.operator bool(); }
   };
@@ -433,7 +431,6 @@ struct GXState {
   bool displayCopyProduced = false;
 
   // Cache state
-  bool drawsBlocking = false;
   std::array<gfx::TextureBind, MaxTextures> textures;
   u16 lastVtxSize = 0;
   GXVtxFmt lastVtxFmt = GX_MAX_VTXFMT;
@@ -583,7 +580,16 @@ struct ShaderInfo {
 struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
 };
+struct BlendFunc {
+  GXBlendMode mode = GX_BM_NONE;
+  GXBlendFactor src = GX_BL_ONE;
+  GXBlendFactor dst = GX_BL_ZERO;
+};
+// clears what the mode ignores and turns logic ops into plain blends, all but GX_LO_OR.
+BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op) noexcept;
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
+// UINT32_MAX without one
+uint32_t normal_attachment(const gfx::RenderTargetLayout& layout) noexcept;
 wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
                                     wgpu::ShaderModule shader, const char* label) noexcept;

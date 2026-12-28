@@ -265,6 +265,10 @@ protected:
     if (adapter.HasFeature(wgpu::FeatureName::TextureComponentSwizzle)) {
       requiredFeatures.push_back(wgpu::FeatureName::TextureComponentSwizzle);
     }
+    // the pipeline workers compile while the test thread records
+    if (adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)) {
+      requiredFeatures.push_back(wgpu::FeatureName::ImplicitDeviceSynchronization);
+    }
     wgpu::DeviceDescriptor deviceDescriptor{};
     deviceDescriptor.requiredFeatureCount = requiredFeatures.size();
     deviceDescriptor.requiredFeatures = requiredFeatures.data();
@@ -285,7 +289,8 @@ protected:
     }
     webgpu::g_queue = webgpu::g_device.GetQueue();
     webgpu::g_hasCoreFeatures = true;
-    webgpu::g_textureComponentSwizzleSupported = !requiredFeatures.empty();
+    webgpu::g_textureComponentSwizzleSupported =
+        adapter.HasFeature(wgpu::FeatureName::TextureComponentSwizzle);
     webgpu::g_graphicsConfig.surfaceConfiguration.format = ColorFormat;
     webgpu::g_graphicsConfig.depthFormat = DepthFormat;
     webgpu::g_graphicsConfig.msaaSamples = 1;
@@ -796,7 +801,6 @@ uint32_t rgb_at(AuroraReadbackStream stream, uint32_t key) {
 constexpr uint32_t gray(uint8_t value) { return (uint32_t{value} << 16) | (uint32_t{value} << 8) | value; }
 
 TEST_F(ReadbackGpuTest, StridedCopiesUpdateTilesAcrossFramesWithoutChangingSharedPixels) {
-  aurora_set_skip_unready_pipelines(false);
   alignas(32) static u8 atlas[1024 * 1024 * 2]{};
   alignas(32) static u8 other[sizeof(atlas)]{};
   alignas(32) u8 pixels[64];
@@ -844,7 +848,6 @@ TEST_F(ReadbackGpuTest, StridedCopiesUpdateTilesAcrossFramesWithoutChangingShare
 }
 
 TEST_F(ReadbackGpuTest, I8StaticTextureSamplesIntensityInEveryChannel) {
-  aurora_set_skip_unready_pipelines(false);
   constexpr std::array<uint8_t, 8> Intensities{0x00, 0x01, 0x37, 0x7F, 0x80, 0xC9, 0xFE, 0xFF};
   // Unmipped (R8 + RRRR when supported) and mipped (always RGBA8) copies of the same intensity.
   alignas(32) static std::array<std::array<u8, 64>, Intensities.size()> unmipped;
@@ -892,7 +895,6 @@ TEST_F(ReadbackGpuTest, I8StaticTextureSamplesIntensityInEveryChannel) {
 constexpr uint8_t frame_intensity(uint32_t frame) { return static_cast<uint8_t>(0x10 + frame * 0x17); }
 
 TEST_F(ReadbackGpuTest, StreamingI8TextureShowsEachFramesContent) {
-  aurora_set_skip_unready_pipelines(false);
   alignas(32) static std::array<u8, 64> source;
   constexpr uint32_t Frames = 10;
   std::array<AuroraReadbackStream, Frames> streams{};
@@ -926,7 +928,6 @@ TEST_F(ReadbackGpuTest, StreamingI8TextureShowsEachFramesContent) {
 }
 
 TEST_F(ReadbackGpuTest, StreamingI8TextureRewrittenAfterDrawInSamePassKeepsEarlierDraw) {
-  aurora_set_skip_unready_pipelines(false);
   alignas(32) static std::array<u8, 64> source;
   constexpr uint8_t Before = 0x2A;
   constexpr uint8_t After = 0xD5;

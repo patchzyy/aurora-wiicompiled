@@ -20,6 +20,7 @@ enum class ShaderType : uint8_t {
   Clear = 0,
   GX = 1,
   Rml = 2,
+  GXUber = 3, // never persisted, the known GX configs imply them
 };
 
 struct CompiledPipeline {
@@ -37,21 +38,17 @@ void begin_pipeline_frame();
 void end_pipeline_frame();
 void rebuild_pipeline_cache();
 
-PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
-PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
+// queues the pipeline if it's new. without pipeline threads it is compiled before this returns.
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout);
+PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout);
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
+// the ubershader pipeline that can stand in for `config`.
+PipelineRef find_uber_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout);
 
+bool is_pipeline_ready(PipelineRef ref);
+// waits for the pipeline to compile. false if it failed.
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
-
-// While alive, get_pipeline on this thread waits for pending pipelines instead of skipping the draw.
-struct RequireReadyPipelinesScope {
-  explicit RequireReadyPipelinesScope(bool enabled) noexcept;
-  ~RequireReadyPipelinesScope() noexcept;
-  RequireReadyPipelinesScope(const RequireReadyPipelinesScope&) = delete;
-  RequireReadyPipelinesScope& operator=(const RequireReadyPipelinesScope&) = delete;
-
-private:
-  bool m_previous;
-};
+// prefers `ref`, else takes `standIn`, else waits for the first of them. returns the one it got, 0 if both failed.
+PipelineRef get_pipeline(PipelineRef ref, PipelineRef standIn, CompiledPipeline& pipeline);
 
 } // namespace aurora::gfx

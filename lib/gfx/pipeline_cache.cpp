@@ -6,7 +6,10 @@
 #include "hash.hpp"
 #include "../gx/pipeline.hpp"
 #include "../gx/shader_info.hpp"
+#include "../gx/uber_pipeline_states.hpp"
+#include "../gx/uber_shader.hpp"
 #include "../io.hpp"
+#include "../thread.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -14,7 +17,9 @@
 #include "../webgpu/gpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -30,7 +35,6 @@
 
 #include <SDL3/SDL_iostream.h>
 #include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
 #include <fmt/format.h>
 #include <tracy/Tracy.hpp>
 
@@ -47,7 +51,16 @@ constexpr const char* SdlVfsName = "aurora_pipeline_cache_sdl_vfs";
 
 using NewPipelineCallback = std::function<CompiledPipeline()>;
 
+// workers take the first job of the first queue that has any.
+enum class PipelinePriority : uint8_t {
+  Urgent,     // the encoder waits for it, or a draw needs an ubershader
+  UberWarmup, // ubershaders for states we expect, and clears
+  Draw,       // a draw's own shader
+  Background, // cache warmup
+};
+
 struct PendingPipeline {
+  ShaderType type;
   PipelineRef hash;
   HashType cacheKey;
   NewPipelineCallback create;
@@ -94,12 +107,11 @@ static std::atomic_bool g_pipelineThreadEnd = false;
 static std::condition_variable g_pipelineQueueCv;
 static std::condition_variable g_pipelineReadyCv;
 static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
-static absl::flat_hash_set<PipelineRef> g_requiredPipelines;
 static absl::flat_hash_map<HashType, KnownPipeline> g_knownPipelines;
 static std::optional<uint64_t> g_pipelineLayoutKey;
-static std::deque<PendingPipeline> g_pipelineQueue;
-static std::deque<PendingPipeline> g_backgroundPipelineQueue;
-static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
+static std::array<std::deque<PendingPipeline>, 4> g_pipelineQueues; // by PipelinePriority
+// queued or being compiled, with the queue it was last put in.
+static absl::flat_hash_map<PipelineRef, PipelinePriority> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
@@ -342,6 +354,7 @@ static bool register_sdl_vfs() {
 
 #if defined(__cpp_lib_atomic_ref)
 static std::atomic_ref queuedPipelines{detail::resources().stats.queuedPipelines};
+static std::atomic_ref queuedUberPipelines{detail::resources().stats.queuedUberPipelines};
 static std::atomic_ref createdPipelines{detail::resources().stats.createdPipelines};
 #else
 struct AtomicStatRef {
@@ -364,6 +377,7 @@ struct AtomicStatRef {
 };
 
 static AtomicStatRef queuedPipelines{detail::resources().stats.queuedPipelines};
+static AtomicStatRef queuedUberPipelines{detail::resources().stats.queuedUberPipelines};
 static AtomicStatRef createdPipelines{detail::resources().stats.createdPipelines};
 #endif
 
@@ -395,61 +409,81 @@ static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
   g_pipelineCacheWriterCv.notify_one();
 }
 
-template <typename Queue>
-static auto find_pending_pipeline(Queue& queue, PipelineRef hash) {
-  return std::find_if(queue.begin(), queue.end(), [=](const PendingPipeline& pending) { return pending.hash == hash; });
+static std::deque<PendingPipeline>& pipeline_queue(PipelinePriority priority) {
+  return g_pipelineQueues[underlying(priority)];
 }
 
-enum class PipelinePriority {
-  Background, // cache warmup
-  Normal,     // async skip draw
-  Blocking,   // wait for compilation before encoding the draw
-};
+static auto find_pending_pipeline(std::deque<PendingPipeline>& queue, PipelineRef hash) {
+  return std::ranges::find(queue, hash, &PendingPipeline::hash);
+}
+
+static std::deque<PendingPipeline>* next_pipeline_queue(PipelinePriority last) {
+  for (size_t i = 0; i <= underlying(last); ++i) {
+    if (!g_pipelineQueues[i].empty()) {
+      return &g_pipelineQueues[i];
+    }
+  }
+  return nullptr;
+}
+
+// the ubershader stands in for the others.
+static bool has_no_stand_in(ShaderType type) { return type != ShaderType::GX; }
 
 static void promote_pending_pipeline(PipelineRef hash, PipelinePriority priority) {
-  if (priority == PipelinePriority::Background) {
+  const auto pendingIt = g_pendingPipelines.find(hash);
+  if (pendingIt == g_pendingPipelines.end() || pendingIt->second <= priority) {
     return;
   }
+  auto& source = pipeline_queue(pendingIt->second);
+  // it's in no queue while a worker compiles it.
+  if (const auto it = find_pending_pipeline(source, hash); it != source.end()) {
+    pipeline_queue(priority).emplace_back(std::move(*it));
+    source.erase(it);
+  }
+  pendingIt->second = priority;
+}
 
-  auto backgroundIt = find_pending_pipeline(g_backgroundPipelineQueue, hash);
-  if (backgroundIt == g_backgroundPipelineQueue.end()) {
+static void move_pending_pipeline_to_front(PipelineRef hash, PipelinePriority priority) {
+  promote_pending_pipeline(hash, priority);
+  const auto pendingIt = g_pendingPipelines.find(hash);
+  if (pendingIt == g_pendingPipelines.end()) {
     return;
   }
-  if (priority == PipelinePriority::Blocking) {
-    g_pipelineQueue.emplace_front(std::move(*backgroundIt));
-  } else {
-    g_pipelineQueue.emplace_back(std::move(*backgroundIt));
+  auto& queue = pipeline_queue(pendingIt->second);
+  if (const auto it = find_pending_pipeline(queue, hash); it != queue.end()) {
+    std::rotate(queue.begin(), it, it + 1);
   }
-  g_backgroundPipelineQueue.erase(backgroundIt);
 }
 
-static std::optional<PendingPipeline> take_pending_pipeline(PipelineRef hash) {
-  auto priorityIt = find_pending_pipeline(g_pipelineQueue, hash);
-  if (priorityIt != g_pipelineQueue.end()) {
-    PendingPipeline pending = std::move(*priorityIt);
-    g_pipelineQueue.erase(priorityIt);
-    g_pendingPipelines.erase(hash);
-    return pending;
+// false if it isn't queued.
+static bool remove_queued_pipeline(PipelineRef hash) {
+  const auto pendingIt = g_pendingPipelines.find(hash);
+  if (pendingIt == g_pendingPipelines.end()) {
+    return false;
   }
-
-  auto backgroundIt = find_pending_pipeline(g_backgroundPipelineQueue, hash);
-  if (backgroundIt != g_backgroundPipelineQueue.end()) {
-    PendingPipeline pending = std::move(*backgroundIt);
-    g_backgroundPipelineQueue.erase(backgroundIt);
-    g_pendingPipelines.erase(hash);
-    return pending;
+  auto& queue = pipeline_queue(pendingIt->second);
+  const auto it = find_pending_pipeline(queue, hash);
+  if (it == queue.end()) {
+    return false;
   }
-
-  return std::nullopt;
+  queue.erase(it);
+  g_pendingPipelines.erase(pendingIt);
+  return true;
 }
 
-static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
+static void notify_pipeline_ready(ShaderType type, bool queued, uint32_t pipelineCount) {
+  g_pipelineReadyCv.notify_all();
   createdPipelines += pipelineCount;
-  if (queued && --queuedPipelines == 0 && g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
+  if (!queued) {
+    return;
+  }
+  if (has_no_stand_in(type)) {
+    --queuedUberPipelines;
+  }
+  if (--queuedPipelines == 0 && g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
     // Prune GPU cache entries after fully loading the pipeline cache.
     webgpu::cache_prune();
   }
-  g_pipelineReadyCv.notify_all();
 }
 
 template <typename Config>
@@ -490,15 +524,12 @@ static void store_pipeline_locked(PipelineRef hash, HashType cacheKey, CompiledP
   }
 }
 
-static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, NewPipelineCallback&& cb,
-                                      PipelinePriority priority = PipelinePriority::Normal) {
+static PipelineRef find_pipeline_impl(ShaderType type, PipelineRef runtimeKey, HashType cacheKey,
+                                      NewPipelineCallback&& cb, PipelinePriority priority) {
   ZoneScoped;
 
-  const bool blocking = priority == PipelinePriority::Blocking;
-  bool notifyWorker = false;
-  bool createdPipeline = false;
+  bool removedFromQueue = false;
   uint32_t pipelineCount = 0;
-  bool queued = false;
   {
     std::scoped_lock guard{g_pipelineMutex};
     if (const auto it = g_pipelines.find(runtimeKey); it != g_pipelines.end()) {
@@ -508,64 +539,37 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
       return runtimeKey;
     }
 
-    if (blocking) {
-      g_requiredPipelines.insert(runtimeKey);
-    }
-
-    if (g_pendingPipelines.contains(runtimeKey)) {
-      if (blocking && !g_hasPipelineThread) {
-        auto pending = take_pending_pipeline(runtimeKey);
-        if (pending) {
-          auto result = pending->create();
-          pipelineCount = result.pipeline_count();
-          store_pipeline_locked(runtimeKey, cacheKey, std::move(result));
-          g_pipelinesPerFrame += std::max(1u, pipelineCount);
-          createdPipeline = true;
-          queued = true;
-        }
-      } else {
+    if (g_hasPipelineThread || priority == PipelinePriority::Background) {
+      if (g_pendingPipelines.contains(runtimeKey)) {
         promote_pending_pipeline(runtimeKey, priority);
-        notifyWorker = priority != PipelinePriority::Background;
+        return runtimeKey;
       }
-    } else if (!g_hasPipelineThread && (blocking || g_pipelinesPerFrame < BuildPipelinesPerFrame)) {
+      pipeline_queue(priority).emplace_back(PendingPipeline{
+          .type = type,
+          .hash = runtimeKey,
+          .cacheKey = cacheKey,
+          .create = std::move(cb),
+      });
+      g_pendingPipelines.emplace(runtimeKey, priority);
+      ++queuedPipelines;
+      if (has_no_stand_in(type)) {
+        ++queuedUberPipelines;
+      }
+    } else {
+      removedFromQueue = remove_queued_pipeline(runtimeKey);
       auto result = cb();
       pipelineCount = result.pipeline_count();
       store_pipeline_locked(runtimeKey, cacheKey, std::move(result));
       g_pipelinesPerFrame += std::max(1u, pipelineCount);
-      createdPipeline = true;
-    } else {
-      PendingPipeline pending{
-          .hash = runtimeKey,
-          .cacheKey = cacheKey,
-          .create = std::move(cb),
-      };
-      switch (priority) {
-      case PipelinePriority::Background:
-        g_backgroundPipelineQueue.emplace_back(std::move(pending));
-        break;
-      case PipelinePriority::Normal:
-        g_pipelineQueue.emplace_back(std::move(pending));
-        break;
-      case PipelinePriority::Blocking:
-        g_pipelineQueue.emplace_back(std::move(pending));
-        break;
-      }
-      g_pendingPipelines.insert(runtimeKey);
-      ++queuedPipelines;
-      notifyWorker = true;
     }
   }
 
-  if (createdPipeline) {
-    notify_pipeline_ready(queued, pipelineCount);
+  if (g_hasPipelineThread) {
+    // not every worker takes every job
+    g_pipelineQueueCv.notify_all();
+  } else if (priority != PipelinePriority::Background) {
+    notify_pipeline_ready(type, removedFromQueue, pipelineCount);
   }
-
-  if (notifyWorker) {
-    g_pipelineQueueCv.notify_one();
-  }
-
-  // Queue the whole recorded pass before waiting. Encoding still waits for
-  // required pipelines, so compilation can overlap without dropping draws.
   return runtimeKey;
 }
 
@@ -574,7 +578,15 @@ static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& c
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
   return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+      type, runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+}
+
+static PipelineRef resolve_pipeline(const gx::UberPipelineConfig& config, const RenderTargetLayout& layout,
+                                    PipelinePriority priority) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(ShaderType::GXUber));
+  const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
+  return find_pipeline_impl(
+      ShaderType::GXUber, runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
@@ -582,8 +594,8 @@ static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
   return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; },
-      priority);
+      type, runtimeKey, cacheKey,
+      [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; }, priority);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
@@ -591,7 +603,7 @@ static PipelineRef resolve_pipeline(ShaderType type, const rmlui::PipelineConfig
                                     PipelinePriority priority) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   return find_pipeline_impl(
-      cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
+      type, cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
 }
 #endif
 
@@ -1003,27 +1015,22 @@ static void pipeline_cache_writer() {
   }
 }
 
-static void pipeline_worker() {
-#ifdef TRACY_ENABLE
-  tracy::SetThreadName("Pipeline compilation thread");
-#endif
-
+// takes no jobs with a priority below `last`.
+static void pipeline_worker(PipelinePriority last) {
   while (g_hasPipelineThread || g_pipelinesPerFrame < BuildPipelinesPerFrame) {
     PendingPipeline pending;
     {
       std::unique_lock lock{g_pipelineMutex};
       if (g_hasPipelineThread) {
         // Another worker may have consumed the remaining jobs since our last iteration.
-        g_pipelineQueueCv.wait(lock, [] {
-          return !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty() || g_pipelineThreadEnd;
-        });
-      } else if (g_pipelineQueue.empty() && g_backgroundPipelineQueue.empty()) {
+        g_pipelineQueueCv.wait(lock, [=] { return next_pipeline_queue(last) != nullptr || g_pipelineThreadEnd; });
+      } else if (next_pipeline_queue(last) == nullptr) {
         return;
       }
       if (g_pipelineThreadEnd) {
         break;
       }
-      auto& source = !g_pipelineQueue.empty() ? g_pipelineQueue : g_backgroundPipelineQueue;
+      auto& source = *next_pipeline_queue(last);
       pending = std::move(source.front());
       source.pop_front();
     }
@@ -1037,7 +1044,7 @@ static void pipeline_worker() {
     if (!g_hasPipelineThread) {
       g_pipelinesPerFrame += std::max(1u, pipelineCount);
     }
-    notify_pipeline_ready(true, pipelineCount);
+    notify_pipeline_ready(pending.type, true, pipelineCount);
   }
 }
 
@@ -1132,27 +1139,45 @@ static void stop_pipeline_cache_writer() {
   g_pipelineCacheWriteQueue.clear();
 }
 
-PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
+PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout) {
   remember_pipeline_config(ShaderType::Clear, config, current_frame(), false);
-  return resolve_pipeline(ShaderType::Clear, config, layout,
-                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+  // nothing stands in for a clear.
+  return resolve_pipeline(ShaderType::Clear, config, layout, PipelinePriority::Urgent);
 }
 
-PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout) {
   remember_pipeline_config(ShaderType::GX, config, current_frame(), false);
-  return resolve_pipeline(ShaderType::GX, config, layout,
-                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+  return resolve_pipeline(ShaderType::GX, config, layout, PipelinePriority::Draw);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
   remember_pipeline_config(ShaderType::Rml, config, 0, false);
-  return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking);
+  return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Draw);
 }
 #endif
 
+PipelineRef find_uber_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout) {
+  return resolve_pipeline(gx::uber_pipeline_config(config), layout, PipelinePriority::Urgent);
+}
+
+// forgets the warmup of a render target layout that is gone. a job some draw uses has a higher priority and stays.
+static void drop_queued_warmup() {
+  std::lock_guard lock{g_pipelineMutex};
+  for (const auto priority : {PipelinePriority::UberWarmup, PipelinePriority::Background}) {
+    for (const auto& pending : std::exchange(pipeline_queue(priority), {})) {
+      g_pendingPipelines.erase(pending.hash);
+      --queuedPipelines;
+      if (has_no_stand_in(pending.type)) {
+        --queuedUberPipelines;
+      }
+    }
+  }
+}
+
 void rebuild_pipeline_cache() {
   ZoneScoped;
+  drop_queued_warmup();
   const auto scene = scene_render_target_layout();
   auto offscreen = scene;
   offscreen.colorAttachmentCount = 1;
@@ -1169,13 +1194,40 @@ void rebuild_pipeline_cache() {
     }
   }
   std::ranges::sort(known, {}, &KnownPipeline::firstFrameUsed);
+  const auto forEachLayout = [&](const auto& resolve) {
+    resolve(scene);
+    if (offscreen.key != scene.key) {
+      resolve(offscreen);
+    }
+  };
+  // without pipeline threads every draw compiles its own shader, so nothing needs a stand-in.
+  if (g_hasPipelineThread) {
+    const auto warmUp = [&](const gx::UberPipelineConfig& config) {
+      forEachLayout([&](const auto& layout) { resolve_pipeline(config, layout, PipelinePriority::UberWarmup); });
+    };
+    for (const auto& pipeline : known) {
+      if (const auto* config = std::get_if<gx::PipelineConfig>(&pipeline.config)) {
+        warmUp(gx::uber_pipeline_config(*config));
+      }
+    }
+    std::ranges::for_each(gx::CommonUberPipelines, warmUp);
+    for (int mask = 1; mask < 8; ++mask) {
+      const clear::PipelineConfig config{
+          .clearColor = (mask & 1) != 0,
+          .clearAlpha = (mask & 2) != 0,
+          .clearDepth = (mask & 4) != 0,
+      };
+      forEachLayout([&](const auto& layout) {
+        resolve_pipeline(ShaderType::Clear, config, layout, PipelinePriority::UberWarmup);
+      });
+    }
+  }
   for (const auto& pipeline : known) {
     std::visit(
         [&](const auto& config) {
-          resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
-          if (offscreen.key != scene.key) {
-            resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
-          }
+          forEachLayout([&](const auto& layout) {
+            resolve_pipeline(pipeline.type, config, layout, PipelinePriority::Background);
+          });
         },
         pipeline.config);
   }
@@ -1194,8 +1246,17 @@ void initialize_pipeline_cache() {
     const auto workerCount = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
 
     for (unsigned int i = 0; i < workerCount; ++i) {
-      g_pipelineThreads.emplace_back(pipeline_worker);
+      g_pipelineThreads.emplace_back([] {
+        // the ubershader covers for these, so the game goes first.
+        thread::set_current({.name = "Aurora pipelines", .priority = thread::Priority::Low});
+        pipeline_worker(PipelinePriority::Background);
+      });
     }
+    // stays free for what a draw is waiting on, the others can be stuck in a long compile.
+    g_pipelineThreads.emplace_back([] {
+      thread::set_current({.name = "Aurora urgent pipelines"});
+      pipeline_worker(PipelinePriority::UberWarmup);
+    });
   }
 
   const size_t loadedCount = load_pipeline_cache();
@@ -1225,6 +1286,7 @@ void shutdown_pipeline_cache() {
     g_pipelineThreads.clear();
   }
   gx::clear_shader_module_cache();
+  gx::clear_uber_shader_cache();
   g_hasPipelineThread = false;
 
   stop_pipeline_cache_writer();
@@ -1233,14 +1295,13 @@ void shutdown_pipeline_cache() {
   g_pipelinesPerFrame = 0;
   g_gpuCachePrunePending = false;
   g_pipelines.clear();
-  g_requiredPipelines.clear();
   g_knownPipelines.clear();
   g_pipelineLayoutKey.reset();
-  g_pipelineQueue.clear();
-  g_backgroundPipelineQueue.clear();
+  g_pipelineQueues = {};
   g_pendingPipelines.clear();
 
   queuedPipelines = 0;
+  queuedUberPipelines = 0;
   createdPipelines = 0;
 }
 
@@ -1255,50 +1316,52 @@ void begin_pipeline_frame() {
 
 void end_pipeline_frame() {
   if (!g_hasPipelineThread) {
-    pipeline_worker();
+    pipeline_worker(PipelinePriority::Background);
   }
 }
 
-static thread_local bool t_requireReadyPipelines = false;
-
-RequireReadyPipelinesScope::RequireReadyPipelinesScope(bool enabled) noexcept : m_previous(t_requireReadyPipelines) {
-  t_requireReadyPipelines = enabled;
-}
-
-RequireReadyPipelinesScope::~RequireReadyPipelinesScope() noexcept { t_requireReadyPipelines = m_previous; }
-
-static void move_pending_pipeline_to_front(PipelineRef hash) {
-  const auto it = find_pending_pipeline(g_pipelineQueue, hash);
-  if (it == g_pipelineQueue.end()) {
-    promote_pending_pipeline(hash, PipelinePriority::Blocking);
-    return;
-  }
-  if (it != g_pipelineQueue.begin()) {
-    PendingPipeline pending = std::move(*it);
-    g_pipelineQueue.erase(it);
-    g_pipelineQueue.emplace_front(std::move(pending));
-  }
-}
-
-bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
-  std::unique_lock guard{g_pipelineMutex};
-  if (g_requiredPipelines.contains(ref)) {
-    g_pipelineReadyCv.wait(guard, [=] { return g_pipelines.contains(ref) || g_pipelineThreadEnd; });
-  } else if (t_requireReadyPipelines && g_hasPipelineThread && !g_pipelines.contains(ref) &&
-             g_pendingPipelines.contains(ref)) {
-    move_pending_pipeline_to_front(ref);
-    g_pipelineQueueCv.notify_one();
-    g_pipelineReadyCv.wait(guard, [=] {
-      return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
-    });
-  }
-
+static const CompiledPipeline* find_ready_pipeline_locked(PipelineRef ref) {
   const auto it = g_pipelines.find(ref);
-  if (it == g_pipelines.end() || !it->second.main) {
-    return false;
+  return it != g_pipelines.end() && it->second.main ? &it->second : nullptr;
+}
+
+bool is_pipeline_ready(PipelineRef ref) {
+  std::lock_guard lock{g_pipelineMutex};
+  return find_ready_pipeline_locked(ref) != nullptr;
+}
+
+bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) { return get_pipeline(ref, 0, pipeline) != 0; }
+
+PipelineRef get_pipeline(PipelineRef ref, PipelineRef standIn, CompiledPipeline& pipeline) {
+  std::unique_lock guard{g_pipelineMutex};
+  PipelineRef found = 0;
+  const auto settled = [&] {
+    for (const auto candidate : {ref, standIn}) {
+      if (const auto* ready = find_ready_pipeline_locked(candidate)) {
+        pipeline = *ready;
+        found = candidate;
+        return true;
+      }
+    }
+    // one that failed isn't pending any more, so keep waiting only while the other one can still make it.
+    return !g_hasPipelineThread || g_pipelineThreadEnd ||
+           (!g_pendingPipelines.contains(ref) && !g_pendingPipelines.contains(standIn));
+  };
+  if (!settled()) {
+    ZoneScopedN("Wait for pipeline");
+    const auto start = std::chrono::steady_clock::now();
+    // the urgent worker is for the stand-in, the pipeline itself can keep it busy much longer.
+    move_pending_pipeline_to_front(ref, g_pendingPipelines.contains(standIn) ? PipelinePriority::Draw
+                                                                             : PipelinePriority::Urgent);
+    move_pending_pipeline_to_front(standIn, PipelinePriority::Urgent);
+    g_pipelineQueueCv.notify_all();
+    g_pipelineReadyCv.wait(guard, settled);
+    const std::chrono::duration<double, std::milli> waited = std::chrono::steady_clock::now() - start;
+    if (waited.count() >= 10.0) {
+      Log.info("Waited {:.1f} ms for pipeline {:x} or {:x}", waited.count(), ref, standIn);
+    }
   }
-  pipeline = it->second;
-  return true;
+  return found;
 }
 
 } // namespace aurora::gfx

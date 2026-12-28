@@ -18,6 +18,7 @@
 #include "gx/frame_interpolation.hpp"
 #include "gx/shader_info.hpp"
 #include "gx/texture.hpp"
+#include "gx/uber_shader.hpp"
 #include "internal.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -93,11 +94,6 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
                                                    wgpu::TextureFormat::RGBA8Unorm, 1, key.format);
     ref.key = key;
   }
-  if (ref.revision == 0 || s_copyFrame - ref.producedFrame > 1) {
-    ref.consecutiveFrames = 0;
-  } else if (s_copyFrame != ref.producedFrame) {
-    ++ref.consecutiveFrames;
-  }
   ref.producedFrame = s_copyFrame;
   ++ref.revision;
   g_gxState.copyTextures[key.dest] = ref;
@@ -166,6 +162,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 }
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
+UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
 gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept { return {.size = 1}; }
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
@@ -250,6 +247,16 @@ template <>
 PipelineRef pipeline_ref<gx::PipelineConfig>(const gx::PipelineConfig& config) {
   return 0;
 }
+namespace testing {
+AuroraShaderMode shaderMode = AURORA_SHADER_MODE_AUTO;
+bool pipelineReady = true;
+unsigned readyChecks = 0;
+} // namespace testing
+bool is_pipeline_ready(PipelineRef) {
+  ++testing::readyChecks;
+  return testing::pipelineReady;
+}
+PipelineRef find_uber_pipeline(const gx::PipelineConfig&, const RenderTargetLayout&) { return 1; }
 gx::DrawData g_testLastDraw{};
 uint32_t g_testDrawCount = 0;
 std::atomic<uint32_t> g_testProcessedDrawCount{0};
@@ -399,6 +406,8 @@ void wgpuTextureAddRef(WGPUTexture) {}
 void wgpuTextureViewAddRef(WGPUTextureView) {}
 void wgpuInstanceAddRef(WGPUInstance) {}
 }
+
+AuroraShaderMode aurora_get_shader_mode() { return aurora::gfx::testing::shaderMode; }
 
 void aurora::gfx::push_debug_group(std::string) {}
 void push_debug_group(const char*) {}

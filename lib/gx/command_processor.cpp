@@ -13,6 +13,7 @@
 #include "regs.hpp"
 #include "shader_info.hpp"
 #include "texture.hpp"
+#include "uber_shader.hpp"
 
 #include <absl/container/flat_hash_map.h>
 #include <aurora/dl.hpp>
@@ -131,6 +132,8 @@ struct DrawCache {
   PipelineConfig config{};
   ShaderInfo shaderInfo{};
   gfx::PipelineRef pipelineRef{};
+  gfx::PipelineRef uberPipelineRef = 0; // looked up once a draw needs it
+  bool pipelineReady = false;
   GXBindGroups bindGroups{};
   uint64_t bindGeneration = 0;
   GXVtxFmt fmt = GX_MAX_VTXFMT;
@@ -140,6 +143,8 @@ struct DrawCache {
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
+  // storage word of the ubershader config pushed for each pipeline this frame.
+  absl::flat_hash_map<gfx::PipelineRef, u32> uberConfigs;
   GXVtxFmt lastDrawFmt = GX_MAX_VTXFMT;
   // Frame interpolation state of the cached uniform block.
   uint32_t interpUniformBase = UINT32_MAX;
@@ -304,13 +309,23 @@ gfx::Range push_fog_range_lut(const FogRangeLutKey& key) {
   return gfx::push_storage(reinterpret_cast<const u8*>(lut.data()), lut.size() * sizeof(f32));
 }
 
-// Room for a fog range LUT (one float per pixel column) pushed alongside a draw.
-constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
+u32 resolve_uber_config(DrawCache& cache) {
+  const auto [it, inserted] = cache.uberConfigs.try_emplace(cache.pipelineRef, NoUberConfig);
+  if (inserted) {
+    it->second = gfx::push_storage(build_uber_config(cache.config.shaderConfig, cache.shaderInfo)).offset / sizeof(u32);
+  }
+  return it->second;
+}
+
+// room for what a draw may push besides its arrays: a fog range LUT (one float per pixel column) and its
+// ubershader config.
+constexpr size_t DrawStateReserve = 16384 * sizeof(f32) + sizeof(UberConfig);
+constexpr size_t DrawStateAllocations = 2;
 
 // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
 // large draws and renders incomplete, instead of aborting the process.
 bool prepare_draw_staging(size_t vertBytes, size_t indexBytes) noexcept {
-  size_t storageBytes = FogRangeLutReserve;
+  size_t storageBytes = DrawStateReserve;
   struct Upload {
     AttrArray* array;
     u32 capacity;
@@ -339,7 +354,7 @@ bool prepare_draw_staging(size_t vertBytes, size_t indexBytes) noexcept {
   }
   // leave room for a late resolve after the last draw.
   const auto fits = [&](size_t bytes) {
-    return gfx::draw_space_available(vertBytes, indexBytes, bytes, count + 1, 2 * MaxUniformSize);
+    return gfx::draw_space_available(vertBytes, indexBytes, bytes, count + DrawStateAllocations, 2 * MaxUniformSize);
   };
   const bool reserve = fits(storageBytes + spare);
   if (reserve || (spare && fits(storageBytes))) {
@@ -607,6 +622,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     populate_pipeline_config(cache.config, prim, fmt);
     cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
     cache.pipelineRef = gfx::pipeline_ref(cache.config);
+    cache.uberPipelineRef = 0;
+    cache.pipelineReady = false;
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
@@ -699,6 +716,19 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
 
+  const auto shaderMode = aurora_get_shader_mode();
+  if (shaderMode == AURORA_SHADER_MODE_AUTO && !cache.pipelineReady) {
+    cache.pipelineReady = gfx::is_pipeline_ready(cache.pipelineRef);
+  }
+  const bool usesUber =
+      shaderMode == AURORA_SHADER_MODE_UBER || (shaderMode == AURORA_SHADER_MODE_AUTO && !cache.pipelineReady);
+  if (usesUber) {
+    if (cache.uberPipelineRef == 0) {
+      cache.uberPipelineRef = gfx::find_uber_pipeline(cache.config, gfx::get_render_target_layout());
+    }
+    immediates.uberConfig = resolve_uber_config(cache);
+  }
+
   state.dirty &= ~DirtyImmediates;
 
   uint16_t instanceCount = 1;
@@ -711,7 +741,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   cache.lastDrawFmt = fmt;
   gfx::push_draw_command(DrawData{
-      .pipeline = cache.pipelineRef,
+      .pipeline = shaderMode == AURORA_SHADER_MODE_UBER ? cache.uberPipelineRef : cache.pipelineRef,
+      .uberPipeline = usesUber ? cache.uberPipelineRef : 0,
       .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
       .vertRange = vertRange,
       .idxRange = idxRange,
@@ -825,7 +856,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     if (vtxSize && totalVtxBytes < batch.size() && reader.remaining() >= 3 &&
         reader.data()[reader.offset()] == opcode &&
         gfx::draw_space_available(batch.size(), indexBytes + batch.size() / vtxSize * 3 * sizeof(u16),
-                                  FogRangeLutReserve, 1, 2 * MaxUniformSize)) {
+                                  DrawStateReserve, DrawStateAllocations, 2 * MaxUniformSize)) {
       auto next = reader;
       while (next.remaining() >= 3 && next.read<u8>() == opcode) {
         const u16 count = next.read<u16>();
@@ -1040,12 +1071,6 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.clamp = clamp;
       g_gxState.dirty |= DirtyPipeline;
     }
-  } else if (subCmd == GX_AURORA_SET_DRAWS_BLOCKING) {
-    const bool blocking = reader.read<u8>() != 0;
-    if (g_gxState.drawsBlocking != blocking) {
-      g_gxState.drawsBlocking = blocking;
-      g_gxState.dirty |= DirtyPipeline;
-    }
   } else if (subCmd == GX_AURORA_INVALIDATE_TEX_ALL) {
     texture::invalidate_sources();
   } else if (subCmd == GX_AURORA_LOAD_COPY_SRC) {
@@ -1148,6 +1173,7 @@ void clear_draw_cache() noexcept {
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
+  sDrawCache.uberConfigs.clear();
 }
 
 void clear_staged_arrays() noexcept {

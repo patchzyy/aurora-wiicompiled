@@ -135,7 +135,6 @@ struct ResolveOptions {
   float copyFilterRowStride = 1.f;
   bool clampTop = false;
   bool clampBottom = false;
-  bool persistent = false;
   bool captureDepthSnapshot = false; // display copies only
 };
 

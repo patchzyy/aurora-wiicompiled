@@ -7,7 +7,6 @@
 #include "../window.hpp"
 
 #include <aurora/aurora.h>
-#include <dolphin/gx/GXAurora.h>
 
 #include <algorithm>
 #include <array>
@@ -477,7 +476,7 @@ void notify_guest_write(const void* hostPtr, size_t size) noexcept {
 } // namespace aurora::gfx::presentation
 
 namespace {
-std::atomic_bool g_skipUnreadyPipelines = true;
+std::atomic<AuroraShaderMode> g_shaderMode = AURORA_SHADER_MODE_AUTO;
 } // namespace
 
 void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callback) {
@@ -547,14 +546,13 @@ bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos) {
   return true;
 }
 
-void aurora_set_skip_unready_pipelines(bool enabled) {
-  g_skipUnreadyPipelines.store(enabled, std::memory_order_release);
-  AuroraSetDrawsBlocking(!enabled);
-}
+void aurora_set_shader_mode(AuroraShaderMode mode) { g_shaderMode.store(mode, std::memory_order_release); }
 
-bool aurora_get_skip_unready_pipelines() { return g_skipUnreadyPipelines.load(std::memory_order_acquire); }
+AuroraShaderMode aurora_get_shader_mode() { return g_shaderMode.load(std::memory_order_acquire); }
 
 uint32_t aurora_get_queued_pipeline_count() { return aurora_get_stats()->queuedPipelines; }
+
+uint32_t aurora_get_queued_uber_pipeline_count() { return aurora_get_stats()->queuedUberPipelines; }
 
 void aurora_set_disable_copy_filter(bool disabled) { aurora::g_config.disableCopyFilter = disabled; }
 

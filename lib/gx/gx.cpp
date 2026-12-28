@@ -109,8 +109,9 @@ wgpu::CompareFunction to_compare_function(GXCompare func) {
 
 wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, GXBlendFactor dstFac, GXLogicOp op,
                                 u32 dstAlpha, bool dualSource) {
+  const auto blend = resolve_blend(mode, srcFac, dstFac, op);
   wgpu::BlendComponent colorBlendComponent;
-  switch (mode) {
+  switch (blend.mode) {
     DEFAULT_FATAL("unsupported blend mode {}", underlying(mode));
   case GX_BM_NONE:
     colorBlendComponent = {
@@ -122,8 +123,8 @@ wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, GXBlendF
   case GX_BM_BLEND:
     colorBlendComponent = {
         .operation = wgpu::BlendOperation::Add,
-        .srcFactor = to_blend_factor(srcFac, false),
-        .dstFactor = to_blend_factor(dstFac, true),
+        .srcFactor = to_blend_factor(blend.src, false),
+        .dstFactor = to_blend_factor(blend.dst, true),
     };
     break;
   case GX_BM_SUBTRACT:
@@ -133,57 +134,12 @@ wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, GXBlendF
         .dstFactor = wgpu::BlendFactor::One,
     };
     break;
-  case GX_BM_LOGIC:
-    // WebGPU has no fixed-function integer logic op; approximate the rest with blending.
-    switch (op) {
-    case GX_LO_CLEAR:
-      colorBlendComponent = {
-          .operation = wgpu::BlendOperation::Add,
-          .srcFactor = wgpu::BlendFactor::Zero,
-          .dstFactor = wgpu::BlendFactor::Zero,
-      };
-      break;
-    case GX_LO_INVAND:
-      colorBlendComponent = {
-          .operation = wgpu::BlendOperation::Add,
-          .srcFactor = wgpu::BlendFactor::Zero,
-          .dstFactor = wgpu::BlendFactor::OneMinusSrc,
-      };
-      break;
-    case GX_LO_OR:
-      colorBlendComponent = {
-          .operation = wgpu::BlendOperation::Max,
-          .srcFactor = wgpu::BlendFactor::One,
-          .dstFactor = wgpu::BlendFactor::One,
-      };
-      break;
-    case GX_LO_AND:
-    case GX_LO_REVAND:
-    case GX_LO_XOR:
-    case GX_LO_NOR:
-    case GX_LO_EQUIV:
-    case GX_LO_INV:
-    case GX_LO_REVOR:
-    case GX_LO_INVCOPY:
-    case GX_LO_INVOR:
-    case GX_LO_NAND:
-    case GX_LO_SET:
-    default:
-    case GX_LO_COPY:
-      colorBlendComponent = {
-          .operation = wgpu::BlendOperation::Add,
-          .srcFactor = wgpu::BlendFactor::One,
-          .dstFactor = wgpu::BlendFactor::Zero,
-      };
-      break;
-    case GX_LO_NOOP:
-      colorBlendComponent = {
-          .operation = wgpu::BlendOperation::Add,
-          .srcFactor = wgpu::BlendFactor::Zero,
-          .dstFactor = wgpu::BlendFactor::One,
-      };
-      break;
-    }
+  case GX_BM_LOGIC: // GX_LO_OR
+    colorBlendComponent = {
+        .operation = wgpu::BlendOperation::Max,
+        .srcFactor = wgpu::BlendFactor::One,
+        .dstFactor = wgpu::BlendFactor::One,
+    };
     break;
   }
   if (dualSource) {
@@ -247,6 +203,32 @@ wgpu::PrimitiveState to_primitive_state(GXCullMode gx_cullMode) {
   };
 }
 } // namespace
+
+BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op) noexcept {
+  switch (mode) {
+  case GX_BM_BLEND:
+    if (src == GX_BL_ONE && dst == GX_BL_ZERO) {
+      return {};
+    }
+    return {mode, src, dst};
+  case GX_BM_LOGIC:
+    // WebGPU has no fixed-function integer logic op; approximate the rest with blending.
+    switch (op) {
+    case GX_LO_CLEAR:
+      return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_ZERO};
+    case GX_LO_INVAND:
+      return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_INVSRCCLR};
+    case GX_LO_NOOP:
+      return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_ONE};
+    case GX_LO_OR:
+      return {.mode = mode};
+    default:
+      return {};
+    }
+  default:
+    return {.mode = mode};
+  }
+}
 
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept {
   sPendingViewportPolicy.store(policy, std::memory_order_release);
@@ -514,7 +496,31 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
       .multisample = wgpu::MultisampleState{.count = layout.sampleCount},
       .fragment = &fragmentState,
   };
-  return g_device.CreateRenderPipeline(&descriptor);
+  if (!options.optional) {
+    return g_device.CreateRenderPipeline(&descriptor);
+  }
+  // only the async version hands errors back to us
+  wgpu::RenderPipeline pipeline;
+  const auto future = g_device.CreateRenderPipelineAsync(
+      &descriptor, wgpu::CallbackMode::WaitAnyOnly,
+      [&](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline created, wgpu::StringView message) {
+        if (status == wgpu::CreatePipelineAsyncStatus::Success) {
+          pipeline = std::move(created);
+        } else {
+          Log.error("Failed to create {}: {}", label, std::string_view{message});
+        }
+      });
+  webgpu::g_instance.WaitAny(future, UINT64_MAX);
+  return pipeline;
+}
+
+uint32_t normal_attachment(const gfx::RenderTargetLayout& layout) noexcept {
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Normal) {
+      return i;
+    }
+  }
+  return UINT32_MAX;
 }
 
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {

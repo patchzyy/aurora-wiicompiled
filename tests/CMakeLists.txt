@@ -326,6 +326,24 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gfx_readback_tests)
   gtest_discover_tests(gfx_readback_tests)
 
+  add_executable(uber_shader_tests
+    uber_shader_test.cpp
+  )
+  target_include_directories(uber_shader_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(uber_shader_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(uber_shader_tests PRIVATE
+    sqlite3
+    ${aurora_test_renderer_libs}
+    absl::flat_hash_map
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(uber_shader_tests)
+  gtest_discover_tests(uber_shader_tests PROPERTIES TIMEOUT 3600)
+
   add_executable(vulkan_surface_tests
     vulkan_surface_test.cpp
   )

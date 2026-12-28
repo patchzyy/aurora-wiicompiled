@@ -543,7 +543,6 @@ void start_offscreen(uint32_t width, uint32_t height) {
       .clearDepth = true,
       .hasDepth = true,
       .hasStencil = false,
-      .requireReadyPipelines = true,
   };
   set_single_color_target(newPass, g_recorder.offscreenColor.format, {width, height}, g_recorder.offscreenColor.view);
   current_render_passes().emplace_back(std::move(newPass));
@@ -892,7 +891,7 @@ void push_draw_command(clear::DrawData data) {
 
 template <>
 PipelineRef pipeline_ref(const clear::PipelineConfig& config) {
-  return find_pipeline(config, get_render_target_layout(), gx::g_gxState.drawsBlocking);
+  return find_pipeline(config, get_render_target_layout());
 }
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
@@ -900,7 +899,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                        GXPixelFmt sourceFormat, const ResolveOptions& options) {
   // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
-  prevPass.requireReadyPipelines |= options.persistent;
   // sample the displayed scene before the copy's clear starts the next pass
   prevPass.captureDepthSnapshot = options.captureDepthSnapshot && prevPass.msaaSamples == 1;
   g_recorder.hasDepthSnapshotPass |= prevPass.captureDepthSnapshot;
@@ -951,7 +949,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       .clearDepth = clearDepth && fullTarget,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
-      .requireReadyPipelines = g_recorder.inOffscreen,
   };
   const bool fullColorClear = clearColor && clearAlpha && fullTarget;
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
@@ -1309,7 +1306,7 @@ void push_draw_command(rmlui::DrawData data) {
 
 template <>
 PipelineRef pipeline_ref(const gx::PipelineConfig& config) {
-  return find_pipeline(config, get_render_target_layout(), gx::g_gxState.drawsBlocking);
+  return find_pipeline(config, get_render_target_layout());
 }
 
 #ifdef AURORA_ENABLE_RMLUI

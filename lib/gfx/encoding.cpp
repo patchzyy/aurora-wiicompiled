@@ -116,7 +116,6 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   gx::reset_encode_state();
   // Renderers skip state their previous draw set, so switching renderers forgets it.
   DrawEncoder lastEncoder = nullptr;
-  const RequireReadyPipelinesScope requireReady{passInfo.requireReadyPipelines};
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
 #endif

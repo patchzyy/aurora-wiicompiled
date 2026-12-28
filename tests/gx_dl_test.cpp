@@ -4,6 +4,7 @@
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
 #include "gx/pipeline.hpp"
+#include "gx/uber_shader.hpp"
 #include "gfx/resources.hpp"
 #include <aurora/gfx.h>
 
@@ -22,6 +23,9 @@ extern unsigned vertexUploads;
 extern bool mergeDraws;
 extern uint64_t guestGeneration;
 extern size_t generationSpan;
+extern AuroraShaderMode shaderMode;
+extern bool pipelineReady;
+extern unsigned readyChecks;
 } // namespace testing
 } // namespace aurora::gfx
 
@@ -404,6 +408,57 @@ TEST_F(GXFifoTest, LargeArrayGrowthLeavesSpaceForOtherArrays) {
   fifo::clear_staged_arrays();
   stub::storageData.clear();
   stub::guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+}
+
+TEST_F(GXFifoTest, UbershaderConfigIsRecordedUntilTheDrawsPipelineIsReady) {
+  namespace stub = aurora::gfx::testing;
+  namespace fifo = aurora::gx::fifo;
+  using aurora::gx::NoUberConfig;
+  constexpr size_t configSize = sizeof(aurora::gx::UberConfig);
+  const auto& last = aurora::gfx::g_testLastDraw;
+  std::vector<u8> draw;
+  draw_cmd(draw, op(GX_TRIANGLES, GX_VTXFMT0), 3, {0, 1, 2});
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  fifo::clear_draw_cache();
+  stub::storageData.clear();
+
+  stub::pipelineReady = false;
+  decode_fifo(draw);
+  EXPECT_EQ(last.immediateData.uberConfig, 0u);
+  EXPECT_NE(last.uberPipeline, 0u);
+  EXPECT_NE(last.pipeline, last.uberPipeline);
+  decode_fifo(draw);
+  EXPECT_EQ(stub::storageData.size(), configSize);
+  // storage from an earlier frame may be overwritten
+  fifo::clear_draw_cache();
+  decode_fifo(draw);
+  EXPECT_EQ(stub::storageData.size(), 2 * configSize);
+  EXPECT_EQ(last.immediateData.uberConfig, configSize / sizeof(u32));
+
+  stub::pipelineReady = true;
+  decode_fifo(draw);
+  EXPECT_EQ(last.immediateData.uberConfig, NoUberConfig);
+  EXPECT_EQ(last.uberPipeline, 0u);
+  const auto checks = stub::readyChecks;
+  decode_fifo(draw);
+  EXPECT_EQ(stub::readyChecks, checks);
+
+  stub::shaderMode = AURORA_SHADER_MODE_UBER;
+  decode_fifo(draw);
+  EXPECT_NE(last.immediateData.uberConfig, NoUberConfig);
+  EXPECT_EQ(last.pipeline, last.uberPipeline);
+
+  stub::shaderMode = AURORA_SHADER_MODE_EXACT;
+  stub::pipelineReady = false;
+  gxState().dirty |= aurora::gx::DirtyPipeline;
+  decode_fifo(draw);
+  EXPECT_EQ(last.immediateData.uberConfig, NoUberConfig);
+  EXPECT_EQ(last.uberPipeline, 0u);
+
+  stub::shaderMode = AURORA_SHADER_MODE_AUTO;
+  stub::pipelineReady = true;
+  fifo::clear_draw_cache();
+  stub::storageData.clear();
 }
 
 TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
