@@ -210,6 +210,8 @@ void shutdown() { stop_worker(); }
 void begin_frame() noexcept {
   sFrameDrains = 0;
   sFrameActive = true;
+  // commands written between frames could not be published
+  publish();
 }
 
 void end_frame() noexcept {

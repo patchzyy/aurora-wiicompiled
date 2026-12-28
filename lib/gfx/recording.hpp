@@ -15,6 +15,10 @@ struct FramePacket;
 struct RecordedFrame {
   FramePacket* packet;
   size_t frameSlot;
+  // the frame draws over what the previous one left in the efb
+  bool loadsEfb;
+  // part of the picture it shows was drawn by an earlier frame
+  bool splitsPicture;
 };
 
 void begin_recording(FramePacket& packet, size_t frameSlot);
@@ -132,7 +136,7 @@ struct ResolveOptions {
   bool clampTop = false;
   bool clampBottom = false;
   bool persistent = false;
-  bool captureDepthSnapshot = false;
+  bool captureDepthSnapshot = false; // display copies only
 };
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,

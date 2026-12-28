@@ -383,7 +383,8 @@ static TextureWithSampler create_depth_texture(uint32_t width, uint32_t height) 
   const auto format = g_graphicsConfig.depthFormat;
   const wgpu::TextureDescriptor textureDescriptor{
       .label = "Depth texture",
-      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
+               wgpu::TextureUsage::CopyDst,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = format,
@@ -425,7 +426,7 @@ static TextureWithSampler create_normal_texture(uint32_t width, uint32_t height)
   const wgpu::Extent3D size{width, height, 1};
   const wgpu::TextureDescriptor desc{
       .label = "Scene normals",
-      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc,
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
       .size = size,
       .format = NormalBufferFormat,
   };

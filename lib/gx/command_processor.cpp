@@ -392,7 +392,8 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       if (reg_get(value, 8, 24) == 0x48) {
         return {static_cast<u32>(reader.offset()), false, true, static_cast<u16>(value)};
       }
-      if (reg_get(value, 8, 24) == GX_BP_REG_DRAWDONE) {
+      // only this value raises the finish interrupt
+      if (reg_get(value, 8, 24) == GX_BP_REG_DRAWDONE && reg_get(value, 8, 0) == 2) {
         return {static_cast<u32>(reader.offset()), true};
       }
       break;

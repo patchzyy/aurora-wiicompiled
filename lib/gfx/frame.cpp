@@ -339,6 +339,48 @@ void submit_staging(const FramePacket& frame) {
   }
 }
 
+// what a replayed frame found in the efb. only the render worker touches it
+std::vector<wgpu::Texture> g_efbBackup;
+
+std::vector<wgpu::Texture> efb_textures() {
+  std::vector<wgpu::Texture> textures{webgpu::g_frameBuffer.texture, webgpu::g_depthBuffer.texture};
+  if (webgpu::g_graphicsConfig.normalBuffer) {
+    textures.push_back(webgpu::g_normalBuffer.texture);
+  }
+  return textures;
+}
+
+void copy_textures(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& from,
+                   const std::vector<wgpu::Texture>& to) {
+  for (size_t i = 0; i < from.size(); ++i) {
+    const wgpu::TexelCopyTextureInfo src{.texture = from[i]};
+    const wgpu::TexelCopyTextureInfo dst{.texture = to[i]};
+    const wgpu::Extent3D size{from[i].GetWidth(), from[i].GetHeight(), 1};
+    cmd.CopyTextureToTexture(&src, &dst, &size);
+  }
+}
+
+void back_up_efb(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& efb) {
+  g_efbBackup.resize(efb.size());
+  for (size_t i = 0; i < efb.size(); ++i) {
+    const auto& source = efb[i];
+    auto& backup = g_efbBackup[i];
+    if (backup && backup.GetWidth() == source.GetWidth() && backup.GetHeight() == source.GetHeight() &&
+        backup.GetFormat() == source.GetFormat() && backup.GetSampleCount() == source.GetSampleCount()) {
+      continue;
+    }
+    const wgpu::TextureDescriptor descriptor{
+        .label = "EFB backup",
+        .usage = source.GetUsage(),
+        .size = {source.GetWidth(), source.GetHeight(), 1},
+        .format = source.GetFormat(),
+        .sampleCount = source.GetSampleCount(),
+    };
+    backup = g_device.CreateTexture(&descriptor);
+  }
+  copy_textures(cmd, efb, g_efbBackup);
+}
+
 // Frees what a load burst left behind, one buffer per frame. The list is ordered by last use, so a steady load never
 // reaches the front.
 void trim_staging_pool() {
@@ -729,6 +771,7 @@ void shutdown() {
   for (auto& packet : g_framePackets) {
     packet = {};
   }
+  g_efbBackup.clear();
   g_stagingPool.reset();
 
   shutdown_recording();
@@ -823,35 +866,49 @@ void end_frame(EndFrameCallback callback) {
   }
   end_pipeline_frame();
   ++g_frameIndex;
+  // draws from an earlier frame can't be replayed, and webgpu's compatibility mode can't copy a multisampled efb
+  if (recorded.splitsPicture ||
+      (recorded.loadsEfb && !webgpu::g_hasCoreFeatures && webgpu::g_graphicsConfig.msaaSamples > 1)) {
+    gx::mark_frame_interpolation_replay_unsafe();
+  }
+  auto keptEfb = recorded.loadsEfb ? efb_textures() : std::vector<wgpu::Texture>{};
   // Interpolated copies are written into the mapped staging buffers, so this precedes the unmap.
   gx::finalize_frame_interpolation();
   const uint32_t interpolationSlots =
       gx::has_interpolated_frame() && gx::frame_interpolation_replay_safe() ? gx::interpolated_frame_count() : 0;
 
-  render_worker::enqueue_end_frame(frameId, [frameSlot, interpolationSlots, callback = std::move(callback)]() mutable {
+  render_worker::enqueue_end_frame(frameId, [frameSlot, interpolationSlots, keptEfb = std::move(keptEfb),
+                                             callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
     submit_staging(packet);
     unmap_staging(packet.textureStaging);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
-    // Slots may be skipped, so the first one actually encoded uploads the textures.
-    bool texturesUploaded = false;
+    // Slots may be skipped, so the first one actually encoded uploads the textures and backs up the EFB.
+    bool prepared = false;
     const InterpolationReplay replay{
         .slots = interpolationSlots,
         .encode =
-            [&packet, &texturesUploaded](wgpu::CommandEncoder& cmd, uint32_t slot) {
-              if (!texturesUploaded) {
+            [&packet, &prepared, &keptEfb](wgpu::CommandEncoder& cmd, uint32_t slot) {
+              if (!prepared) {
                 for (const auto& op : packet.ops) {
                   detail::encode_texture_uploads(cmd, op);
                 }
-                texturesUploaded = true;
+                if (!keptEfb.empty()) {
+                  back_up_efb(cmd, keptEfb);
+                }
+                prepared = true;
               }
               gx::g_interpolationEncodeSlot = static_cast<int>(slot);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op);
               }
               gx::g_interpolationEncodeSlot = -1;
+              // replays submit first, so the next one and the native frame need the efb back
+              if (!keptEfb.empty()) {
+                copy_textures(cmd, g_efbBackup, keptEfb);
+              }
             },
     };
     g_resources.stats.drawCallCount = stats.drawCallCount;
