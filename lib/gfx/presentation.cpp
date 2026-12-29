@@ -631,7 +631,7 @@ uint64_t wanted_spacing(uint64_t stepNanos) noexcept {
 // At the game's own rate the frames can be shown as they are.
 bool is_frame_rate(uint64_t spacingNanos, uint64_t stepNanos) noexcept {
   const uint64_t difference = spacingNanos > stepNanos ? spacingNanos - stepNanos : stepNanos - spacingNanos;
-  return difference * 100 < stepNanos * 2;
+  return difference * 100 < stepNanos;
 }
 
 // How long before a vblank the compositor takes the image it shows at that vblank.
@@ -695,7 +695,7 @@ bool blends_pictures() noexcept {
   }
   const uint64_t refresh = window::refresh_period_nanos();
   // A display no faster than the game shows no more, but at another rate than the game's it needs its own moments.
-  return !is_frame_rate(refresh != 0 ? std::max(spacing, refresh) : spacing, step);
+  return !is_frame_rate(shows_at_once() ? spacing : std::max(spacing, refresh), step);
 }
 
 uint32_t step_retraces() noexcept {
@@ -945,7 +945,7 @@ bool aurora_display_shows_interpolation() {
   using namespace aurora::gfx::presentation;
   const uint64_t refresh = aurora::window::refresh_period_nanos();
   const uint64_t step = step_nanos();
-  return refresh == 0 || step == 0 || !is_frame_rate(refresh, step);
+  return shows_at_once() || refresh == 0 || step == 0 || !is_frame_rate(refresh, step);
 }
 
 void aurora_report_producer_paced(bool paced) { aurora::gx::report_producer_paced(paced); }
@@ -1005,6 +1005,8 @@ void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
   aurora::gx::set_frame_interpolation_fps(targetFps);
   aurora::gfx::presentation::reset_picture_budget();
 }
+
+void aurora_set_pane_handover(bool enabled) { aurora::gx::enable_pane_handover(enabled); }
 
 void aurora_set_frame_interpolation_ahead(float steps) {
   aurora::gfx::presentation::g_picturesAhead.store(std::clamp(steps, 0.f, 1.f), std::memory_order_relaxed);

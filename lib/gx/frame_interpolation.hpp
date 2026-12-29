@@ -10,10 +10,7 @@
 #include <span>
 #include <vector>
 
-// Frame interpolation: shows pictures between two consecutive 60 Hz guest frames, at the display's own rate or any
-// other, by drawing the frame again with everything that changes smoothly blended. gfx/picture_clock.hpp decides
-// which moments these pictures show; the last one of a frame is the frame itself, blended as well unless it shows its
-// end.
+// the picture clock supplies each replay weight at frame completion.
 namespace aurora::gx {
 // Settings below this are no rate.
 constexpr uint32_t LowestInterpolationFps = 61;
@@ -137,7 +134,9 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
 // The guest has copied what was drawn since its last copy. Does it keep that picture, as an icon that it makes once,
 // these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
 // them.
-void note_interpolation_copy(bool kept) noexcept;
+void note_interpolation_copy(bool kept, bool depth = false) noexcept;
+void enable_pane_handover(bool enabled) noexcept;
+void require_native_pose() noexcept;
 
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.

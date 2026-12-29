@@ -223,11 +223,16 @@ TEST_F(GXFifoTest, SmallPicturesThatAreMadeOnceAreKept) {
     copy_in_a_frame(0x3000, 64, 64, GX_TF_RGB5A3);
   }
   EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true, false, false}));
-  // And so is what covers most of the screen, or only tells how far away something is.
+  g_testKeptCopies.clear();
+  for (int frame = 0; frame < 6; ++frame) {
+    copy_in_a_frame(frame % 2 ? 0x6000 : 0x7000, 640, 456, GX_TF_RGB565);
+  }
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true, true, true, false, false}));
+  // a large first copy can also be a photo or pause screen.
   g_testKeptCopies.clear();
   copy_in_a_frame(0x4000, 640, 456, GX_TF_RGB565);
   copy_in_a_frame(0x5000, 64, 64, GX_TF_Z24X8);
-  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{false, false}));
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, false}));
 }
 
 TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {

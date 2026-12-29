@@ -827,6 +827,9 @@ void end_frame(EndFrameCallback callback) {
   ++g_frameIndex;
   frame.completeNanos = presentation::now_nanos();
   frame.planned = callback && presentation::plan_pictures(frame.completeNanos, frame.pictures);
+  if (!frame.readbackTasks.empty() || frame.needsNativePose) {
+    gx::require_native_pose();
+  }
   std::vector<float> weights;
   weights.reserve(frame.pictures.size());
   for (const auto& picture : frame.pictures) {

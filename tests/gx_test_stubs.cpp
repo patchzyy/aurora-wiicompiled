@@ -93,7 +93,7 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
                                                    wgpu::TextureFormat::RGBA8Unorm, 1, key.format);
     ref.key = key;
   }
-  if (ref.revision == 0 || s_copyFrame - ref.producedFrame > 1) {
+  if (ref.revision == 0 || s_copyFrame - ref.producedFrame > 3) {
     ref.consecutiveFrames = 0;
   } else if (s_copyFrame != ref.producedFrame) {
     ++ref.consecutiveFrames;
@@ -159,7 +159,7 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
 uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 std::vector<bool> g_testKeptCopies;
-void note_interpolation_copy(bool kept) noexcept { g_testKeptCopies.push_back(kept); }
+void note_interpolation_copy(bool kept, bool) noexcept { g_testKeptCopies.push_back(kept); }
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
 }
@@ -413,6 +413,7 @@ std::vector<uint32_t> s_data;
 void initialize() {}
 void shutdown() {}
 void request_snapshot() noexcept { s_snapshotRequested = true; }
+bool testing::snapshot_requested() noexcept { return s_snapshotRequested; }
 void poll() noexcept {}
 void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
                            wgpu::Extent3D sourceSize, uint32_t msaaSamples) noexcept {}
@@ -433,8 +434,6 @@ void reset() noexcept {
   s_height = 0;
   s_data.clear();
 }
-
-bool snapshot_requested() noexcept { return s_snapshotRequested; }
 
 void set_latest(uint32_t width, uint32_t height, const std::vector<uint32_t>& data) {
   s_width = width;

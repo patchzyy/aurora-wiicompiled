@@ -1,6 +1,7 @@
 #include "recording.hpp"
 
 #include "encoding.hpp"
+#include "depth_peek.hpp"
 #include "color_peek.hpp"
 #include "frame.hpp"
 #include "lru_cache.hpp"
@@ -563,6 +564,9 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
   seal_pass(frame, passIndex);
+  auto& pass = frame.renderPasses[passIndex];
+  pass.captureDepthSnapshot = pass.captureDepthSnapshot && depth_peek::claim_snapshot();
+  frame.needsNativePose |= pass.captureDepthSnapshot;
   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
   enqueue_op(frame, opIndex);
@@ -1175,7 +1179,9 @@ bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t)) {
 	}
 
 	const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
-	return color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback);
+	const bool queued = color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback);
+	if (queued) current_frame_packet().needsNativePose = true;
+	return queued;
 }
 
 bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t payloadSize) {

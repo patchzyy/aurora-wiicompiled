@@ -262,6 +262,7 @@ struct FramePacket {
   // each recorded draw where its block is (see gx::finalize_frame_interpolation).
   uint64_t completeNanos = 0;
   bool planned = false;
+  bool needsNativePose = false;
   std::vector<BlendedPicture> pictures;
   std::vector<uint32_t> blendedBlocks;
   std::vector<uint32_t> blendedVertices;

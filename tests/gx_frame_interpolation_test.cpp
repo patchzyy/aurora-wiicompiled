@@ -80,6 +80,7 @@ struct Draw {
   std::vector<Quad> quads;
   // After it the game copies what it has drawn, and keeps that picture or makes it anew in every frame.
   std::optional<bool> copied;
+  bool depth = false;
 };
 // After its place a vertex has the number of its texture coordinate.
 constexpr size_t kVertexStride = 16;
@@ -120,7 +121,8 @@ protected:
     run_frame({});
     run_frame({});
   }
-  void TearDown() override { set_frame_interpolation_fps(0); }
+  void TearDown() override {
+    enable_pane_handover(false); set_frame_interpolation_fps(0); }
 
   // Records a frame that is shown at `weights` and returns, per draw, the block its first picture is drawn with.
   std::vector<const uint8_t*> run_frame(const std::vector<Draw>& draws, std::vector<float> weights = {0.5f, 1.f}) {
@@ -191,7 +193,7 @@ protected:
         record_interpolation_quad(quad.owner, vertices, m_vertices.append(vertices));
       }
       if (draw.copied) {
-        note_interpolation_copy(*draw.copied);
+        note_interpolation_copy(*draw.copied, draw.depth);
       }
     }
     m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
@@ -547,7 +549,28 @@ std::vector<Draw> roulette(float degrees, HashType upperPicture, HashType lowerP
           pane(0x1600, 6, lowerPicture, cosine, 200.f - Radius * sine, 0.6f)};
 }
 
+TEST_F(FrameInterpolationTest, DepthCopyKeepsTheNativePoseWhileReplaysMove) {
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({{.slots = {translation(60.f, 0.f, -500.f)}, .copied = false, .depth = true}}, {0.5f, 1.5f});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 30.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(0, 1, 2)).m0.w(), 60.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, AheadDoesNotReverseBeforeDepthReadback) {
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({{.slots = {translation(60.f, 0.f, -500.f)}, .copied = false, .depth = true}}, {1.4f, 1.8f});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 60.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(0, 1, 2)).m0.w(), 60.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, PaneTexturesStayLocalByDefault) {
+  run_frame(roulette(60.f, 12, 11));
+  run_frame(roulette(10.f, 13, 12), {0.3f, 0.6f});
+  EXPECT_EQ(other_textures(1, 0), nullptr);
+}
+
 TEST_F(FrameInterpolationTest, ARouletteTurnsOnWhileItsPanesHandOnTheirPictures) {
+  enable_pane_handover(true);
   constexpr HashType Star = 11;
   constexpr HashType Shell = 12;
   constexpr HashType Mushroom = 13;
@@ -586,6 +609,7 @@ TEST_F(FrameInterpolationTest, ARouletteTurnsOnWhileItsPanesHandOnTheirPictures)
 }
 
 TEST_F(FrameInterpolationTest, ARouletteMayShowTheSamePictureTwice) {
+  enable_pane_handover(true);
   // After the shell comes another one, and then it is the other way round.
   for (const auto& [upper, lower, next] : {std::array<HashType, 3>{12, 11, 12}, std::array<HashType, 3>{12, 12, 13}}) {
     run_frame({});
@@ -597,6 +621,7 @@ TEST_F(FrameInterpolationTest, ARouletteMayShowTheSamePictureTwice) {
 }
 
 TEST_F(FrameInterpolationTest, ARouletteHasOnlyItsOwnPicturesInTheFrameItself) {
+  enable_pane_handover(true);
   run_frame(roulette(60.f, 12, 11));
   // Its last picture comes before the panes hand on theirs, but the frame has the new ones.
   run_frame(roulette(10.f, 13, 12), {0.3f, 0.6f});
@@ -606,6 +631,7 @@ TEST_F(FrameInterpolationTest, ARouletteHasOnlyItsOwnPicturesInTheFrameItself) {
 }
 
 TEST_F(FrameInterpolationTest, ARouletteThatTurnedTooFarStaysAsItIs) {
+  enable_pane_handover(true);
   run_frame(roulette(60.f, 12, 11));
   // Another picture has gone by in between.
   run_frame(roulette(10.f, 14, 13));

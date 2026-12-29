@@ -271,6 +271,8 @@ std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
 // The first draw since the guest last copied what it had drawn.
 size_t s_firstSinceCopy = 0;
+bool s_needsNativePose = false;
+std::atomic_bool s_paneHandover{false};
 std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
@@ -1078,6 +1080,7 @@ void begin_frame_interpolation(bool recording) noexcept {
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_blocks.clear();
   s_firstSinceCopy = 0;
+  s_needsNativePose = false;
   // A matrix that stays loaded gives its draws the same numbers in every frame.
   for (auto& source : g_gxState.pnMtxSources) {
     source.draws = 0;
@@ -1269,9 +1272,7 @@ bool upright(const Mat3x4<float>& pose) noexcept {
   return pose.m0.x() > 0.f && std::abs(pose.m0.y()) <= limit && std::abs(pose.m1.x()) <= limit;
 }
 
-// Finds the drums whose panes handed on their pictures. A pane is the same as in the previous frame for pair_panes, but
-// not for what it shows: that would go back to where it came from. These panes get no partner. Those of a drum that is
-// understood are in s_handedPanes, and the others just are where they are in this frame.
+// pair changing textures by the pane that hands them over.
 void find_turning_drums(std::vector<size_t>& partners) {
   struct Pane {
     uint32_t draw = 0;
@@ -1960,6 +1961,14 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   // A picture this close to the end of the frame is the frame.
   constexpr float EndWeight = 0.998f;
   const size_t extraPictures = weights.empty() ? 0 : weights.size() - 1;
+  std::vector<float> limited;
+  if (s_needsNativePose && !weights.empty()) {
+    // guest reads must see the real pose, and no earlier picture may run past it.
+    limited.assign(weights.begin(), weights.end());
+    for (auto& weight : limited) weight = std::min(weight, 1.f);
+    limited.back() = 1.f;
+    weights = limited;
+  }
   const bool changesFrame = !weights.empty() && std::abs(weights.back() - 1.0f) > 1.0f - EndWeight;
   const bool blending = extraPictures != 0 || changesFrame;
   bool moves = false;
@@ -2351,7 +2360,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     }
   }
   matchGroups(s_currentStableTransformIndices, s_previousStableTransformIndices, true);
-  if (blending) {
+  if (blending && s_paneHandover.load(std::memory_order_relaxed)) {
     find_turning_drums(currentToPrevious);
   }
   s_diagPlaced.store(placedDraws, std::memory_order_relaxed);
@@ -3109,7 +3118,14 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
   ++block.quads;
 }
 
-void note_interpolation_copy(bool kept) noexcept {
+void require_native_pose() noexcept { s_needsNativePose = true; }
+
+void enable_pane_handover(bool enabled) noexcept {
+  s_paneHandover.store(enabled, std::memory_order_relaxed);
+}
+
+void note_interpolation_copy(bool kept, bool depth) noexcept {
+  s_needsNativePose |= depth;
   for (size_t i = s_firstSinceCopy; kept && i < s_currentFrameTransforms.size(); ++i) {
     s_currentFrameTransforms[i].kept = true;
   }

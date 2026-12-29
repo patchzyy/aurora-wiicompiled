@@ -1,5 +1,9 @@
 #include "scene_motion.hpp"
 
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "scene_motion.cpp requires finite checks"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

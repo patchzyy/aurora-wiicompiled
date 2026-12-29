@@ -1,11 +1,6 @@
 #pragma once
 
-// When pictures are shown that blend the game's steps, and which moment of the game each of them shows.
-//
-// The game takes one step after another, 60 in a second, and only the ends of steps are known. A picture between two of
-// them needs both, so the playback runs behind the newest step: by as little as it takes to have every step in time.
-// It runs on the display's clock. Each picture shows the moment that belongs to the time it is seen at, whatever the
-// rate of the display, and so everything moves evenly.
+// sample completed game steps at the display's presentation times.
 
 #include <algorithm>
 #include <array>

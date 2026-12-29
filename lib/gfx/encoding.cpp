@@ -202,7 +202,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   gx::reset_encode_state();
 }
 
-void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
+void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex, bool replay = false) {
   ZoneScoped;
   if (!passInfo.sealed) {
     return;
@@ -266,7 +266,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   render_pass(pass, frame, passInfo);
   pass.End();
 
-  if (passInfo.captureDepthSnapshot) {
+  if (!replay && passInfo.captureDepthSnapshot) {
     depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView,
         passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   }
@@ -372,7 +372,7 @@ void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const Frame
   switch (op.type) {
   case FrameOpType::RenderPass:
     if (op.renderPass != nullptr) {
-      render(cmd, frame, *op.renderPass, op.index);
+      render(cmd, frame, *op.renderPass, op.index, true);
     }
     break;
   case FrameOpType::TextureCopy:

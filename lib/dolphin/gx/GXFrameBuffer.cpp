@@ -20,7 +20,7 @@ namespace {
 // Color copies wait for compiling pipelines so bakes the guest keeps (icons, thumbnails) are never
 // missing draws. Only large copies that recur every frame, like post-processing, may skip.
 constexpr u32 CopyWarmupFrames = 8;
-// A small copy that was not made in this many frames before is one of those bakes for frame interpolation.
+// keep the first copies exact until the destination recurs.
 constexpr u32 BakeFrames = 2;
 constexpr u32 SmallCopyAreaDivisor = 4;
 constexpr u32 ProbeMaxBytes = 256;
@@ -192,7 +192,8 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
                          });
-  note_interpolation_copy(!is_depth_format(texCopyFmt) && smallCopy && copy.consecutiveFrames < BakeFrames);
+  const bool depth = is_depth_format(texCopyFmt);
+  note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth);
 }
 } // namespace aurora::gx
 
