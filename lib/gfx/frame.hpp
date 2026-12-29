@@ -17,7 +17,7 @@ inline constexpr size_t StagingFrameCount = FrameSlotCount + 3;
 // Frame staging is paged into pooled mapped buffers of this size (a power of two).
 inline constexpr size_t StagingChunkSize = 512 * 1024;
 // Chunks created up front. The pool never shrinks below their total size.
-inline constexpr size_t StagingWarmChunks = 48;
+inline constexpr size_t StagingWarmChunks = 8;
 // Surplus buffers are freed once this many frames went by without needing them.
 inline constexpr uint64_t StagingIdleFrames = 300;
 

@@ -1198,11 +1198,11 @@ void initialize_pipeline_cache() {
     }
   }
 
-  const size_t loadedCount = load_pipeline_cache();
-  rebuild_pipeline_cache();
-  if (!g_pipelineCacheBroken && loadedCount > 0) {
-    g_gpuCachePrunePending = true;
-  }
+  // Keep known configs loaded to avoid duplicate cache writes, but compile
+  // pipelines on first use instead of eagerly warming the whole cache.
+  // Pruning is skipped here because untouched entries are still valid.
+  (void)load_pipeline_cache();
+  g_pipelineLayoutKey = scene_render_target_layout().key;
 
   if (!g_pipelineCacheBroken) {
     start_pipeline_cache_writer();
@@ -1249,7 +1249,7 @@ void begin_pipeline_frame() {
     g_pipelinesPerFrame = 0;
   }
   if (g_pipelineLayoutKey != scene_render_target_layout().key) {
-    rebuild_pipeline_cache();
+    g_pipelineLayoutKey = scene_render_target_layout().key;
   }
 }
 
