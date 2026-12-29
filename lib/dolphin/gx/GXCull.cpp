@@ -35,7 +35,7 @@ void GXSetScissorBoxOffset(s32 x, s32 y) {
   __gx->bpSent = 1;
 }
 
-void GXSetCullMode(GXCullMode mode) {
+u32 AuroraGXEncodeCullMode(GXCullMode mode, GXBool updateShadow) {
   // Swap front/back to match hardware convention
   GXCullMode hwMode;
   switch (mode) {
@@ -49,7 +49,14 @@ void GXSetCullMode(GXCullMode mode) {
     hwMode = mode;
     break;
   }
-  SET_REG_FIELD(0, __gx->genMode, 2, 14, hwMode);
+  u32 genMode = __gx->genMode;
+  SET_REG_FIELD(0, genMode, 2, 14, hwMode);
+  if (updateShadow) __gx->genMode = genMode;
+  return genMode;
+}
+
+void GXSetCullMode(GXCullMode mode) {
+  AuroraGXEncodeCullMode(mode, GX_TRUE);
   __gx->dirtyState |= 4; // gen mode dirty
 }
 

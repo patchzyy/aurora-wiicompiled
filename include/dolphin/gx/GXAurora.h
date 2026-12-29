@@ -204,6 +204,9 @@ void AuroraSetGxProducerThread(void);
  */
 void GXApplyBPReg(u8 reg, u32 value);
 
+// encode gen mode without queuing a live register write.
+u32 AuroraGXEncodeCullMode(GXCullMode mode, GXBool updateShadow);
+
 /**
  * Flush pending GX state and wait for FIFO processing without signaling a draw-done callback.
  */
