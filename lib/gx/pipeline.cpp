@@ -93,6 +93,8 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto& resources = gfx::detail::resources();
   static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
   constexpr size_t vtxStartBytes = sizeof(DrawImmediateData::vtxStart);
+  const uint32_t blendedBlock =
+      data.blendedDraw < g_blendedBlocks.size() ? g_blendedBlocks[data.blendedDraw] : NoBlendedCopy;
   if (!state.hasImmediates) {
     pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
     state.immediates = data.immediateData;
@@ -108,10 +110,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     }
     state.immediates = data.immediateData;
   }
-  uint32_t uniformOffset = data.uniformRange.offset;
-  if (const int slot = g_interpolationEncodeSlot; slot >= 0 && data.interpUniformBase != UINT32_MAX) {
-    uniformOffset = data.interpUniformBase + static_cast<uint32_t>(slot) * gfx::align_uniform(data.uniformRange.size);
-  }
+  const uint32_t uniformOffset = blendedBlock != NoBlendedCopy ? blendedBlock : data.uniformRange.offset;
   if (uniformOffset != state.uniformOffset) {
     pass.SetBindGroup(1, resources.uniformBindGroup, 1, &uniformOffset);
     state.uniformOffset = uniformOffset;

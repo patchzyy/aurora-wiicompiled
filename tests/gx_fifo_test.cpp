@@ -7,6 +7,7 @@
 #include "gx_test_common.hpp"
 #include "__gx.h"
 #include "gx/regs.hpp"
+#include "gx/texture.hpp"
 
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
@@ -19,6 +20,10 @@
 #include <thread>
 
 using aurora::gx::g_gxState;
+
+namespace aurora::gx {
+extern std::vector<bool> g_testKeptCopies;
+} // namespace aurora::gx
 
 namespace aurora::gfx {
 extern uint32_t g_testDrawCount;
@@ -192,6 +197,36 @@ TEST_F(GXFifoTest, FrameBufferCommandsPublishAfterTheirCompletePayload) {
   ASSERT_TRUE(wait_for(endOffscreenCount, 1));
   aurora::gx::fifo::drain();
   aurora::gx::fifo::end_frame();
+}
+
+TEST_F(GXFifoTest, SmallPicturesThatAreMadeOnceAreKept) {
+  const auto copy_in_a_frame = [](uintptr_t dest, u16 width, u16 height, GXTexFmt format) {
+    aurora::gx::fifo::begin_frame();
+    GXSetTexCopySrc(0, 0, width, height);
+    GXSetTexCopyDst(width, height, format, GX_FALSE);
+    GXCopyTex(reinterpret_cast<void*>(dest), GX_TRUE);
+    aurora::gx::fifo::drain();
+    aurora::gx::fifo::end_frame();
+    aurora::gx::texture::end_frame();
+  };
+  using aurora::gx::g_testKeptCopies;
+  g_testKeptCopies.clear();
+  aurora::gx::fifo::init();
+  // Icons, one in each frame.
+  copy_in_a_frame(0x1000, 64, 64, GX_TF_RGB5A3);
+  copy_in_a_frame(0x2000, 64, 64, GX_TF_RGB5A3);
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true}));
+  // What is made in every frame is a part of the picture.
+  g_testKeptCopies.clear();
+  for (int frame = 0; frame < 4; ++frame) {
+    copy_in_a_frame(0x3000, 64, 64, GX_TF_RGB5A3);
+  }
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true, false, false}));
+  // And so is what covers most of the screen, or only tells how far away something is.
+  g_testKeptCopies.clear();
+  copy_in_a_frame(0x4000, 640, 456, GX_TF_RGB565);
+  copy_in_a_frame(0x5000, 64, 64, GX_TF_Z24X8);
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{false, false}));
 }
 
 TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {

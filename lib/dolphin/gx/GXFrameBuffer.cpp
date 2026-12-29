@@ -7,6 +7,7 @@
 #include "../../gfx/recording.hpp"
 #include "../../window.hpp"
 #include "../../webgpu/gpu.hpp"
+#include "../../gx/frame_interpolation.hpp"
 #include "../../gx/texture.hpp"
 #include "../vi/vi_internal.hpp"
 
@@ -19,6 +20,8 @@ namespace {
 // Color copies wait for compiling pipelines so bakes the guest keeps (icons, thumbnails) are never
 // missing draws. Only large copies that recur every frame, like post-processing, may skip.
 constexpr u32 CopyWarmupFrames = 8;
+// A small copy that was not made in this many frames before is one of those bakes for frame interpolation.
+constexpr u32 BakeFrames = 2;
 constexpr u32 SmallCopyAreaDivisor = 4;
 constexpr u32 ProbeMaxBytes = 256;
 constexpr size_t MaxProbes = 32;
@@ -153,6 +156,7 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                          });
   g_gxState.displayCopyProduced = true;
+  note_interpolation_copy(false);
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
@@ -188,6 +192,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
                          });
+  note_interpolation_copy(!is_depth_format(texCopyFmt) && smallCopy && copy.consecutiveFrames < BakeFrames);
 }
 } // namespace aurora::gx
 

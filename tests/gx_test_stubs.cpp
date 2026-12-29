@@ -151,9 +151,12 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
                                                                 HashType) noexcept {
   return {};
 }
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
-    const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
-    const InterpolatedUniformLayout&) noexcept { return {}; }
+uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
+                                   const InterpolatedUniformLayout&) noexcept {
+  return 0;
+}
+std::vector<bool> g_testKeptCopies;
+void note_interpolation_copy(bool kept) noexcept { g_testKeptCopies.push_back(kept); }
 void extend_interpolation_draw(uint16_t) noexcept {}
 } // namespace aurora::gx
 

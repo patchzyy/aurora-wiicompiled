@@ -366,8 +366,8 @@ void encode_texture_uploads(wgpu::CommandEncoder& cmd, const FrameOp& op) {
   }
 }
 
-// Re-encodes an op for an interpolated slot: render passes and texture copies only, so
-// readbacks and guest-visible tasks run once, with the native frame.
+// Re-encodes an op for one of a frame's other pictures: render passes and texture copies only, so
+// readbacks and guest-visible tasks run once, with the frame itself.
 void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
   switch (op.type) {
   case FrameOpType::RenderPass:

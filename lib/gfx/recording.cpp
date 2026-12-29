@@ -287,16 +287,22 @@ uint8_t* region_data(StagingRegion& region, size_t at) {
   return region.chunks[index].data + at % StagingChunkSize;
 }
 
-Range push(StagingRegion& region, const uint8_t* data, size_t length, size_t alignment) {
-  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size, alignment) : region.size;
+// Writes at logical offset `begin`, across the edges of chunks.
+void copy_into(StagingRegion& region, size_t begin, const uint8_t* data, size_t length) {
   const size_t end = begin + length;
-  AURORA_ASSERT(end <= region.capacity, "Staging region overflow: {} of {} bytes", end, region.capacity);
   for (size_t at = begin; at < end;) {
     const size_t bytes = std::min(end - at, StagingChunkSize - at % StagingChunkSize);
     std::memcpy(region_data(region, at), data, bytes);
     data += bytes;
     at += bytes;
   }
+}
+
+Range push(StagingRegion& region, const uint8_t* data, size_t length, size_t alignment) {
+  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size, alignment) : region.size;
+  const size_t end = begin + length;
+  AURORA_ASSERT(end <= region.capacity, "Staging region overflow: {} of {} bytes", end, region.capacity);
+  copy_into(region, begin, data, length);
   region.size = end;
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
@@ -588,6 +594,24 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.cachedScissor = gx::mapped_render_scissor();
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+}
+
+std::optional<uint32_t> StagedRegion::reserve(size_t size, size_t alignment, size_t spare) {
+  const size_t begin = AURORA_ALIGN(m_region.size, alignment);
+  const size_t end = begin + size;
+  if (end + spare > m_region.capacity) {
+    return std::nullopt;
+  }
+  // Threads that write must find all the chunks there.
+  while (m_region.chunks.size() * StagingChunkSize < end) {
+    add_staging_buffer(m_region.chunks, StagingChunkSize);
+  }
+  m_region.size = end;
+  return static_cast<uint32_t>(begin);
+}
+
+void StagedRegion::write(size_t offset, const void* data, size_t size) noexcept {
+  copy_into(m_region, offset, static_cast<const uint8_t*>(data), size);
 }
 
 RecordedFrame end_recording() {
@@ -1270,7 +1294,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   if (!check_recording("map_uniform")) {
     return {};
   }
-  static_assert(gx::MaxInterpolatedFrames * gx::MaxUniformSize <= StagingChunkSize);
+  static_assert(gx::MaxUniformSize <= StagingChunkSize);
   auto& uniforms = current_frame_packet().uniforms;
   const size_t begin = contiguous_begin(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
   const size_t end = begin + length;
@@ -1279,16 +1303,6 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   uniforms.size = end;
   return {std::span{region_data(uniforms, begin), length},
           Range{static_cast<uint32_t>(begin), static_cast<uint32_t>(length)}};
-}
-
-bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept {
-  if (!g_recorder.active()) {
-    return false;
-  }
-  const auto& uniforms = current_frame_packet().uniforms;
-  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  const size_t needed = count * AURORA_ALIGN(length, alignment);
-  return contiguous_begin(uniforms, needed, alignment) + needed + reserve <= uniforms.capacity;
 }
 
 // Whether `length` bytes fit after padding the region to `alignment`. A region is as big as its device buffer and

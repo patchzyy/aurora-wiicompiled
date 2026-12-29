@@ -1,15 +1,24 @@
 #pragma once
 
 #include "gx.hpp"
+#include "../gfx/staged_bytes.hpp"
 
 #include "aurora/gfx.h"
 
 #include <atomic>
+#include <span>
+#include <vector>
 
-// Frame interpolation: generates intermediate presentation frames between two consecutive 60 Hz
-// guest frames by re-staging each perspective draw's uniform block with interpolated transforms.
+// Frame interpolation: shows pictures between two consecutive 60 Hz guest frames, at the display's own rate or any
+// other, by drawing the frame again with each perspective draw's transforms blended. gfx/picture_clock.hpp decides
+// which moments these pictures show; the last one of a frame is the frame itself, blended as well unless it shows its
+// end.
 namespace aurora::gx {
-constexpr uint32_t MaxInterpolatedFrames = 5;
+// Settings below this are no rate.
+constexpr uint32_t LowestInterpolationFps = 61;
+constexpr uint32_t HighestInterpolationFps = 1000;
+// As many pictures as the display shows.
+constexpr uint32_t DisplayRate = 1;
 
 // Identifies a draw across frames. `combined` includes the geometry signature and is exact but
 // leaves the texture out, so a texture animation keeps it; `pipeline`/`texture` is the
@@ -34,6 +43,8 @@ struct InterpolatedUniformLayout {
   // write-combined frame staging.
   const uint8_t* sourceUniformData = nullptr;
   size_t uniformSize = 0;
+  // Where the block is in the frame's uniform staging.
+  uint32_t stagedOffset = 0;
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
@@ -50,42 +61,45 @@ extern std::atomic_uint32_t g_frameInterpolationFps;
 extern std::atomic_bool g_frameInterpolationRecording;
 } // namespace detail
 
-// 0 when interpolation is disabled; otherwise the configured target (120/180/240/300/360).
+// 0 when interpolation is disabled, DisplayRate, or the wanted pictures per second.
 inline uint32_t frame_interpolation_fps() noexcept {
   return detail::g_frameInterpolationFps.load(std::memory_order_acquire);
 }
-// Whether the frame being recorded stages interpolated slots: interpolation is enabled and the display
-// refreshes fast enough to show them.
+// Whether pictures in between may be wanted of the frame being recorded, so that it keeps its transforms.
 inline bool frame_interpolation_active() noexcept {
   return detail::g_frameInterpolationRecording.load(std::memory_order_acquire);
 }
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept;
 
-// Interpolated slot being encoded on this thread, or -1 for the native frame.
-extern thread_local int g_interpolationEncodeSlot;
+// A draw without a copy of its own in a picture: it uses the frame's block.
+constexpr uint32_t NoBlendedCopy = UINT32_MAX;
+// While a picture in between is encoded on this thread: for each draw recorded for interpolation the place of its block
+// in that picture, or NoBlendedCopy. Empty for the frame itself.
+extern thread_local std::span<const uint32_t> g_blendedBlocks;
 
-// Feedback for the adaptive slot controller: whether the producer met its
-// retrace boundary for the frame that just presented.
+// Counts guest frames that missed their retrace, for the diagnostics.
 void report_producer_paced(bool paced) noexcept;
 
-void begin_frame_interpolation() noexcept;
-void finalize_frame_interpolation() noexcept;
+// `recording`: pictures in between may be wanted of the frame that starts.
+void begin_frame_interpolation(bool recording) noexcept;
+// Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
+// order. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into
+// `copies`: those of the first picture, then those of the next. The last picture is the frame itself: its own blocks
+// are changed, unless it shows the frame's end. Returns false if all these pictures are the same.
+bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedBytes& uniforms, size_t alignment,
+                                  std::vector<uint32_t>& copies) noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
-bool has_interpolated_frame() noexcept;
-uint32_t interpolated_frame_count() noexcept;
-void mark_frame_interpolation_replay_unsafe() noexcept;
-// Drops the interpolation tasks staged into the currently mapped uniform range. Required of
-// anything that unmaps or rotates that range before the frame is finalized.
-void drop_pending_frame_interpolation_uniforms() noexcept;
-bool frame_interpolation_replay_safe() noexcept;
 
-// Records one perspective draw and maps its intermediate uniform copies, returning the mapped
-// range per slot (empty when the draw has no counterpart). Called by build_uniform.
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
-    const FrameInterpolationDrawIdentity& identity, const Mat4x4<float>& projection,
-    uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept;
+// Records one perspective draw. Returns its number, which finds its blocks in g_blendedBlocks.
+uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity& identity, const Mat4x4<float>& projection,
+                                   uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept;
+
+// The guest has copied what was drawn since its last copy. Does it keep that picture, as an icon that it makes once,
+// these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
+// them.
+void note_interpolation_copy(bool kept) noexcept;
 
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.

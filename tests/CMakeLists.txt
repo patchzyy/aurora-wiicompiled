@@ -309,6 +309,24 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gfx_recording_tests)
   gtest_discover_tests(gfx_recording_tests)
 
+  add_executable(picture_clock_tests
+    picture_clock_test.cpp
+    ../lib/gfx/picture_clock.cpp
+  )
+  target_include_directories(picture_clock_tests PRIVATE ../include ../lib)
+  target_link_libraries(picture_clock_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(picture_clock_tests)
+
+  add_executable(picture_budget_tests picture_budget_test.cpp)
+  target_include_directories(picture_budget_tests PRIVATE ../lib)
+  target_link_libraries(picture_budget_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(picture_budget_tests)
+
+  add_executable(window_watch_tests window_watch_test.cpp)
+  target_include_directories(window_watch_tests PRIVATE ../lib)
+  target_link_libraries(window_watch_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(window_watch_tests)
+
   add_executable(gfx_readback_tests
     gfx_readback_test.cpp
   )
