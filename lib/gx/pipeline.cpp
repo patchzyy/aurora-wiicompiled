@@ -164,45 +164,53 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     }
   }
   // replayed slots draw the frame again and don't count.
-  if (state.pipelineRef == data.uberPipeline && g_interpolationEncodeSlot < 0) {
+  if (state.pipelineRef == data.uberPipeline && g_blendedBlocks.empty()) {
     ++sUberDrawCount;
   }
   const auto& pipeline = state.pipeline;
   const auto& resources = gfx::detail::resources();
   static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
   constexpr size_t vtxStartBytes = sizeof(DrawImmediateData::vtxStart);
-  auto immediates = data.immediateData;
-  const auto& vertices = data.interpVertices;
-  if (g_interpolationEncodeSlot >= 0 && vertices.base != UINT32_MAX) {
-    immediates.arrayStart[0] = vertices.base + static_cast<u32>(g_interpolationEncodeSlot) * vertices.stride();
-    immediates.arrayStart[1] = immediates.arrayStart[0] + vertices.normalOffset();
+  DrawImmediateData immediateData = data.immediateData;
+  const uint32_t blendedBlock =
+      data.blendedDraw < g_blendedBlocks.size() ? g_blendedBlocks[data.blendedDraw] : NoBlendedCopy;
+  const uint32_t blendedVertices =
+      data.blendedDraw < g_blendedVertices.size() ? g_blendedVertices[data.blendedDraw] : NoBlendedCopy;
+  if (blendedVertices != NoBlendedCopy) {
+    immediateData.vtxStart = blendedVertices;
+  }
+  const auto& skin = data.interpVertices;
+  const auto skinOffset = skin.mesh < g_skinOffsets.size() ? g_skinOffsets[skin.mesh] : skin.native;
+  if (skinOffset != NoBlendedCopy) {
+    immediateData.arrayStart[0] = skinOffset;
+    immediateData.arrayStart[1] = immediateData.arrayStart[0] + skin.normalOffset();
   }
   if (!state.hasImmediates) {
-    pass.SetImmediates(0, &immediates, sizeof(immediates));
-    state.immediates = immediates;
+    pass.SetImmediates(0, &immediateData, sizeof(immediateData));
+    state.immediates = immediateData;
     state.hasImmediates = true;
-  } else if (std::memcmp(&state.immediates, &immediates, sizeof(immediates)) != 0) {
+  } else if (std::memcmp(&state.immediates, &immediateData, sizeof(immediateData)) != 0) {
     // Immediates persist through the pass, so a draw that only moves its vertex range rewrites just that word.
     const auto* previous = reinterpret_cast<const uint8_t*>(&state.immediates);
-    const auto* next = reinterpret_cast<const uint8_t*>(&immediates);
-    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(immediates) - vtxStartBytes) == 0) {
-      pass.SetImmediates(0, &immediates.vtxStart, vtxStartBytes);
+    const auto* next = reinterpret_cast<const uint8_t*>(&immediateData);
+    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(immediateData) - vtxStartBytes) == 0) {
+      pass.SetImmediates(0, &immediateData.vtxStart, vtxStartBytes);
     } else {
-      pass.SetImmediates(0, &immediates, sizeof(immediates));
+      pass.SetImmediates(0, &immediateData, sizeof(immediateData));
     }
-    state.immediates = immediates;
+    state.immediates = immediateData;
   }
-  uint32_t uniformOffset = data.uniformRange.offset;
-  if (const int slot = g_interpolationEncodeSlot; slot >= 0 && data.interpUniformBase != UINT32_MAX) {
-    uniformOffset = data.interpUniformBase + static_cast<uint32_t>(slot) * gfx::align_uniform(data.uniformRange.size);
-  }
+  const uint32_t uniformOffset = blendedBlock != NoBlendedCopy ? blendedBlock : data.uniformRange.offset;
   if (uniformOffset != state.uniformOffset) {
     pass.SetBindGroup(1, resources.uniformBindGroup, 1, &uniformOffset);
     state.uniformOffset = uniformOffset;
   }
-  if (data.textureBindGroup != nullptr && data.textureBindGroup != state.textureBindGroup) {
-    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, data.textureBindGroup, 0, nullptr);
-    state.textureBindGroup = data.textureBindGroup;
+  const WGPUBindGroup blendedTextures =
+      data.blendedDraw < g_blendedTextures.size() ? g_blendedTextures[data.blendedDraw] : nullptr;
+  const WGPUBindGroup textures = blendedTextures != nullptr ? blendedTextures : data.textureBindGroup;
+  if (textures != nullptr && textures != state.textureBindGroup) {
+    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, textures, 0, nullptr);
+    state.textureBindGroup = textures;
   }
   if (data.indexCount != 0 && !state.indexBufferBound) {
     // Bound whole once per pass; each draw selects its range with firstIndex.

@@ -8,6 +8,7 @@
 #include "readback/readback.hpp"
 #include "depth_peek.hpp"
 #include "color_peek.hpp"
+#include "presentation.hpp"
 #include "recording.hpp"
 #include "render_worker.hpp"
 #include "resource_cache.hpp"
@@ -585,6 +586,7 @@ void initialize() {
   }
 
   render_worker::initialize();
+  render_worker::set_between_work_callback(presentation::look_after_pictures);
   // This appears to take a while and blocks the render thread for periods of time
   // render_worker::set_event_pump([] {
   //   if (g_instance) {
@@ -793,6 +795,7 @@ size_t acquire_frame_slot() {
       const auto waitDuration = PresentClock::now() - waitStart;
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
+      presentation::report_frame_slot_wait(duration_ns(waitDuration));
       return *slot;
     }
 
@@ -833,7 +836,7 @@ bool begin_frame() {
 
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
-  gx::begin_frame_interpolation();
+  gx::begin_frame_interpolation(presentation::blends_pictures());
   render_worker::enqueue_begin_frame(frame.frameId, [frameSlot] {
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
@@ -857,6 +860,38 @@ void end_frame(EndFrameCallback callback) {
   auto& frame = *recorded.packet;
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
+  end_pipeline_frame();
+  ++g_frameIndex;
+  const bool safe = !recorded.splitsPicture &&
+                    !(recorded.loadsEfb && !webgpu::g_hasCoreFeatures && webgpu::g_graphicsConfig.msaaSamples > 1);
+  frame.completeNanos = presentation::now_nanos();
+  frame.planned = callback && presentation::plan_pictures(frame.completeNanos, frame.pictures, safe);
+  if (!frame.readbackTasks.empty() || frame.needsNativePose) {
+    gx::require_native_pose();
+  }
+  std::vector<float> weights;
+  weights.reserve(frame.pictures.size());
+  for (const auto& picture : frame.pictures) {
+    weights.push_back(picture.weight);
+  }
+  gx::set_step_retraces(presentation::step_retraces());
+  // Blended blocks are written into the mapped staging buffers, so this precedes the unmap.
+  StagedRegion uniforms{frame.uniforms};
+  StagedRegion vertices{frame.verts};
+  StagedRegion storage{frame.storage};
+  const bool moves =
+      gx::finalize_frame_interpolation(weights, uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
+                                       frame.blendedBlocks, vertices, frame.blendedVertices, frame.blendedTextures,
+                                       {&storage, frame.storageBase, &frame.skinOffsets});
+  if (!moves && frame.pictures.size() > 1) {
+    // They would all be the same, as in a menu: the frame is shown once, when the first of them would be.
+    frame.pictures.resize(1);
+    frame.pictures.front().weight = 1.f;
+  }
+  // With what the other pictures need of their own.
+  frame.stats.lastUniformSize = frame.uniforms.size;
+  frame.stats.lastVertSize = frame.verts.size;
+
   // Frames submit in order, including their replays. Only wrap between frames, leaving
   // room for the entire next staging region before accepting any cached array offsets.
   g_nextStorageBase = callback ? next_storage_base(frame.storageBase, static_cast<uint32_t>(frame.storage.size),
@@ -865,33 +900,24 @@ void end_frame(EndFrameCallback callback) {
   if (g_nextStorageBase == 0) {
     gx::fifo::clear_staged_arrays();
   }
-  end_pipeline_frame();
-  ++g_frameIndex;
-  // draws from an earlier frame can't be replayed, and webgpu's compatibility mode can't copy a multisampled efb
-  if (recorded.splitsPicture ||
-      (recorded.loadsEfb && !webgpu::g_hasCoreFeatures && webgpu::g_graphicsConfig.msaaSamples > 1)) {
-    gx::mark_frame_interpolation_replay_unsafe();
-  }
-  auto keptEfb = recorded.loadsEfb ? efb_textures() : std::vector<wgpu::Texture>{};
-  // Interpolated copies are written into the mapped staging buffers, so this precedes the unmap.
-  gx::finalize_frame_interpolation();
-  const uint32_t interpolationSlots =
-      gx::has_interpolated_frame() && gx::frame_interpolation_replay_safe() ? gx::interpolated_frame_count() : 0;
-
-  render_worker::enqueue_end_frame(frameId, [frameSlot, interpolationSlots, keptEfb = std::move(keptEfb),
-                                             callback = std::move(callback)]() mutable {
+  frame.stats.lastStorageSize = frame.storage.size;
+  auto keptEfb = recorded.loadsEfb && frame.pictures.size() > 1 ? efb_textures() : std::vector<wgpu::Texture>{};
+  render_worker::enqueue_end_frame(frameId, [frameSlot, keptEfb = std::move(keptEfb), callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
     submit_staging(packet);
     unmap_staging(packet.textureStaging);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
-    // Slots may be skipped, so the first one actually encoded uploads the textures and backs up the EFB.
     bool prepared = false;
+    const size_t extraPictures = packet.pictures.empty() ? 0 : packet.pictures.size() - 1;
+    const size_t blendedDraws = extraPictures != 0 ? packet.blendedBlocks.size() / extraPictures : 0;
+    const size_t meshes = extraPictures ? packet.skinOffsets.size() / extraPictures : 0;
     const InterpolationReplay replay{
-        .slots = interpolationSlots,
+        .planned = packet.planned,
+        .pictures = packet.pictures,
         .encode =
-            [&packet, &prepared, &keptEfb](wgpu::CommandEncoder& cmd, uint32_t slot) {
+            [&packet, &prepared, &keptEfb, blendedDraws, meshes](wgpu::CommandEncoder& cmd, uint32_t index) {
               if (!prepared) {
                 for (const auto& op : packet.ops) {
                   detail::encode_texture_uploads(cmd, op);
@@ -901,16 +927,29 @@ void end_frame(EndFrameCallback callback) {
                 }
                 prepared = true;
               }
-              gx::g_interpolationEncodeSlot = static_cast<int>(slot);
+              gx::g_skinOffsets = std::span{packet.skinOffsets}.subspan(index * meshes, meshes);
+              gx::g_blendedBlocks = std::span{packet.blendedBlocks}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedVertices =
+                  packet.blendedVertices.empty()
+                      ? std::span<const uint32_t>{}
+                      : std::span{packet.blendedVertices}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedTextures =
+                  packet.blendedTextures.empty()
+                      ? std::span<const WGPUBindGroup>{}
+                      : std::span{packet.blendedTextures}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op);
               }
-              gx::g_interpolationEncodeSlot = -1;
+              gx::g_blendedBlocks = {};
+              gx::g_blendedVertices = {};
+              gx::g_blendedTextures = {};
+              gx::g_skinOffsets = {};
               // replays submit first, so the next one and the native frame need the efb back
               if (!keptEfb.empty()) {
                 copy_textures(cmd, g_efbBackup, keptEfb);
               }
             },
+        .completeNanos = packet.completeNanos,
     };
     g_resources.stats.drawCallCount = stats.drawCallCount;
     g_resources.stats.mergedDrawCallCount = stats.mergedDrawCallCount;

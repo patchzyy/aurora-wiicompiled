@@ -1,6 +1,7 @@
 #include "recording.hpp"
 
 #include "encoding.hpp"
+#include "depth_peek.hpp"
 #include "color_peek.hpp"
 #include "frame.hpp"
 #include "lru_cache.hpp"
@@ -596,6 +597,9 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
   seal_pass(frame, passIndex);
+  auto& pass = frame.renderPasses[passIndex];
+  pass.captureDepthSnapshot = pass.captureDepthSnapshot && depth_peek::claim_snapshot();
+  frame.needsNativePose |= pass.captureDepthSnapshot;
   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
   enqueue_op(frame, opIndex);
@@ -644,6 +648,24 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.cachedScissor = gx::mapped_render_scissor();
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+}
+
+std::optional<uint32_t> StagedRegion::reserve(size_t size, size_t alignment, size_t spare) {
+  const size_t begin = AURORA_ALIGN(m_region.size, alignment);
+  const size_t end = begin + size;
+  if (end + spare > m_region.capacity) {
+    return std::nullopt;
+  }
+  // Threads that write must find all the chunks there.
+  while (m_region.chunks.size() * StagingChunkSize < end) {
+    add_staging_buffer(m_region.chunks, StagingChunkSize);
+  }
+  m_region.size = end;
+  return static_cast<uint32_t>(begin);
+}
+
+void StagedRegion::write(size_t offset, const void* data, size_t size) noexcept {
+  write_region(m_region, offset, static_cast<const uint8_t*>(data), size);
 }
 
 RecordedFrame end_recording() {
@@ -1242,7 +1264,9 @@ bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t)) {
 	}
 
 	const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
-	return color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback);
+	const bool queued = color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback);
+	if (queued) current_frame_packet().needsNativePose = true;
+	return queued;
 }
 
 bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t payloadSize) {
@@ -1363,7 +1387,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   if (!check_recording("map_uniform")) {
     return {};
   }
-  static_assert(gx::MaxInterpolatedFrames * gx::MaxUniformSize <= StagingChunkSize);
+  static_assert(gx::MaxUniformSize <= StagingChunkSize);
   auto& uniforms = current_frame_packet().uniforms;
   const size_t begin = contiguous_begin(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
   const size_t end = begin + length;
@@ -1372,16 +1396,6 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   uniforms.size = end;
   return {std::span{region_data(uniforms, begin), length},
           Range{static_cast<uint32_t>(begin), static_cast<uint32_t>(length)}};
-}
-
-bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept {
-  if (!g_recorder.active()) {
-    return false;
-  }
-  const auto& uniforms = current_frame_packet().uniforms;
-  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  const size_t needed = count * AURORA_ALIGN(length, alignment);
-  return contiguous_begin(uniforms, needed, alignment) + needed + reserve <= uniforms.capacity;
 }
 
 // Whether `length` bytes fit after padding the region to `alignment`. A region is as big as its device buffer and

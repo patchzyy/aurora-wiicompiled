@@ -7,6 +7,7 @@
 #include "../../gfx/recording.hpp"
 #include "../../window.hpp"
 #include "../../webgpu/gpu.hpp"
+#include "../../gx/frame_interpolation.hpp"
 #include "../../gx/texture.hpp"
 #include "../vi/vi_internal.hpp"
 
@@ -16,6 +17,8 @@
 #include <unordered_map>
 
 namespace {
+// keep the first copies exact until the destination recurs.
+constexpr u32 BakeFrames = 2;
 constexpr u32 ProbeMaxBytes = 256;
 constexpr size_t MaxProbes = 32;
 
@@ -112,6 +115,12 @@ u16 sDispCopySrcHeight = 0;
 } // namespace
 
 namespace aurora::gx {
+static bool clears_efb(const gfx::ClipRect& src, bool color, bool alpha, bool depth) {
+  const auto [width, height] = logical_fb_size();
+  return color && (alpha || !efb_has_alpha(g_gxState.pixelFmt)) && depth && src.x == 0 && src.y == 0 &&
+         src.width >= static_cast<int32_t>(width) && src.height >= static_cast<int32_t>(height);
+}
+
 void copy_disp(GXBool clear, u32 copyControl) noexcept {
   const u32 src0 = g_gxState.bpRegCache[0x49];
   const u32 src1 = g_gxState.bpRegCache[0x4A];
@@ -150,6 +159,7 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .captureDepthSnapshot = true,
                          });
   g_gxState.displayCopyProduced = true;
+  note_interpolation_copy(false, false, clears_efb(src, clearColor, clearAlpha, clearDepth));
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
@@ -186,6 +196,9 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                          });
+  const bool depth = is_depth_format(texCopyFmt);
+  note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth,
+                          clears_efb(src, clearColor, clearAlpha, clearDepth));
 }
 } // namespace aurora::gx
 

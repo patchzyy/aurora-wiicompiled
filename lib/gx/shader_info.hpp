@@ -1,5 +1,6 @@
 #pragma once
 
+#include "blended_fields.hpp"
 #include "gx.hpp"
 
 #include <array>
@@ -31,8 +32,9 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept;
 UniformLayout build_uniform_layout(const ShaderConfig& config, const ShaderInfo& info) noexcept;
 gfx::Range build_uniform(const ShaderInfo& info) noexcept;
 // Builds the block in `scratch` and stages a copy, for callers that read it back: the frame's
-// staging memory is write-combined and very slow to read.
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept;
+// staging memory is write-combined and very slow to read. `fields` receives what of it can be blended.
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config, ByteBuffer& scratch,
+                         BlendedFields& fields) noexcept;
 // whether build_uniform writes the same block for both, as long as the GX state stays the same.
 inline bool same_uniform_block(const ShaderInfo& a, const ShaderInfo& b) noexcept {
   return a.uniformSize == b.uniformSize && a.lineMode == b.lineMode && a.loadsTevReg == b.loadsTevReg &&
