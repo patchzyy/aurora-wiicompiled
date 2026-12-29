@@ -1002,17 +1002,17 @@ bool store_xf_f32(f32& dst, u32 bits) noexcept {
 // Dispatch
 
 void handle_bp(u32 value) noexcept {
-  u32 regId = value >> 24;
+  const u32 regId = value >> 24;
+  auto& cache = g_gxState.bpRegCache;
   if (regId == 0xFE) {
     // BP mask write: applies to the next BP register write only
-    g_gxState.bpRegCache[regId] = value & 0x00FFFFFF;
+    cache[regId] = value & 0x00FFFFFF;
     return;
   }
-
-  auto& cache = g_gxState.bpRegCache;
-  const u32 ssMask = cache[0xFE];
-  cache[0xFE] = 0x00FFFFFF;
-  value = (regId << 24) | (((cache[regId] & ~ssMask) | (value & ssMask)) & 0x00FFFFFF);
+  if (const u32 ssMask = cache[0xFE]; ssMask != 0x00FFFFFF) [[unlikely]] {
+    cache[0xFE] = 0x00FFFFFF;
+    value = (regId << 24) | (((cache[regId] & ~ssMask) | (value & ssMask)) & 0x00FFFFFF);
+  }
 
   const RegHandler& reg = kBpRegs[regId];
   if (g_gxState.bpRegValid.test(regId) && cache[regId] == value && !reg.alwaysHandle) {
@@ -1055,31 +1055,41 @@ void handle_cp(u8 addr, u32 value) noexcept {
   } while (0)
 
 // XF memory is linear: a load may start anywhere inside a matrix and run across matrices.
-static bool store_xf_matrix_word(u32 addr, u32 bits, bool& changed) noexcept {
+template <std::endian E>
+static bool copy_xf_matrix_words(u32 addr, const u8* data, u32 len, bool& changed) noexcept {
+  const auto copy_flat = [&](f32* dst, u32 srcOff, u32 count) {
+    for (u32 k = 0; k < count; ++k) {
+      changed |= store_xf_f32(dst[k], read_bits<u32>(data + (srcOff + k) * 4, E));
+    }
+  };
+  const auto copy_contiguous = [&](f32* base, u32 offs, u32 cap) {
+    const u32 count = std::min(len, cap - offs);
+    copy_flat(base + offs, 0, count);
+    return count == len;
+  };
   if (addr < 0x078) {
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[addr / 12].pos);
-    changed |= store_xf_f32(flat[addr % 12], bits);
-    return true;
+    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.pnMtx.data()), addr, 0x078u);
   }
   if (addr < 0x0F0) {
-    const u32 offs = addr - 0x078;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.texMtxs[offs / 12]);
-    changed |= store_xf_f32(flat[offs % 12], bits);
-    return true;
+    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.texMtxs.data()), addr - 0x078u, 0x078u);
   }
   if (addr >= 0x400 && addr < 0x45A) {
-    // 3x3 source packed into 3x4 storage
-    const u32 offs = addr - 0x400;
-    const u32 elem = offs % 9;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[offs / 9].nrm);
-    changed |= store_xf_f32(flat[(elem / 3) * 4 + elem % 3], bits);
-    return true;
+    u32 offs = addr - 0x400, idx = offs / 9, elem = offs % 9, i = 0;
+    while (i < len && idx < 10) {
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[idx].nrm);
+      const u32 count = std::min(len - i, 9u - elem);
+      for (u32 k = 0; k < count; ++k) {
+        const u32 e = elem + k;
+        changed |= store_xf_f32(flat[(e / 3) * 4 + (e % 3)], read_bits<u32>(data + (i + k) * 4, E));
+      }
+      i += count;
+      ++idx;
+      elem = 0;
+    }
+    return i == len;
   }
   if (addr >= 0x500 && addr < 0x5F0) {
-    const u32 offs = addr - 0x500;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.ptTexMtxs[offs / 12]);
-    changed |= store_xf_f32(flat[offs % 12], bits);
-    return true;
+    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.ptTexMtxs.data()), addr - 0x500u, 0x0F0u);
   }
   return false;
 }
@@ -1091,10 +1101,8 @@ static bool is_xf_matrix_addr(u32 addr) noexcept {
 bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
   if (is_xf_matrix_addr(addr)) {
     bool changed = false;
-    bool stored = true;
-    for (u32 i = 0; i < len; i++) {
-      stored &= store_xf_matrix_word(addr + i, read_bits<u32>(data + i * 4, e), changed);
-    }
+    const bool stored = e == std::endian::big ? copy_xf_matrix_words<std::endian::big>(addr, data, len, changed)
+                                              : copy_xf_matrix_words<std::endian::little>(addr, data, len, changed);
     if (changed) {
       g_gxState.dirty |= DirtyUniform;
     }

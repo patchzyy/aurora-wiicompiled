@@ -44,12 +44,15 @@ public:
   explicit BoundedQueue(size_t capacity);
 
   bool push(QueueItem item);
+  std::optional<QueueItem> pop(bool& closed);
   std::optional<QueueItem> pop_for(std::chrono::milliseconds timeout, bool& closed);
   void close();
   void reset();
   [[nodiscard]] size_t size() const;
 
 private:
+  std::optional<QueueItem> pop_impl(std::optional<std::chrono::milliseconds> timeout, bool& closed);
+
   mutable std::mutex m_mutex;
   std::condition_variable m_notEmpty;
   std::condition_variable m_notFull;

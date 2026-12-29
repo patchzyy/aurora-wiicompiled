@@ -291,9 +291,12 @@ public:
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
 
   void append(const void* data, size_t size) {
-    resize(m_length + size, false);
-    memcpy(m_data + m_length, data, size);
-    m_length += size;
+    if (size == 0) {
+      return;
+    }
+    const size_t offset = m_length;
+    append_uninitialized(size);
+    memcpy(m_data + offset, data, size);
   }
 
   template <typename T>
@@ -308,8 +311,11 @@ public:
 
   // Exposes `size` bytes the caller overwrites itself; reused capacity keeps stale contents.
   void append_uninitialized(size_t size) {
-    resize(m_length + size, false);
-    m_length += size;
+    const size_t newLen = m_length + size;
+    if (newLen > m_capacity) [[unlikely]] {
+      resize(newLen, false);
+    }
+    m_length = newLen;
   }
 
   void release() {

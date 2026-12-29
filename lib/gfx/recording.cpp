@@ -1258,6 +1258,15 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
+std::pair<std::span<uint16_t>, Range> map_indices(size_t count, size_t alignment) {
+  if (!check_recording("map_indices")) {
+    return {};
+  }
+  auto& indices = current_frame_packet().indices;
+  const auto range = map_uninitialized(indices, count * sizeof(uint16_t), alignment);
+  return {std::span{reinterpret_cast<uint16_t*>(indices.data() + range.offset), count}, range};
+}
+
 Range push_uniform(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_uniform")) {
