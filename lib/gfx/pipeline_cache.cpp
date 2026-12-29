@@ -456,6 +456,8 @@ static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
   g_pipelineReadyCv.notify_all();
 }
 
+static uint32_t persist_known_pipeline_locked(HashType cacheKey);
+
 template <typename Config>
 static void remember_pipeline_config_locked(ShaderType type, HashType cacheKey, const Config& config,
                                             uint32_t firstFrameUsed, bool persisted) {
@@ -464,6 +466,8 @@ static void remember_pipeline_config_locked(ShaderType type, HashType cacheKey, 
   known.firstFrameUsed = std::min(known.firstFrameUsed, firstFrameUsed);
   if (persisted) {
     known.persistedFrame = std::min(known.persistedFrame, firstFrameUsed);
+  } else if (known.persistedFrame != UINT32_MAX && known.firstFrameUsed < known.persistedFrame) {
+    persist_known_pipeline_locked(cacheKey);
   }
 }
 

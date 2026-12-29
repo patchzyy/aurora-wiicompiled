@@ -392,30 +392,28 @@ constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
 
 // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
 // large draws and renders incomplete, instead of aborting the process.
-bool draw_fits_staging(size_t vertBytes, size_t indexBytes, bool arraysAlreadyStaged = false) noexcept {
+bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
   const auto fits = [&](bool resolve) {
     size_t storageBytes = FogRangeLutReserve;
     size_t storageAllocations = 1;
-    if (!arraysAlreadyStaged) {
-      auto& state = g_gxState;
-      for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-        if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
-          continue;
-        }
-        auto& array = state.arrays[i];
-        if (resolve) {
-          resolve_staged_array(array);
-        }
-        if (array.cachedRange.size == 0) {
-          storageBytes += array.size;
-          ++storageAllocations;
-        }
+    auto& state = g_gxState;
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
+        continue;
+      }
+      auto& array = state.arrays[i];
+      if (resolve) {
+        resolve_staged_array(array);
+      }
+      if (array.cachedRange.size == 0) {
+        storageBytes += array.size;
+        ++storageAllocations;
       }
     }
     return gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize);
   };
   // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
-  if (fits(false) || (!arraysAlreadyStaged && fits(true))) {
+  if (fits(false) || fits(true)) {
     return true;
   }
   static u64 sSkippedDraws = 0;
@@ -872,7 +870,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       indexBytes += lastDraw->vtxCount * sizeof(u16);
     }
   }
-  if (!draw_fits_staging(totalVtxBytes, indexBytes, g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt)) {
+  if (!draw_fits_staging(totalVtxBytes, indexBytes)) {
     reader.skip(totalVtxBytes);
     return;
   }
@@ -893,21 +891,32 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       const size_t prevTriCount = needPrevTri ? lastDraw->vtxCount : 0;
       const size_t addedCount = prim_index_count(prim, vtxCount);
       const size_t totalCount = staticCount + prevTriCount + addedCount;
-      auto [mapped, mappedRange] = gfx::map_indices(totalCount, hadIndexRange ? 0 : 4);
-      idxRange = mappedRange;
-      u16* out = mapped.data();
-      if (staticIndices) {
-        const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
-        std::memcpy(out, index_patterns().indices.data() + first, lastDraw->idxRange.size);
-        out += staticCount;
-        lastDraw->idxRange = {};
+      const auto emit_into = [&](u16* out) {
+        if (staticIndices) {
+          const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
+          std::memcpy(out, index_patterns().indices.data() + first, lastDraw->idxRange.size);
+          out += staticCount;
+          lastDraw->idxRange = {};
+        }
+        if (needPrevTri) {
+          write_iota_indices(out, 0, lastDraw->vtxCount);
+          out += prevTriCount;
+          lastDraw->indexCount = lastDraw->vtxCount;
+        }
+        numIndices = write_idx_into(out, prim, lastDraw->vtxCount, vtxCount);
+      };
+      const size_t align = hadIndexRange ? 0 : 4;
+      auto [mapped, mappedRange] = gfx::map_indices(totalCount, align);
+      if (!mapped.empty()) {
+        emit_into(mapped.data());
+        idxRange = mappedRange;
+      } else {
+        static std::vector<u16> chunkFallback;
+        chunkFallback.resize(totalCount);
+        emit_into(chunkFallback.data());
+        idxRange = gfx::push_indices(reinterpret_cast<const u8*>(chunkFallback.data()),
+                                     totalCount * sizeof(u16), align);
       }
-      if (needPrevTri) {
-        write_iota_indices(out, 0, lastDraw->vtxCount);
-        out += prevTriCount;
-        lastDraw->indexCount = lastDraw->vtxCount;
-      }
-      numIndices = write_idx_into(out, prim, lastDraw->vtxCount, vtxCount);
     }
     CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
           "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,

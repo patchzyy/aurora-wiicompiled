@@ -1062,36 +1062,42 @@ static bool copy_xf_matrix_words(u32 addr, const u8* data, u32 len, bool& change
       changed |= store_xf_f32(dst[k], read_bits<u32>(data + (srcOff + k) * 4, E));
     }
   };
-  const auto copy_contiguous = [&](f32* base, u32 offs, u32 cap) {
-    const u32 count = std::min(len, cap - offs);
-    copy_flat(base + offs, 0, count);
-    return count == len;
-  };
-  if (addr < 0x078) {
-    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.pnMtx.data()), addr, 0x078u);
-  }
-  if (addr < 0x0F0) {
-    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.texMtxs.data()), addr - 0x078u, 0x078u);
-  }
-  if (addr >= 0x400 && addr < 0x45A) {
-    u32 offs = addr - 0x400, idx = offs / 9, elem = offs % 9, i = 0;
-    while (i < len && idx < 10) {
-      f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[idx].nrm);
+  u32 i = 0;
+  while (i < len) {
+    const u32 cur = addr + i;
+    if (cur < 0x078) {
+      // pnMtx interleaves pos and nrm, so copy each matrix's pos block separately.
+      const u32 idx = cur / 12;
+      const u32 elem = cur % 12;
+      const u32 count = std::min(len - i, 12u - elem);
+      copy_flat(reinterpret_cast<f32*>(&g_gxState.pnMtx[idx].pos) + elem, i, count);
+      i += count;
+    } else if (cur < 0x0F0) {
+      const u32 offs = cur - 0x078u;
+      const u32 count = std::min(len - i, 0x078u - offs);
+      copy_flat(reinterpret_cast<f32*>(g_gxState.texMtxs.data()) + offs, i, count);
+      i += count;
+    } else if (cur >= 0x400 && cur < 0x45A) {
+      const u32 offs = cur - 0x400u;
+      const u32 idx = offs / 9;
+      const u32 elem = offs % 9;
       const u32 count = std::min(len - i, 9u - elem);
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[idx].nrm);
       for (u32 k = 0; k < count; ++k) {
         const u32 e = elem + k;
         changed |= store_xf_f32(flat[(e / 3) * 4 + (e % 3)], read_bits<u32>(data + (i + k) * 4, E));
       }
       i += count;
-      ++idx;
-      elem = 0;
+    } else if (cur >= 0x500 && cur < 0x5F0) {
+      const u32 offs = cur - 0x500u;
+      const u32 count = std::min(len - i, 0x0F0u - offs);
+      copy_flat(reinterpret_cast<f32*>(g_gxState.ptTexMtxs.data()) + offs, i, count);
+      i += count;
+    } else {
+      return false;
     }
-    return i == len;
   }
-  if (addr >= 0x500 && addr < 0x5F0) {
-    return copy_contiguous(reinterpret_cast<f32*>(g_gxState.ptTexMtxs.data()), addr - 0x500u, 0x0F0u);
-  }
-  return false;
+  return true;
 }
 
 static bool is_xf_matrix_addr(u32 addr) noexcept {
