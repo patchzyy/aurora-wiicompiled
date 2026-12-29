@@ -346,7 +346,7 @@ void trim_staging_pool() {
   auto& pool = *g_stagingPool;
   std::lock_guard lock{pool.mutex};
   ++pool.frame;
-  if (!pool.free.empty() && pool.totalBytes > StagingWarmChunks * StagingChunkSize &&
+  if (!pool.free.empty() && pool.totalBytes >= StagingWarmChunks * StagingChunkSize + pool.free.front().size &&
       pool.frame - pool.free.front().freedFrame > StagingIdleFrames) {
     pool.totalBytes -= pool.free.front().size;
     expired = std::move(pool.free.front());
