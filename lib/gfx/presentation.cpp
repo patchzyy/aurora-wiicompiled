@@ -599,6 +599,8 @@ void collect_seen_images() noexcept {
 
 PictureClock g_pictureClock;
 std::atomic_uint64_t g_slotWaitNanos = 0;
+// How far ahead of the clock the pictures are, in steps.
+std::atomic<float> g_picturesAhead = 0.f;
 std::atomic<double> g_pictureDelay = 0.0;
 std::atomic_uint64_t g_pictureStalls = 0;
 
@@ -696,6 +698,13 @@ bool blends_pictures() noexcept {
   return !is_frame_rate(refresh != 0 ? std::max(spacing, refresh) : spacing, step);
 }
 
+uint32_t step_retraces() noexcept {
+  // Between one and two of them, at 60 Hz as at 50. More than two would be a game that
+  // nearly stands still.
+  constexpr uint64_t LongestSingle = 29'000'000;
+  return step_nanos() > LongestSingle ? 2 : 1;
+}
+
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures) {
   pictures.clear();
   const auto schedule = present_schedule();
@@ -726,6 +735,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
     return false;
   }
   webgpu::set_window_image_callback(note_image_seen);
+  const float ahead = g_picturesAhead.load(std::memory_order_relaxed);
   const auto times = picture_times(spacing);
   // With all of a window's images on their way, one can keep a picture waiting for longer than a time of the display,
   // but not for two.
@@ -741,7 +751,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
         .latestNanos = planned.showNanos - times.latestLead + times.tolerance,
         .overdueNanos = planned.showNanos - times.latestLead + times.tolerance + times.patience,
         .lostNanos = planned.showNanos - times.latestLead + times.tolerance + longestWait,
-        .weight = planned.weight,
+        .weight = planned.weight + ahead,
     });
   }
   g_pictureDelay.store(g_pictureClock.delay_nanos(), std::memory_order_relaxed);
@@ -994,6 +1004,10 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
   aurora::gx::set_frame_interpolation_fps(targetFps);
   aurora::gfx::presentation::reset_picture_budget();
+}
+
+void aurora_set_frame_interpolation_ahead(float steps) {
+  aurora::gfx::presentation::g_picturesAhead.store(std::clamp(steps, 0.f, 1.f), std::memory_order_relaxed);
 }
 
 uint32_t aurora_get_interpolated_picture_rate() {

@@ -61,6 +61,8 @@ void reset_vblank_pacing() noexcept;
 bool blends_pictures() noexcept;
 // The pictures to show of the frame that is complete now. False if frame interpolation does not decide that.
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures);
+// How many retraces the game takes for a step, as far as it is known: 2 at 30 FPS.
+uint32_t step_retraces() noexcept;
 // And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out,
 // and frames that were shown as they are.
 void report_preparation(uint64_t nanos) noexcept;

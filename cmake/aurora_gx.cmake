@@ -27,6 +27,7 @@ add_library(aurora_gx STATIC
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_convert.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_replacement.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/attr_fmt.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/blended_fields.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/command_processor.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/regs.cpp
@@ -36,6 +37,7 @@ add_library(aurora_gx STATIC
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/texture.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/pipeline.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/readback.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/scene_motion.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/shader.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/shader_info.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXBump.cpp
@@ -76,6 +78,8 @@ endif ()
 
 # Frame interpolation's NaN/Inf guards are load-bearing; never let finite-math assumptions fold them.
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
+  set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/../lib/gx/blended_fields.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/scene_motion.cpp
       PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
 endif ()

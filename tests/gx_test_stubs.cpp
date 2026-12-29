@@ -147,17 +147,22 @@ namespace detail {
 std::atomic_uint32_t g_frameInterpolationFps{0};
 std::atomic_bool g_frameInterpolationRecording{false};
 }
+} // namespace aurora::gx
+namespace aurora::gfx::testing {
+std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+} // namespace aurora::gfx::testing
+namespace aurora::gx {
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashType, HashType,
                                                                 HashType) noexcept {
   return {};
 }
-uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
-                                   const InterpolatedUniformLayout&) noexcept {
-  return 0;
-}
+uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
+void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 std::vector<bool> g_testKeptCopies;
 void note_interpolation_copy(bool kept) noexcept { g_testKeptCopies.push_back(kept); }
-void extend_interpolation_draw(uint16_t) noexcept {}
+void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
+  gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
+}
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
@@ -169,7 +174,13 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept { return {.size = 1}; }
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig&, ByteBuffer& scratch,
+                         BlendedFields& fields) noexcept {
+  fields = {};
+  scratch.clear();
+  scratch.append_zeroes(4096);
+  return {.size = 1};
+}
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 

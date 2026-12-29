@@ -832,10 +832,13 @@ void end_frame(EndFrameCallback callback) {
   for (const auto& picture : frame.pictures) {
     weights.push_back(picture.weight);
   }
+  gx::set_step_retraces(presentation::step_retraces());
   // Blended blocks are written into the mapped staging buffers, so this precedes the unmap.
   StagedRegion uniforms{frame.uniforms};
-  const bool moves = gx::finalize_frame_interpolation(
-      weights, uniforms, g_resources.limits.minUniformBufferOffsetAlignment, frame.blendedBlocks);
+  StagedRegion vertices{frame.verts};
+  const bool moves =
+      gx::finalize_frame_interpolation(weights, uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
+                                       frame.blendedBlocks, vertices, frame.blendedVertices, frame.blendedTextures);
   if (!moves && frame.pictures.size() > 1) {
     // They would all be the same, as in a menu: the frame is shown once, when the first of them would be.
     frame.pictures.resize(1);
@@ -843,6 +846,7 @@ void end_frame(EndFrameCallback callback) {
   }
   // With what the other pictures need of their own.
   frame.stats.lastUniformSize = frame.uniforms.size;
+  frame.stats.lastVertSize = frame.verts.size;
 
   render_worker::enqueue_end_frame(frameId, [frameSlot, callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
@@ -867,10 +871,20 @@ void end_frame(EndFrameCallback callback) {
                 texturesUploaded = true;
               }
               gx::g_blendedBlocks = std::span{packet.blendedBlocks}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedVertices =
+                  packet.blendedVertices.empty()
+                      ? std::span<const uint32_t>{}
+                      : std::span{packet.blendedVertices}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedTextures =
+                  packet.blendedTextures.empty()
+                      ? std::span<const WGPUBindGroup>{}
+                      : std::span{packet.blendedTextures}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op);
               }
               gx::g_blendedBlocks = {};
+              gx::g_blendedVertices = {};
+              gx::g_blendedTextures = {};
             },
         .completeNanos = packet.completeNanos,
     };

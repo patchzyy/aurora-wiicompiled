@@ -1,5 +1,6 @@
 #pragma once
 
+#include "blended_fields.hpp"
 #include "gx.hpp"
 #include "../gfx/staged_bytes.hpp"
 
@@ -10,7 +11,7 @@
 #include <vector>
 
 // Frame interpolation: shows pictures between two consecutive 60 Hz guest frames, at the display's own rate or any
-// other, by drawing the frame again with each perspective draw's transforms blended. gfx/picture_clock.hpp decides
+// other, by drawing the frame again with everything that changes smoothly blended. gfx/picture_clock.hpp decides
 // which moments these pictures show; the last one of a frame is the frame itself, blended as well unless it shows its
 // end.
 namespace aurora::gx {
@@ -30,6 +31,8 @@ struct FrameInterpolationDrawIdentity {
   // Hash of the per-vertex PNMTXIDX stream. Matrix values animate, but this topology decides which
   // absolute palette slot each vertex reads, so it must match across a pair.
   HashType matrixTopology = 0;
+  // The geometry alone, for a draw whose material changes.
+  HashType shape = 0;
 };
 
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometry, HashType pipeline,
@@ -48,9 +51,28 @@ struct InterpolatedUniformLayout {
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
+  // What else blends, if anything. Read only during record_interpolation_draw.
+  const BlendedFields* fields = nullptr;
   // Slot the live matrix occupies; a compacted position region holds it at 0.
   size_t currentMatrix = 0;
   bool indexedMatrices = false;
+};
+
+// What is remembered of a draw besides its uniform block.
+struct InterpolatedDraw {
+  FrameInterpolationDrawIdentity identity;
+  Mat4x4<float> projection{};
+  // The position matrices that its vertices use.
+  uint16_t usedPnMtxMask = 1;
+  uint32_t vertices = 0;
+  // It hides what is behind it. Such draws tell how the camera moved.
+  bool solid = false;
+  // Drawn without perspective, as the 2D layers are.
+  bool flat = false;
+  // Its quads belong to objects, and follow with record_interpolation_quad.
+  bool owned = false;
+  // What it is textured with.
+  WGPUBindGroup textures = nullptr;
 };
 
 namespace detail {
@@ -77,24 +99,40 @@ constexpr uint32_t NoBlendedCopy = UINT32_MAX;
 // While a picture in between is encoded on this thread: for each draw recorded for interpolation the place of its block
 // in that picture, or NoBlendedCopy. Empty for the frame itself.
 extern thread_local std::span<const uint32_t> g_blendedBlocks;
+// The same for its vertices.
+extern thread_local std::span<const uint32_t> g_blendedVertices;
+// The same for its textures, null for those that it has in the frame.
+extern thread_local std::span<const WGPUBindGroup> g_blendedTextures;
 
 // Counts guest frames that missed their retrace, for the diagnostics.
 void report_producer_paced(bool paced) noexcept;
 
+// How long the game takes for a step, in retraces: 2 at 30 FPS, where everything goes twice as far within one. For the
+// frames that are finalized from now on.
+void set_step_retraces(uint32_t retraces) noexcept;
+
 // `recording`: pictures in between may be wanted of the frame that starts.
 void begin_frame_interpolation(bool recording) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
-// order. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into
-// `copies`: those of the first picture, then those of the next. The last picture is the frame itself: its own blocks
-// are changed, unless it shows the frame's end. Returns false if all these pictures are the same.
+// order; beyond 1 everything goes on as it did. Appends the blocks of all but the last to `uniforms`, the frame's
+// staging, and puts their places into `blockCopies`: those of the first picture, then those of the next. The last
+// picture is the frame itself: its own blocks are changed, unless it shows the frame's end. The same goes for the
+// vertices of quads that belong to objects. In `textures` are those of the previous frame that a draw still has in a
+// picture, or null, in the same order; it is empty if there are none. Returns false if all these pictures are the same.
 bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedBytes& uniforms, size_t alignment,
-                                  std::vector<uint32_t>& copies) noexcept;
+                                  std::vector<uint32_t>& blockCopies, gfx::StagedBytes& vertices,
+                                  std::vector<uint32_t>& vertexCopies, std::vector<WGPUBindGroup>& textures) noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
 
-// Records one perspective draw. Returns its number, which finds its blocks in g_blendedBlocks.
-uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity& identity, const Mat4x4<float>& projection,
-                                   uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept;
+// Records one draw, with the matrices as they are loaded. Returns its number, which finds its blocks in
+// g_blendedBlocks.
+uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
+                                   const InterpolatedUniformLayout& uniformLayout) noexcept;
+
+// Adds a quad to the draw recorded last: four vertices, each starting with its place as three big-endian numbers, which
+// are at `stagedOffset` in the frame's staging. `owner` is the object that they were calculated for.
+void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
 // The guest has copied what was drawn since its last copy. Does it keep that picture, as an icon that it makes once,
 // these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
@@ -103,7 +141,7 @@ void note_interpolation_copy(bool kept) noexcept;
 
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.
-void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept;
+void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                            float weight, Mat3x4<float>& output) noexcept;
