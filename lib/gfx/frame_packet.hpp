@@ -263,6 +263,7 @@ struct FramePacket {
   uint64_t completeNanos = 0;
   bool planned = false;
   bool needsNativePose = false;
+  std::vector<wgpu::Texture> replayInputs;
   std::vector<BlendedPicture> pictures;
   std::vector<uint32_t> blendedBlocks;
   std::vector<uint32_t> skinOffsets;

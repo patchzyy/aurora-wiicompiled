@@ -146,6 +146,7 @@ std::atomic_bool g_frameInterpolationRecording{false};
 } // namespace aurora::gx
 namespace aurora::gfx::testing {
 std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+std::vector<std::pair<GXPrimitive, uint16_t>> directCommands;
 } // namespace aurora::gfx::testing
 namespace aurora::gx {
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashType, HashType,
@@ -159,6 +160,10 @@ std::vector<bool> g_testKeptCopies;
 void note_interpolation_copy(bool kept, bool, bool) noexcept { g_testKeptCopies.push_back(kept); }
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
+}
+void record_direct_vertices(GXPrimitive primitive, const AttrConfig&, uint16_t count, std::span<const uint8_t>,
+                            uint32_t) noexcept {
+  gfx::testing::directCommands.emplace_back(primitive, count);
 }
 } // namespace aurora::gx
 

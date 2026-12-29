@@ -7,6 +7,7 @@
 #include "gfx/recording.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
+#include "gx/frame_interpolation.hpp"
 #include "webgpu/gpu.hpp"
 
 #include <algorithm>
@@ -91,6 +92,88 @@ protected:
   detail::FramePacket frame;
   bool recordingActive = true;
 };
+
+class ReplayInputsTest : public GfxRecordingTest {
+protected:
+  void SetUp() override {
+    GfxRecordingTest::SetUp();
+    previous = gx::detail::g_frameInterpolationRecording.exchange(true);
+  }
+
+  void TearDown() override {
+    gx::detail::g_frameInterpolationRecording = previous;
+    GfxRecordingTest::TearDown();
+  }
+
+  static TextureHandle target() {
+    return std::make_shared<TextureRef>(wgpu::Texture{}, wgpu::TextureView{}, wgpu::TextureView{},
+                                        wgpu::Extent3D{32, 32, 1}, ColorFormat, 1, GX_TF_RGBA8);
+  }
+
+  static void resolve(const TextureHandle& dst, bool display = false) {
+    resolve_pass_into(dst, {0, 0, 32, 32}, false, false, false, {}, 1.f, GX_TF_RGBA8, GX_PF_RGBA6_Z24,
+                      {.captureDepthSnapshot = display});
+  }
+
+  bool previous = false;
+};
+
+TEST_F(ReplayInputsTest, OnlyReadsBeforeTheFirstWriteNeedSaving) {
+  const auto dst = target();
+  resolve(dst);
+  note_texture_read(dst);
+  resolve(dst);
+  EXPECT_TRUE(frame.replayInputs.empty());
+  EXPECT_FALSE(frame.needsNativePose);
+  next_frame();
+  ++frame.frameId;
+  note_texture_read(dst);
+  resolve(dst);
+  EXPECT_TRUE(frame.needsNativePose);
+  note_texture_read(dst);
+  resolve(dst);
+  EXPECT_EQ(frame.replayInputs.size(), 1u);
+}
+
+TEST_F(ReplayInputsTest, OnlyTheFirstPartialWriteNeedsThePreviousPixels) {
+  const auto src = target(), dst = target();
+  queue_texture_blit(src, dst, {4, 4, 8, 8});
+  queue_texture_blit(src, dst, {8, 8, 8, 8});
+  EXPECT_EQ(frame.replayInputs.size(), 1u);
+  EXPECT_TRUE(frame.needsNativePose);
+  resolve(src);
+  EXPECT_EQ(frame.replayInputs.size(), 2u);
+  const auto initialized = target();
+  queue_texture_blit(src, initialized);
+  queue_texture_blit(src, initialized, {4, 4, 8, 8});
+  EXPECT_EQ(frame.replayInputs.size(), 2u);
+}
+
+TEST_F(ReplayInputsTest, PaletteConversionsAndReadbacksConsumeCopies) {
+  const auto src = target(), dst = target(), capture = target();
+  queue_palette_conv({.src = src, .dst = dst});
+  note_texture_read(dst);
+  resolve(dst);
+  EXPECT_TRUE(frame.replayInputs.empty());
+  resolve(src);
+  EXPECT_EQ(frame.replayInputs.size(), 1u);
+  auto job = std::make_shared<readback::Job>();
+  job->copies.push_back({.texture = capture});
+  ASSERT_TRUE(push_readback_op(std::move(job), false));
+  resolve(capture);
+  EXPECT_EQ(frame.replayInputs.size(), 2u);
+}
+
+TEST_F(ReplayInputsTest, DisplayCopiesAndPlainFramesDoNotNeedBackups) {
+  const auto display = target(), plain = target();
+  note_texture_read(display);
+  resolve(display, true);
+  gx::detail::g_frameInterpolationRecording = false;
+  note_texture_read(plain);
+  resolve(plain);
+  queue_texture_blit(display, target(), {4, 4, 8, 8});
+  EXPECT_TRUE(frame.replayInputs.empty());
+}
 
 TEST(GfxStorage, WrapReservesAFullFrame) {
   constexpr uint32_t lastBase = DeviceStorageSize - StorageBufferSize;

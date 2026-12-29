@@ -67,6 +67,12 @@ Quad particle(uint64_t owner, float x, float y, float z, float size = 10.f) {
           {{{x - size, y + size, z}, {x + size, y + size, z}, {x + size, y - size, z}, {x - size, y - size, z}}}};
 }
 
+struct DirectCommand {
+  GXPrimitive primitive;
+  uint16_t count;
+  std::vector<uint8_t> bytes;
+};
+
 struct Draw {
   HashType geometry = 1;
   HashType texture = 1;
@@ -86,6 +92,9 @@ struct Draw {
   // After it the game copies what it has drawn, and keeps that picture or makes it anew in every frame.
   std::optional<bool> copied;
   bool depth = false;
+  AttrConfig directPosition{.attrType = GX_DIRECT, .cnt = 3, .compType = GX_F32, .le = false};
+  std::vector<DirectCommand> direct;
+  uint32_t vertices = 3;
 };
 // After its place a vertex has the number of its texture coordinate.
 constexpr size_t kVertexStride = 16;
@@ -171,7 +180,7 @@ protected:
               .identity = make_interpolation_draw_identity(draw.geometry, draw.material, draw.texture, indexed ? 3 : 0),
               .projection = draw.projection,
               .usedPnMtxMask = mask,
-              .vertices = 3,
+              .vertices = draw.direct.empty() ? draw.vertices : draw.direct.front().count,
               .solid = draw.quads.empty(),
               .flat = draw.flat,
               .owned = !draw.quads.empty(),
@@ -199,6 +208,11 @@ protected:
           vertices[corner * kVertexStride + 12] = static_cast<uint8_t>(corner);
         }
         record_interpolation_quad(quad.owner, vertices, m_vertices.append(vertices));
+      }
+      for (const auto& command : draw.direct) {
+        if (&command != &draw.direct.front()) extend_interpolation_draw(mask, command.count);
+        record_direct_vertices(command.primitive, draw.directPosition, command.count, command.bytes,
+                               m_vertices.append(command.bytes));
       }
       if (draw.copied) {
         note_interpolation_copy(*draw.copied, draw.depth);
@@ -588,14 +602,16 @@ TEST_F(FrameInterpolationTest, ReflectionsTurnWithTheirPart) {
 }
 
 TEST_F(FrameInterpolationTest, PanesAreKnownByTheirPlaceInMemory) {
-  // Two name tags with the same picture, which cross each other and are drawn in the other order.
-  const auto tag = [](uint64_t source, float x) {
-    return Draw{.slots = {translation(x, 0.f, 0.f)}, .source = source, .flat = true};
-  };
-  run_frame({tag(0x1000, 0.f), tag(0x2000, 50.f)});
-  run_frame({tag(0x2000, 10.f), tag(0x1000, 40.f)});
-  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 30.f, 1e-3f);
-  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 20.f, 1e-3f);
+  for (float z : {0.f, -1.f, -10.f}) {
+    const auto tag = [z](uint64_t source, float x) {
+      return Draw{.slots = {translation(x, 0.f, z)}, .source = source, .flat = true};
+    };
+    run_frame({});
+    run_frame({tag(0x1000, 0.f), tag(0x2000, 50.f)});
+    run_frame({tag(0x2000, 10.f), tag(0x1000, 40.f)});
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 30.f, 1e-3f);
+    EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 20.f, 1e-3f);
+  }
 }
 
 TEST_F(FrameInterpolationTest, APaneShowsSomethingElseOnItsWay) {
@@ -659,6 +675,10 @@ TEST_F(FrameInterpolationTest, DepthCopyKeepsTheNativePoseWhileReplaysMove) {
   run_frame({{.slots = {translation(60.f, 0.f, -500.f)}, .copied = false, .depth = true}}, {0.5f, 1.5f});
   EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 30.f, 1e-3f);
   EXPECT_NEAR(staged_position(block(0, 1, 2)).m0.w(), 60.f, 1e-3f);
+  run_frame({{.slots = {translation(120.f, 0.f, -500.f)}, .copied = false, .depth = true}}, {1.5f});
+  EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 120.f, 1e-3f);
+  run_frame({{.slots = {translation(180.f, 0.f, -500.f)}, .copied = false, .depth = true}}, {0.7f});
+  EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 180.f, 1e-3f);
 }
 
 TEST_F(FrameInterpolationTest, AheadDoesNotReverseBeforeDepthReadback) {
@@ -831,6 +851,179 @@ TEST_F(FrameInterpolationTest, SparseAndRepeatedMatrixBuffersFollowMotion) {
   check({0x1000, 0x11b0, 0x1800, 0x19b0}, 0x1e0);
   check({0x1000, 0x10f0, 0x11b0}, 0x1e0);
   check({0x1000, 0x1400}, 0x460);
+}
+
+TEST_F(FrameInterpolationTest, MovingTwinsKeepTheirTrajectoriesAcrossAPan) {
+  for (const float scale : {0.01f, 1.f, 1000.f}) {
+    const auto frame = [&](float offset, float pan, bool swap = false) {
+      std::vector<Draw> draws;
+      for (int i = 0; i < 3; ++i) {
+        draws.push_back({.geometry = static_cast<HashType>(10 + i),
+                         .slots = {translation(pan * scale, 0.f, (-900.f - 100.f * i) * scale)}});
+      }
+      for (int i = 0; i < 2; ++i) {
+        const auto x = pan + ((i == 0) != swap ? offset : -offset);
+        draws.push_back({.slots = {translation(x * scale, 0.f, -500.f * scale)},
+                         .source = static_cast<uint64_t>(0x1000 + i * 48)});
+      }
+      return draws;
+    };
+    run_frame({});
+    set_step_retraces(1);
+    run_frame(frame(-60.f, 0.f));
+    run_frame(frame(-36.f, 0.f));
+    run_frame(frame(-12.f, 0.f));
+    run_frame(frame(12.f, 70.f, true), {0.25f, 1.f});
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w() / scale, 23.5f, 1e-3f);
+    EXPECT_NEAR(staged_position(block(4, 0, 2)).m0.w() / scale, 11.5f, 1e-3f);
+    set_step_retraces(2);
+    run_frame(frame(60.f, 40.f), {0.25f, 1.f});
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w() / scale, 86.5f, 1e-3f);
+    EXPECT_NEAR(staged_position(block(4, 0, 2)).m0.w() / scale, 38.5f, 1e-3f);
+
+    auto culled = frame(108.f, 80.f, true);
+    culled.pop_back();
+    run_frame(culled, {0.25f, 1.f});
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w() / scale, -22.f, 1e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, DenseSceneryStaysPutThroughAnAcceleratingPan) {
+  const auto frame = [](float pan) {
+    std::vector<Draw> draws;
+    for (int i = 0; i < 3; ++i) {
+      draws.push_back({.geometry = static_cast<HashType>(10 + i),
+                       .slots = {translation(pan, 0.f, -4000.f - 500.f * i)}});
+    }
+    for (int i = 0; i < 8; ++i) draws.push_back({.slots = {translation(pan + i * 40.f, 0.f, -5000.f)}});
+    return draws;
+  };
+  run_frame(frame(0));
+  run_frame(frame(2));
+  run_frame(frame(4));
+  run_frame(frame(46));
+  for (int i = 0; i < 8; ++i) EXPECT_NEAR(staged_position(block(3 + i, 0, 2)).m0.w(), 25.f + 40 * i, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, SingleDrawPansScaleWithTheScene) {
+  for (float scale : {0.01f, 1.f, 1000.f}) {
+    run_frame({});
+    run_frame({{.slots = {translation(0, 0, -1000 * scale)}}});
+    run_frame({{.slots = {translation(20 * scale, 0, -1000 * scale)}}});
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w() / scale, 10.f, 1e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, CameraNearModelOriginsCanMoveAfterACut) {
+  const auto frame = [](float z) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(0, 0, z)}},
+                             {.geometry = 3, .slots = {translation(0, 0, z)}}};
+  };
+  run_frame(frame(-100));
+  run_frame(frame(-130));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -115.f, 1e-3f);
+  run_frame(frame(-18000));
+  run_frame(frame(-19500));
+  run_frame(frame(-21000));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -20250.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, RepeatedSceneryOutvotesAMovingActor) {
+  const auto frame = [](float x) {
+    std::vector<Draw> draws{{.geometry = 2, .slots = {translation(x, 0, -100)}},
+                            {.geometry = 3, .slots = {translation(x, 0, -100)}}};
+    for (int i = 0; i < 6; ++i) draws.push_back({.slots = {translation(100.f * i, 0, -900)}});
+    return draws;
+  };
+  run_frame(frame(0));
+  run_frame(frame(40));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 20.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, AFollowedActorDoesNotAnchorTheScene) {
+  const auto frame = [](float pan) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(0, 0, -100)}, .vertices = 300},
+                             {.geometry = 3, .slots = {translation(0, 20, -100)}, .vertices = 300},
+                             {.geometry = 4, .slots = {translation(pan, 0, -900)}, .vertices = 3000}};
+  };
+  run_frame(frame(0));
+  auto next = frame(40);
+  next.push_back({.geometry = 5, .slots = {translation(400, 0, -500)}});
+  run_frame(next);
+  EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w(), 380.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, DifferentWorkerBatchSizesFinishAllDraws) {
+  for (int i = 0; i < 80; ++i) {
+    std::vector<Draw> draws;
+    for (int j = 0; j < (i % 2 ? 65 : 96); ++j) {
+      draws.push_back({.geometry = static_cast<HashType>(1 + j), .slots = {translation(float(i), 0, -500)}});
+    }
+    run_frame(draws);
+    if (i) EXPECT_NEAR(staged_position(block(64, 0, 2)).m0.w(), i - 0.5f, 1e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, ALongerStepPredictsCrossingsWithoutScenery) {
+  run_frame({part(0, -35), part(0, 35)});
+  run_frame({part(0, -25), part(0, 25)});
+  run_frame({part(0, -15), part(0, 15)});
+  set_step_retraces(2);
+  run_frame({part(0, 5), part(0, -5)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), -5.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 5.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, FlatLookalikesKeepMovingAcrossNativeFrames) {
+  for (float z : {0.f, -1.f, -10.f}) {
+    const auto frame = [z](float offset) {
+      std::vector<Draw> draws;
+      for (int i = 0; i < 3; ++i) {
+        draws.push_back({.slots = {translation(offset + i * 50.f, 0, z)}, .flat = true});
+      }
+      return draws;
+    };
+    for (bool native : {false, true}) {
+      run_frame({});
+      run_frame(frame(0));
+      run_frame(frame(15), native ? std::vector{1.f} : std::vector{0.5f, 1.f});
+      run_frame(frame(45));
+      for (int i = 0; i < 3; ++i) EXPECT_NEAR(staged_position(block(i, 0, 2)).m0.w(), 30 + 50 * i, 1e-3f);
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, ALongSidewaysTeleportIsNotACameraPan) {
+  run_frame({part(0, 0)});
+  run_frame({part(0, 2500)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 2500.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, SceneryCanHaveAnOriginBesideOrBehindTheCamera) {
+  for (float scale : {0.01f, 1.f, 1000.f}) {
+    for (float z : {-40.f, 40.f}) {
+      const auto frame = [&](float pan) {
+        const auto side = translation((8000 + pan) * scale, 0, z * scale);
+        return std::vector<Draw>{{.geometry = 2, .slots = {translation(pan * scale, 0, -900 * scale)}},
+                                 {.geometry = 3, .slots = {translation(pan * scale, 0, -1300 * scale)}},
+                                 {.geometry = 4, .slots = {side}},
+                                 {.geometry = 5, .slots = {side}, .palette = true}};
+      };
+      run_frame({});
+      run_frame(frame(0));
+      run_frame(frame(-100));
+      for (int i : {2, 3}) EXPECT_NEAR(staged_position(block(i, 0, 2)).m0.w() / scale, 7950.f, 1e-2f);
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, AnAbandonedRecordingBreaksMotionHistory) {
+  run_frame({part(0x1000, 0.f)});
+  run_frame({part(0x1000, 20.f)});
+  begin_frame_interpolation(true);
+  begin_frame_interpolation(false);
+  run_frame({part(0x1000, 100.f)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 100.f, 1e-3f);
 }
 
 TEST_F(FrameInterpolationTest, CameraPanKeepsRepeatedObjectsInPlaceAcrossCulling) {
@@ -1665,6 +1858,193 @@ TEST(FrameInterpolationTransform, SmallShearChangingSignStillBlends) {
   ASSERT_TRUE(interpolate_indexed_transform(previous, current, 0.5f, output));
   EXPECT_NEAR(output.m0.z(), 0.f, 1e-6f);
   EXPECT_NEAR(output.m0.w(), 10.f, 1e-5f);
+}
+
+DirectCommand direct_shape(GXPrimitive primitive, float shift, uint8_t tag = 1) {
+  const uint16_t count = primitive == GX_TRIANGLES ? 3 : 4;
+  DirectCommand result{primitive, count, {}};
+  for (const Place& point : std::array<Place, 4>{{{shift, 0, -500}, {shift + 20, 0, -500},
+                                                 {shift + 20, 20, -510}, {shift, 20, -510}}}) {
+    for (float axis : point) {
+      const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(bswap(axis));
+      result.bytes.insert(result.bytes.end(), bytes.begin(), bytes.end());
+    }
+    result.bytes.push_back(tag);
+    if (result.bytes.size() == count * 13u) break;
+  }
+  return result;
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryMovesAtEveryWeightWithoutChangingOtherAttributes) {
+  const auto frame = [](float offset, uint8_t tag) {
+    Draw draw{.geometry = tag, .slots = {translation(0, 0, 0)}};
+    for (auto prim : {GX_TRIANGLES, GX_TRIANGLESTRIP, GX_TRIANGLEFAN, GX_QUADS}) {
+      draw.direct.push_back(direct_shape(prim, offset, tag));
+    }
+    return draw;
+  };
+  run_frame({frame(0, 1)});
+  run_frame({frame(4, 2)}, {0.25f, 0.5f, 0.75f});
+  ASSERT_EQ(m_vertexCopies.size(), 2u);
+  for (size_t picture = 0; picture < 3; ++picture) {
+    const auto at = picture == 2 ? m_ownVertices[0] : m_vertexCopies[picture];
+    ASSERT_NE(at, NoBlendedCopy);
+    for (size_t vertex : {0u, 3u, 7u, 11u}) {
+      const auto* bytes = m_vertices.at(at + vertex * 13);
+      EXPECT_FLOAT_EQ(read_bits<float>(bytes), float(picture + 1));
+      EXPECT_EQ(bytes[12], 2u);
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryHandlesFixedPointWithMatrixPrefix) {
+  const auto frame = [](int16_t offset) {
+    Draw draw{.slots = {translation(1, 0, -500)},
+              .directPosition = {.attrType = GX_DIRECT, .cnt = 3, .compType = GX_S16, .offset = 1, .frac = 2,
+                                 .le = false}};
+    auto& cmd = draw.direct.emplace_back(DirectCommand{GX_TRIANGLES, 3, {}});
+    for (int i = 0; i < 3; ++i) {
+      cmd.bytes.push_back(3);
+      for (int v : {int(offset) + 60 * i, i == 1 ? 80 : 0, 0}) {
+        cmd.bytes.push_back(static_cast<uint16_t>(v) >> 8);
+        cmd.bytes.push_back(static_cast<uint8_t>(v));
+      }
+    }
+    return draw;
+  };
+  run_frame({frame(-16)});
+  run_frame({frame(0)});
+  ASSERT_EQ(m_vertexCopies.size(), 1u);
+  ASSERT_NE(m_vertexCopies[0], NoBlendedCopy);
+  const auto* data = m_vertices.at(m_vertexCopies[0]);
+  EXPECT_EQ(data[0], 3);
+  EXPECT_EQ(read_bits<int16_t>(data + 1), -8);
+  EXPECT_EQ(read_bits<int16_t>(data + 8), 52);
+  EXPECT_EQ(read_bits<int16_t>(m_vertices.at(m_ownVertices[0] + 1)), 0);
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryRejectsTopologyChangesAndTeleports) {
+  Draw before{.slots = {translation(0, 0, 0)}, .direct = {direct_shape(GX_TRIANGLESTRIP, 0)}};
+  for (const auto& changed : {direct_shape(GX_TRIANGLEFAN, 4), direct_shape(GX_TRIANGLES, 4),
+                              direct_shape(GX_TRIANGLESTRIP, 500)}) {
+    run_frame({before});
+    auto after = before;
+    after.direct = {changed};
+    run_frame({after});
+    EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+  }
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryRejectsReversedEdgesInsideALongStrip) {
+  Draw strip{.slots = {translation(0, 0, 0)}, .direct = {direct_shape(GX_TRIANGLESTRIP, 0)}};
+  auto& bytes = strip.direct[0].bytes;
+  const float x = bswap(2.f);
+  std::memcpy(bytes.data() + 13, &x, sizeof(x));
+  run_frame({strip});
+  std::swap_ranges(bytes.begin(), bytes.begin() + 13, bytes.begin() + 13);
+  run_frame({strip});
+  EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+}
+
+TEST_F(FrameInterpolationTest, SlopedQuadsTurnWithTheCameraWhenABatchGrows) {
+  const auto frame = [](float angle, std::vector<Quad> quads) {
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {rotation_z(angle, 0, 0, -900)}},
+        {.geometry = 3, .slots = {rotation_z(angle, 0, 0, -1300)}},
+        {.slots = {translation(0, 0, 0)}, .quads = std::move(quads)}};
+  };
+  const auto tilted = [](float x) {
+    auto shape = particle(0, x, 0, -500);
+    shape.corners[0][2] = shape.corners[3][2] = -510;
+    return shape;
+  };
+  const auto facing = particle(0, 0, 0, -400);
+  run_frame(frame(0, {facing}));
+  run_frame(frame(30, {tilted(100), facing}), {0.f, 1.f});
+  auto expected = tilted(100);
+  const auto back = rotation_z(-30, 0, 0, 0);
+  for (auto& point : expected.corners) {
+    const auto [x, y, z] = point;
+    point = {back.m0.x() * x + back.m0.y() * y, back.m1.x() * x + back.m1.y() * y, z};
+  }
+  expect_corners(expected.corners, 2, 0, 2);
+  expect_corners(facing.corners, 2, 0, 2, 1);
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryCompensatesForFastPansAndRespectsStagingLimits) {
+  const auto frame = [](float pan) {
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {translation(pan, 0, -900)}},
+        {.geometry = 3, .slots = {translation(pan, 0, -1300)}},
+        {.slots = {translation(0, 0, 0)}, .direct = {direct_shape(GX_TRIANGLESTRIP, pan)}}};
+  };
+  run_frame(frame(0));
+  run_frame(frame(100));
+  ASSERT_EQ(m_vertexCopies.size(), 3u);
+  ASSERT_NE(m_vertexCopies[2], NoBlendedCopy);
+  EXPECT_FLOAT_EQ(read_bits<float>(m_vertices.at(m_vertexCopies[2])), 50.f);
+  m_vertices.capacity = 4 * 13;
+  run_frame(frame(200), {0.25f, 0.75f});
+  ASSERT_EQ(m_vertexCopies.size(), 3u);
+  EXPECT_EQ(m_vertexCopies[2], NoBlendedCopy);
+  EXPECT_FLOAT_EQ(read_bits<float>(m_vertices.at(m_ownVertices[2])), 200.f);
+}
+
+Draw direct_positions(GXPrimitive primitive, std::initializer_list<Place> points) {
+  Draw draw{.slots = {translation(0, 0, 0)}};
+  auto& cmd = draw.direct.emplace_back(DirectCommand{primitive, static_cast<uint16_t>(points.size()), {}});
+  for (const auto& point : points) {
+    for (float axis : point) {
+      const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(bswap(axis));
+      cmd.bytes.insert(cmd.bytes.end(), bytes.begin(), bytes.end());
+    }
+  }
+  return draw;
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryRejectsFlippedFacesWithAlignedEdges) {
+  const Place a{0, 0, -500}, b{20, 0, -500}, c{20, 20, -500};
+  run_frame({direct_positions(GX_TRIANGLES, {a, b, {10, 1, -500}})});
+  run_frame({direct_positions(GX_TRIANGLES, {a, b, {10, -1, -500}})});
+  EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+  for (const auto prim : {GX_QUADS, GX_TRIANGLEFAN, GX_TRIANGLESTRIP}) {
+    const float x = prim == GX_TRIANGLESTRIP ? 20.f : 10.f;
+    run_frame({direct_positions(prim, {a, b, c, {x - 1, 10, -500}})});
+    run_frame({direct_positions(prim, {a, b, c, {x + 1, 10, -500}})});
+    EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+  }
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryLimitsPointTravelAndRejectsReordering) {
+  const Place a{0, 0, -500}, b{4, 0, -500};
+  run_frame({direct_positions(GX_POINTS, {a})});
+  run_frame({direct_positions(GX_POINTS, {b})});
+  ASSERT_EQ(m_vertexCopies.size(), 1u);
+  ASSERT_NE(m_vertexCopies[0], NoBlendedCopy);
+  EXPECT_FLOAT_EQ(read_bits<float>(m_vertices.at(m_vertexCopies[0])), 2.f);
+  run_frame({direct_positions(GX_POINTS, {{14, 0, -500}})});
+  EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+  run_frame({direct_positions(GX_POINTS, {a, b})});
+  run_frame({direct_positions(GX_POINTS, {b, a})});
+  EXPECT_TRUE(m_vertexCopies.empty() || m_vertexCopies[0] == NoBlendedCopy);
+}
+
+TEST_F(FrameInterpolationTest, DirectGeometryKeepsSameMaterialStripsInSubmissionOrder) {
+  const auto strips = [](uint32_t frame) {
+    std::vector<Draw> draws;
+    for (uint32_t i = 0; i < 8; ++i) {
+      draws.push_back({.geometry = frame * 8 + i + 1, .slots = {translation(0, 0, 0)},
+                       .direct = {direct_shape(GX_TRIANGLESTRIP, 24.f * i + 4.f * frame)}});
+    }
+    return draws;
+  };
+  run_frame(strips(0));
+  run_frame(strips(1));
+  ASSERT_EQ(m_vertexCopies.size(), 8u);
+  for (size_t i = 0; i < m_vertexCopies.size(); ++i) {
+    ASSERT_NE(m_vertexCopies[i], NoBlendedCopy) << i;
+    EXPECT_FLOAT_EQ(read_bits<float>(m_vertices.at(m_vertexCopies[i])), 24.f * i + 2.f);
+  }
 }
 } // namespace
 } // namespace aurora::gx

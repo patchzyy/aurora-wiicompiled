@@ -13,6 +13,7 @@
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
 #include "gx/fifo.hpp"
+#include "gx/frame_interpolation.hpp"
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
@@ -332,17 +333,26 @@ protected:
   }
 
   // Mirrors aurora::begin_frame/end_frame around `body`, then submits like the presenter does.
-  static void run_frame(const std::function<void()>& body) {
+  static void run_frame(const std::function<void()>& body, uint32_t replays = 0) {
     ASSERT_TRUE(gfx::begin_frame());
+    if (replays) gx::detail::g_frameInterpolationRecording = true;
     gx::fifo::begin_frame();
     body();
     gx::fifo::drain();
     gx::fifo::end_frame();
     gx::texture::end_frame();
     gfx::finish();
+    if (replays) gx::detail::g_frameInterpolationRecording = false;
     std::promise<void> submitted;
     gfx::end_frame([&](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks,
-                      const gfx::InterpolationReplay&) {
+                      const gfx::InterpolationReplay& replay) {
+      // repeat the same pose so only the feedback history can change
+      for (uint32_t i = 0; i < replays; ++i) {
+        auto picture = webgpu::g_device.CreateCommandEncoder();
+        replay.encode(picture, 0);
+        const auto commands = picture.Finish();
+        webgpu::g_queue.Submit(1, &commands);
+      }
       const auto commands = encoder.Finish();
       webgpu::g_queue.Submit(1, &commands);
       for (auto& callback : callbacks) {
@@ -821,6 +831,37 @@ uint32_t rgb_at(AuroraReadbackStream stream, uint32_t key) {
 }
 
 constexpr uint32_t gray(uint8_t value) { return (uint32_t{value} << 16) | (uint32_t{value} << 8) | value; }
+
+TEST_F(ReadbackGpuTest, ReplaysKeepThePreviousCopyUntilNativeSubmission) {
+  alignas(32) static u8 feedback[8 * 8 * 4]{};
+  alignas(32) static u8 pixels[8 * 8];
+  const auto stream = AuroraReadbackCreateStream();
+  for (uint32_t frame = 0; frame < 3; ++frame) {
+    std::memset(pixels, 0x40 + frame * 0x40, sizeof(pixels));
+    run_frame([&] {
+      setup_textured_quads(TevSource::Color);
+      if (frame) {
+        GXTexObj obj;
+        GXInitTexObj(&obj, feedback, 8, 8, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+        GXLoadTexObj(&obj, GX_TEXMAP0);
+        draw_quad(0, 0, 32);
+      }
+      GXInvalidateTexAll();
+      load_i8_texture(pixels, false);
+      draw_quad(32, 0, 32);
+      GXSetTexCopySrc(40, 8, 8, 8);
+      GXSetTexCopyDst(8, 8, GX_TF_RGBA8, GX_FALSE);
+      GXCopyTex(feedback, GX_FALSE);
+      GXPixModeSync();
+      const AuroraReadbackPeekRequest peek{0, AURORA_READBACK_PEEK_ARGB, 16, 16};
+      EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, &peek, 1));
+    }, frame == 1 ? 2 : 0);
+    ASSERT_TRUE(wait_published(stream, frame + 1));
+    if (frame) EXPECT_EQ(rgb_at(stream, 0), gray(frame * 0x40));
+  }
+  AuroraReadbackDestroyStream(stream);
+  run_frame([&] { GXDestroyCopyTex(feedback); });
+}
 
 TEST_F(ReadbackGpuTest, StridedCopiesUpdateTilesAcrossFramesWithoutChangingSharedPixels) {
   alignas(32) static u8 atlas[1024 * 1024 * 2]{};

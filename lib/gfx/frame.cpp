@@ -341,16 +341,8 @@ void submit_staging(const FramePacket& frame) {
   }
 }
 
-// what a replayed frame found in the efb. only the render worker touches it
-std::vector<wgpu::Texture> g_efbBackup;
-
-std::vector<wgpu::Texture> efb_textures() {
-  std::vector<wgpu::Texture> textures{webgpu::g_frameBuffer.texture, webgpu::g_depthBuffer.texture};
-  if (webgpu::g_graphicsConfig.normalBuffer) {
-    textures.push_back(webgpu::g_normalBuffer.texture);
-  }
-  return textures;
-}
+// only the render worker touches the backups
+std::vector<wgpu::Texture> g_replayBackup;
 
 void copy_textures(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& from,
                    const std::vector<wgpu::Texture>& to) {
@@ -362,17 +354,17 @@ void copy_textures(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& 
   }
 }
 
-void back_up_efb(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& efb) {
-  g_efbBackup.resize(efb.size());
-  for (size_t i = 0; i < efb.size(); ++i) {
-    const auto& source = efb[i];
-    auto& backup = g_efbBackup[i];
+void back_up_inputs(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& inputs) {
+  g_replayBackup.resize(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& source = inputs[i];
+    auto& backup = g_replayBackup[i];
     if (backup && backup.GetWidth() == source.GetWidth() && backup.GetHeight() == source.GetHeight() &&
         backup.GetFormat() == source.GetFormat() && backup.GetSampleCount() == source.GetSampleCount()) {
       continue;
     }
     const wgpu::TextureDescriptor descriptor{
-        .label = "EFB backup",
+        .label = "Frame replay backup",
         .usage = source.GetUsage(),
         .size = {source.GetWidth(), source.GetHeight(), 1},
         .format = source.GetFormat(),
@@ -380,7 +372,7 @@ void back_up_efb(wgpu::CommandEncoder& cmd, const std::vector<wgpu::Texture>& ef
     };
     backup = g_device.CreateTexture(&descriptor);
   }
-  copy_textures(cmd, efb, g_efbBackup);
+  copy_textures(cmd, inputs, g_replayBackup);
 }
 
 // Frees what a load burst left behind, one buffer per frame. The list is ordered by last use, so a steady load never
@@ -774,7 +766,7 @@ void shutdown() {
   for (auto& packet : g_framePackets) {
     packet = {};
   }
-  g_efbBackup.clear();
+  g_replayBackup.clear();
   g_stagingPool.reset();
 
   shutdown_recording();
@@ -901,9 +893,14 @@ void end_frame(EndFrameCallback callback, bool present) {
     gx::fifo::clear_staged_arrays();
   }
   frame.stats.lastStorageSize = frame.storage.size;
-  auto keptEfb = recorded.loadsEfb && frame.pictures.size() > 1 ? efb_textures() : std::vector<wgpu::Texture>{};
-  render_worker::enqueue_end_frame(frameId, [frameSlot, keptEfb = std::move(keptEfb), callback = std::move(callback)]() mutable {
+  if (recorded.loadsEfb && frame.pictures.size() > 1) {
+    frame.replayInputs.push_back(webgpu::g_frameBuffer.texture);
+    frame.replayInputs.push_back(webgpu::g_depthBuffer.texture);
+    if (webgpu::g_graphicsConfig.normalBuffer) frame.replayInputs.push_back(webgpu::g_normalBuffer.texture);
+  }
+  render_worker::enqueue_end_frame(frameId, [frameSlot, callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
+    if (!packet.planned) g_replayBackup.clear();
     submit_staging(packet);
     unmap_staging(packet.textureStaging);
     auto encoder = std::move(packet.encoder);
@@ -917,14 +914,12 @@ void end_frame(EndFrameCallback callback, bool present) {
         .planned = packet.planned,
         .pictures = packet.pictures,
         .encode =
-            [&packet, &prepared, &keptEfb, blendedDraws, meshes](wgpu::CommandEncoder& cmd, uint32_t index) {
+            [&packet, &prepared, blendedDraws, meshes](wgpu::CommandEncoder& cmd, uint32_t index) {
               if (!prepared) {
                 for (const auto& op : packet.ops) {
                   detail::encode_texture_uploads(cmd, op);
                 }
-                if (!keptEfb.empty()) {
-                  back_up_efb(cmd, keptEfb);
-                }
+                back_up_inputs(cmd, packet.replayInputs);
                 prepared = true;
               }
               gx::g_skinOffsets = std::span{packet.skinOffsets}.subspan(index * meshes, meshes);
@@ -944,10 +939,8 @@ void end_frame(EndFrameCallback callback, bool present) {
               gx::g_blendedVertices = {};
               gx::g_blendedTextures = {};
               gx::g_skinOffsets = {};
-              // replays submit first, so the next one and the native frame need the efb back
-              if (!keptEfb.empty()) {
-                copy_textures(cmd, g_efbBackup, keptEfb);
-              }
+              // only the native frame advances feedback effects
+              copy_textures(cmd, g_replayBackup, packet.replayInputs);
             },
         .completeNanos = packet.completeNanos,
     };

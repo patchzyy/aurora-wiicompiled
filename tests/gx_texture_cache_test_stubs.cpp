@@ -152,6 +152,7 @@ GXTexFmt tlut_texture_format(GXTlutFmt format) noexcept { return GX_TF_RGBA8_PC;
 
 void queue_palette_conv(tex_palette_conv::ConvRequest req) { ++s_paletteConversions; }
 void queue_texture_blit(const TextureHandle&, const TextureHandle&, ClipRect) {}
+void note_texture_read(const TextureHandle&) noexcept {}
 } // namespace aurora::gfx
 
 namespace aurora::gfx::tex_copy_conv {

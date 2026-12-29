@@ -1161,7 +1161,8 @@ public:
     const auto info = build_shader_info(config);
 
     // whatever comes after the block has to stay unread
-    build_uniform(info, m_scratch);
+    BlendedFields fields;
+    build_uniform(info, config, m_scratch, fields);
     EXPECT_LE(m_scratch.size(), info.uniformSize);
     draw.uniformOffset = static_cast<u32>(m_uniforms.size());
     m_uniforms.resize(m_uniforms.size() + MaxUniformSize, 0x7F);
@@ -2666,7 +2667,8 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
     state.colorChannelConfig = config.colorChannels;
     const auto info = build_shader_info(config);
     const auto layout = build_uniform_layout(config, info);
-    build_uniform(info, block);
+    BlendedFields fields;
+    build_uniform(info, config, block, fields);
     ASSERT_EQ(block.size(), layout.size * sizeof(Vec4<float>));
 
     // whatever same_uniform_block lets share a block has to write the same one
@@ -2674,7 +2676,7 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
       auto other = info;
       change.apply(other);
       other.uniformSize = gfx::align_uniform(build_uniform_layout(config, other).size * sizeof(Vec4<float>));
-      build_uniform(other, otherBlock);
+      build_uniform(other, config, otherBlock, fields);
       const bool identical =
           otherBlock.size() == block.size() && std::memcmp(otherBlock.data(), block.data(), block.size()) == 0;
       const bool shared = same_uniform_block(info, other);

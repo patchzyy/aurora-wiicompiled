@@ -29,11 +29,17 @@ struct Affine {
 class CameraMotionVote {
 public:
   void add(const Mat3x4<float>& previous, const Mat3x4<float>& current, uint32_t vertices);
-  [[nodiscard]] std::optional<Affine> decide(uint32_t minimumVotes = 1) const noexcept;
+  struct Support {
+    double depth = 0.;
+    uint32_t votes = 0;
+  };
+  [[nodiscard]] std::optional<Affine> decide(uint32_t minimumVotes = 1, Support* support = nullptr) const noexcept;
 
 private:
   struct Candidate {
     Affine motion;
+    double distance = 0.;
+    double totalDepth = 0.;
     uint64_t vertices = 0;
     uint32_t votes = 1;
   };
@@ -60,8 +66,7 @@ private:
     uint64_t viewport = 0;
     Mat3x4<float> previous{};
     Mat3x4<float> current{};
-    // How much larger than usual it is drawn: a kart may have grown.
-    float scale = 1.f;
+    float reachSquared = 0.f;
     // What the parts around it decided, once it was asked for.
     Affine camera{};
     std::optional<Affine> decided;

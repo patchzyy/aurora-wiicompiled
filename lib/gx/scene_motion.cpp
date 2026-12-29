@@ -7,23 +7,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace aurora::gx {
 namespace {
 constexpr size_t MaxCandidates = 96;
-// Static geometry agrees up to rounding: in the entries of the rotation, and in guest units of the translation.
+// translation roundoff grows with the distance of the model from the camera
 constexpr double RotationTolerance = 5e-4;
-constexpr double TranslationTolerance = 0.5;
-// A sky that moves along with the camera shows its rotation, but not its movement.
-constexpr double CameraCentered = 1.0;
+constexpr double RelativeTolerance = 1e-4;
 constexpr double SmallestDeterminant = 1e-18;
-// How far something new may be from the parts that it moves with, how many of them are asked, and how well a movement
-// has to explain where they were. In guest units, for a part of the usual size.
-constexpr float Nearby = 250.f;
+// measure neighborhoods and agreement as fractions of view depth
+constexpr float Nearby = 1.f / 3.f;
 constexpr size_t MostAsked = 24;
-constexpr double Agreement = 3.0;
-constexpr float LargestScale = 4.f;
+constexpr double Agreement = 0.005;
+constexpr float LargestScale = 2.f;
 // A part that turned further than this (10 degrees) against the camera, and that hardly any other one agrees with,
 // turned by itself.
 constexpr double OwnTurnCosine = 0.985;
@@ -33,14 +31,14 @@ const Vec4<float>& row(const Mat3x4<float>& matrix, size_t index) noexcept {
   return index == 0 ? matrix.m0 : index == 1 ? matrix.m1 : matrix.m2;
 }
 
-bool similar(const Affine& a, const Affine& b) noexcept {
+bool similar(const Affine& a, const Affine& b, double translationTolerance) noexcept {
   for (size_t r = 0; r < 3; ++r) {
     for (size_t c = 0; c < 3; ++c) {
       if (!(std::abs(a.rows[r][c] - b.rows[r][c]) <= RotationTolerance)) {
         return false;
       }
     }
-    if (!(std::abs(a.rows[r][3] - b.rows[r][3]) <= TranslationTolerance)) {
+    if (!(std::abs(a.rows[r][3] - b.rows[r][3]) <= translationTolerance)) {
       return false;
     }
   }
@@ -149,7 +147,8 @@ Affine Affine::after(const Affine& other) const noexcept {
 }
 
 void CameraMotionVote::add(const Mat3x4<float>& previous, const Mat3x4<float>& current, uint32_t vertices) {
-  if (distance_from_camera(previous) < CameraCentered && distance_from_camera(current) < CameraCentered) {
+  const double distance = std::max(distance_from_camera(previous), distance_from_camera(current));
+  if (!(distance > 0.) || !std::isfinite(distance)) {
     return;
   }
   const auto inverse = Affine::from(current).inverse();
@@ -160,27 +159,38 @@ void CameraMotionVote::add(const Mat3x4<float>& previous, const Mat3x4<float>& c
   if (!finite(motion)) {
     return;
   }
+  const double depth = std::abs(previous.m2.w());
   for (auto& candidate : m_candidates) {
-    if (similar(candidate.motion, motion)) {
+    const double tolerance = RelativeTolerance * std::max(distance, candidate.distance);
+    // a camera-centered sky must not lend its votes to a stationary object
+    if (std::min(distance, candidate.distance) > tolerance && similar(candidate.motion, motion, tolerance)) {
       candidate.vertices += vertices;
+      candidate.totalDepth += depth;
       ++candidate.votes;
       return;
     }
   }
   if (m_candidates.size() < MaxCandidates) {
-    m_candidates.push_back({.motion = motion, .vertices = vertices});
+    m_candidates.push_back({.motion = motion, .distance = distance, .totalDepth = depth, .vertices = vertices});
   }
 }
 
-std::optional<Affine> CameraMotionVote::decide(uint32_t minimumVotes) const noexcept {
+std::optional<Affine> CameraMotionVote::decide(uint32_t minimumVotes, Support* support) const noexcept {
+  double farthest = 0.;
+  for (const auto& candidate : m_candidates) {
+    if (candidate.votes >= minimumVotes) farthest = std::max(farthest, candidate.distance);
+  }
   const Candidate* winner = nullptr;
   for (const auto& candidate : m_candidates) {
-    if (candidate.votes >= minimumVotes && (!winner || candidate.vertices > winner->vertices)) winner = &candidate;
+    if (candidate.votes < minimumVotes || candidate.distance <= RelativeTolerance * farthest) continue;
+    if (!winner || candidate.vertices > winner->vertices) winner = &candidate;
   }
+  if (support) *support = winner ? Support{winner->totalDepth / winner->votes, winner->votes} : Support{};
   return winner ? std::optional{winner->motion} : std::nullopt;
 }
 
 void PartsAround::add(uint64_t viewport, const Mat3x4<float>& previous, const Mat3x4<float>& current) {
+  if (!(previous.m2.w() < 0.f && current.m2.w() < 0.f)) return;
   if (!m_parts.empty()) {
     const auto& last = m_parts.back();
     if (last.viewport == viewport && std::memcmp(&last.current, &current, sizeof(current)) == 0 &&
@@ -189,21 +199,22 @@ void PartsAround::add(uint64_t viewport, const Mat3x4<float>& previous, const Ma
     }
   }
   const float scale = largest_scale(current);
-  if (std::isfinite(scale)) {
+  if (std::isfinite(scale) && finite(Affine::from(previous)) && finite(Affine::from(current))) {
+    const float reach = -current.m2.w() * Nearby * std::clamp(scale, 1.f, LargestScale);
     m_parts.push_back({.viewport = viewport,
                        .previous = previous,
                        .current = current,
-                       .scale = std::clamp(scale, 1.f, LargestScale),
+                       .reachSquared = reach * reach,
                        .decided = std::nullopt});
   }
 }
 
 std::optional<Affine> PartsAround::motion_at(uint64_t viewport, const Place& place, const Affine* camera) {
   Part* nearest = nullptr;
-  float shortest = Nearby * Nearby;
+  float shortest = std::numeric_limits<float>::max();
   for (auto& part : m_parts) {
-    const float distance = squared_distance(place_of(part.current), place) / (part.scale * part.scale);
-    if (part.viewport == viewport && distance < shortest) {
+    const float distance = squared_distance(place_of(part.current), place);
+    if (part.viewport == viewport && distance < part.reachSquared && distance < shortest) {
       shortest = distance;
       nearest = &part;
     }
@@ -223,11 +234,10 @@ std::optional<Affine> PartsAround::motion_at(uint64_t viewport, const Place& pla
 Affine PartsAround::decide(const Part& part, const Affine& camera) {
   const auto now = place_of(part.current);
   const auto before = place_of(part.previous);
-  const float reach = Nearby * part.scale;
   m_near.clear();
   for (const auto& other : m_parts) {
     const float distance = squared_distance(place_of(other.current), now);
-    if (other.viewport == part.viewport && distance < reach * reach) {
+    if (other.viewport == part.viewport && distance < part.reachSquared) {
       m_near.emplace_back(distance, &other);
     }
   }
@@ -236,7 +246,7 @@ Affine PartsAround::decide(const Part& part, const Affine& camera) {
     m_near.resize(MostAsked);
   }
   // Where the part was is certain. How what is around it turned is what the others have to agree on.
-  const double agreement = Agreement * part.scale;
+  const double agreement = Agreement * -before[2];
   std::optional<Affine> best;
   uint32_t most = 0;
   double calmest = -1.0;

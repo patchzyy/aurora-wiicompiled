@@ -2698,6 +2698,8 @@ TEST_F(GXFifoTest, LoadPosMtxImm_Translation) {
 
 namespace aurora::gfx::testing {
 extern std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+extern std::vector<std::pair<GXPrimitive, uint16_t>> directCommands;
+extern unsigned uniformBuilds;
 } // namespace aurora::gfx::testing
 
 class GXInterpolationTest : public GXFifoTest {
@@ -2706,6 +2708,7 @@ protected:
     GXFifoTest::SetUp();
     enable(true);
     aurora::gfx::testing::ownedQuads.clear();
+    aurora::gfx::testing::directCommands.clear();
   }
   void TearDown() override {
     enable(false);
@@ -2731,6 +2734,42 @@ protected:
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
   }
 };
+
+TEST_F(GXInterpolationTest, MergedDirectDrawsKeepPrimitiveBoundaries) {
+  scene();
+  aurora::gfx::testing::mergeDraws = true;
+  for (auto prim : {GX_TRIANGLES, GX_TRIANGLESTRIP, GX_TRIANGLESTRIP, GX_TRIANGLEFAN, GX_QUADS}) quad(prim);
+  decode_fifo(capture_fifo());
+  aurora::gfx::testing::mergeDraws = false;
+  const std::vector<std::pair<GXPrimitive, uint16_t>> expected{
+      {GX_TRIANGLES, 3}, {GX_TRIANGLESTRIP, 4}, {GX_TRIANGLESTRIP, 4}, {GX_TRIANGLEFAN, 4}, {GX_QUADS, 4}};
+  EXPECT_EQ(aurora::gfx::testing::directCommands, expected);
+}
+
+TEST_F(GXInterpolationTest, UnmergedDirectDrawsShareUniforms) {
+  scene();
+  for (const auto prim : {GX_LINES, GX_POINTS, GX_TRIANGLES}) {
+    for (int i = 0; i < 32; ++i) quad(prim);
+  }
+  aurora::gfx::testing::uniformBuilds = 0;
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(aurora::gfx::testing::uniformBuilds, 3u);
+}
+
+TEST_F(GXInterpolationTest, DirectGeometrySkipsOrthographicAndPaletteDraws) {
+  scene(GX_ORTHOGRAPHIC);
+  quad();
+  scene();
+  GXSetVtxDesc(GX_VA_PNMTXIDX, GX_DIRECT);
+  GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+  for (int i = 0; i < 3; ++i) {
+    GXMatrixIndex1u8(GX_VA_PNMTXIDX, 0);
+    GXPosition3f32(i, 2.f, -5.f);
+  }
+  GXEnd();
+  decode_fifo(capture_fifo());
+  EXPECT_TRUE(aurora::gfx::testing::directCommands.empty());
+}
 
 TEST_F(GXInterpolationTest, MatrixNamesDoNotTruncate) {
   using aurora::gx::object_matrix;
@@ -2794,7 +2833,7 @@ TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
   EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[1]));
 }
 
-TEST_F(GXInterpolationTest, ViewSpaceBillboardsKeepTheirOwnCornersWhenMerged) {
+TEST_F(GXInterpolationTest, ViewSpaceQuadsKeepSlopedAndFacingCornersWhenMerged) {
   scene();
   const aurora::Mat3x4<float> view{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
   GXLoadPosMtxImm(&view, GX_PNMTX0);
@@ -2811,7 +2850,7 @@ TEST_F(GXInterpolationTest, ViewSpaceBillboardsKeepTheirOwnCornersWhenMerged) {
   decode_fifo(capture_fifo());
   aurora::gfx::testing::mergeDraws = false;
   const auto& quads = aurora::gfx::testing::ownedQuads;
-  ASSERT_EQ(quads.size(), 3u);
+  ASSERT_EQ(quads.size(), 4u);
   for (const auto& [owner, bytes] : quads) {
     EXPECT_EQ(owner, 0u);
     EXPECT_EQ(bytes, 4 * 3 * sizeof(float));

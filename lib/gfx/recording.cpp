@@ -275,6 +275,18 @@ PassSnapshotEntry& acquire_pass_snapshot(uint32_t width, uint32_t height, bool w
 
 FramePacket& current_frame_packet() { return g_recorder.frame(); }
 
+void note_texture_write(const TextureHandle& texture, bool partial = false) {
+  if (!gx::frame_interpolation_active() || !texture) return;
+  auto& frame = current_frame_packet();
+  if (std::exchange(texture->replayWriteFrame, frame.frameId) == frame.frameId) return;
+  // a full overwrite before the first read makes the old pixels irrelevant
+  if (partial || texture->replayReadFrame == frame.frameId) {
+    frame.replayInputs.push_back(texture->texture);
+    // even a single picture can extrapolate what the next frame will read
+    frame.needsNativePose = true;
+  }
+}
+
 RenderPassList& current_render_passes() { return g_recorder.passes(); }
 
 FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
@@ -926,6 +938,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   // sample the displayed scene before the copy's clear starts the next pass
   prevPass.captureDepthSnapshot = options.captureDepthSnapshot && prevPass.msaaSamples == 1;
   g_recorder.hasDepthSnapshotPass |= prevPass.captureDepthSnapshot;
+  if (!options.captureDepthSnapshot) note_texture_write(texture);
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;
@@ -1031,9 +1044,17 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
 
+void note_texture_read(const TextureHandle& texture) noexcept {
+  if (texture && gx::frame_interpolation_active() && g_recorder.active()) {
+    texture->replayReadFrame = current_frame_packet().frameId;
+  }
+}
+
 void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, ClipRect dstRect) {
   auto& pass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!pass.sealed, "Cannot blit into a sealed pass");
+  note_texture_read(src);
+  note_texture_write(dst, dstRect.width != 0);
   pass.textureBlits.push_back({
       .fmt = GX_TF_RGBA8,
       .srcFmt = GX_PF_RGBA6_Z24,
@@ -1048,6 +1069,8 @@ void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!renderPass.sealed, "Attempted to append palette conversion to sealed render pass {}",
                 g_recorder.currentRenderPass);
+  note_texture_read(req.src);
+  note_texture_write(req.dst);
   renderPass.paletteConvs.push_back(std::move(req));
 }
 
@@ -1245,6 +1268,7 @@ bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource) {
       resume_efb_pass_loading(pass);
     }
   }
+  for (const auto& copy : job->copies) note_texture_read(copy.texture);
   const auto taskIndex = static_cast<uint32_t>(frame.readbackTasks.size());
   frame.readbackTasks.emplace_back(ReadbackTask{.job = std::move(job)});
   const auto opIndex = static_cast<uint32_t>(frame.ops.size());

@@ -1213,6 +1213,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
       // marks everything a streaming rewrite later in the frame must not touch.
       if (textureBind.ref) {
         textureBind.ref->lastSampledFrame = s_frameCount;
+        if (textureBind.ref->attachmentTextureView) gfx::note_texture_read(textureBind.ref);
       }
       continue;
     }
@@ -1242,6 +1243,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration};
     if (textureBind.ref) {
       textureBind.ref->lastSampledFrame = s_frameCount;
+      if (textureBind.ref->attachmentTextureView) gfx::note_texture_read(textureBind.ref);
     }
   }
 }

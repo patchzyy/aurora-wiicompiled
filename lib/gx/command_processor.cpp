@@ -179,6 +179,7 @@ struct DrawCache {
   }
   // The block's draw consists of quads that belong to objects (see GXSetVertexOwner).
   bool owned = false;
+  bool direct = false;
 };
 DrawCache sDrawCache;
 
@@ -673,7 +674,8 @@ static void record_quads(u64 owner, std::span<const u8> data, u32 stride, u32 of
 
 // read the command stream instead of the write-combined staging buffer
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData, gfx::Range vertRange,
-                         gfx::Range idxRange, u32 numIndices, std::optional<u64> owner = std::nullopt) noexcept {
+                         gfx::Range idxRange, u32 numIndices, std::optional<u64> owner = std::nullopt,
+                         bool direct = false) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
@@ -763,6 +765,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.blendedDraw = UINT32_MAX;
     cache.interpRecorded = false;
     cache.owned = false;
+    cache.direct = false;
     if (recordInterpolation) {
       const size_t projectionOffset = 16 + (shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
@@ -803,9 +806,15 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       if (owner) {
         cache.owned = true;
         record_quads(*owner, {vertices, size_t{vtxCount} * vtxStride}, vtxStride, vertRange.offset);
+      } else if (direct) {
+        cache.direct = true;
+        record_direct_vertices(prim, cache.config.shaderConfig.attrs[GX_VA_POS], vtxCount,
+                               {vertices, size_t{vtxCount} * vtxStride}, vertRange.offset);
       }
     }
   } else if (interpolate && cache.interpRecorded && vertices != nullptr) {
+    // a shared block has no single vertex range. the extended count rules out a partial replay
+    cache.direct = direct;
     extend_interpolation_draw(usage.mask, vtxCount);
   }
   if (cache.config.shaderConfig.fogRangeEnabled) {
@@ -862,7 +871,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 }
 
 static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData,
-                                 gfx::Range vertRange, std::optional<u64> owner) noexcept {
+                                 gfx::Range vertRange, std::optional<u64> owner, bool direct) noexcept {
   ZoneScoped;
   u32 numIndices = 0;
   gfx::Range idxRange;
@@ -875,7 +884,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
     idxRange.size = static_cast<u32>(indices.size_bytes());
   }
 
-  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices, owner);
+  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices, owner, direct);
 }
 
 // Whether interpolation can move the corners of a quad: they are complete in the vertices.
@@ -897,16 +906,10 @@ static bool billboard_state() noexcept {
 
 static bool billboard_batch(ByteReader reader, u32 stride, u16 count) noexcept {
   if (count % 4 != 0) return false;
-  float z = 0.f;
   for (u32 i = 0; i < count; ++i) {
     reader.skip(i ? stride - sizeof(float) : 2 * sizeof(float));
     const float depth = reader.read<float>();
-    if (i % 4 == 0) {
-      if (!std::isfinite(depth) || depth >= 0.f) return false;
-      z = depth;
-    } else if (depth != z) {
-      return false;
-    }
+    if (!std::isfinite(depth) || depth >= 0.f) return false;
   }
   return true;
 }
@@ -946,9 +949,13 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool trackQuads = prim == GX_QUADS && frame_interpolation_active() && has_own_corners(fmt) &&
                           (owner != 0 || billboard_state());
   const bool owned = trackQuads && (owner ? vtxCount == 4 : billboard_batch(reader, vtxSize, vtxCount));
+  const bool direct = !owned && frame_interpolation_active() && g_gxState.projType == GX_PERSPECTIVE &&
+                      g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE && g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT &&
+                      g_gxState.vtxFmts[fmt].attrs[GX_VA_POS].cnt == GX_POS_XYZ;
   const bool cleanState = g_gxState.dirty == 0 && sDrawCache.same_sources() &&
                           fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
-                          owned == sDrawCache.owned && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+                          owned == sDrawCache.owned && direct == sDrawCache.direct &&
+                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
@@ -994,6 +1001,13 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 
     // collect adjacent short strips before writing to the staging buffers. each strip
     // keeps its own index pattern so winding restarts at the original boundary.
+    const auto record = [&](std::span<const u8> data, u16 count, u32 offset) {
+      if (direct) {
+        record_direct_vertices(prim, sDrawCache.config.shaderConfig.attrs[GX_VA_POS], count, data,
+                               lastDraw->vertRange.offset + lastDraw->vertRange.size + offset);
+      }
+    };
+    record(vertexData, vtxCount, 0);
     static std::array<u8, 4096> batch;
     const u8 opcode = static_cast<u8>(prim) | static_cast<u8>(fmt);
     if (!trackQuads && vtxSize && totalVtxBytes < batch.size() && reader.remaining() >= 3 &&
@@ -1011,7 +1025,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         if (vertexData.data() != batch.data()) {
           std::memcpy(batch.data(), vertexData.data(), totalVtxBytes);
         }
-        std::memcpy(batch.data() + totalVtxBytes, next.take(bytes).data(), bytes);
+        const auto more = next.take(bytes);
+        record(more, count, totalVtxBytes);
+        std::memcpy(batch.data() + totalVtxBytes, more.data(), bytes);
         if (lastDraw->indexCount != 0) {
           numIndices += prepare_idx_buffer(idxEnd, prim, static_cast<u16>(lastDraw->vtxCount + vtxCount), count);
         }
@@ -1053,7 +1069,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   const auto vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
-  handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange, owned ? std::optional{owner} : std::nullopt);
+  handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange, owned ? std::optional{owner} : std::nullopt,
+                       direct);
 }
 
 static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept {
@@ -1328,6 +1345,7 @@ void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.owned = false;
+  sDrawCache.direct = false;
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
   sDrawCache.uberConfigs.clear();

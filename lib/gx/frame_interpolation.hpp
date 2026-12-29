@@ -142,6 +142,8 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
 
 // each corner starts with big-endian xyz. owner zero marks an untagged billboard.
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
+void record_direct_vertices(GXPrimitive primitive, const AttrConfig& position, uint16_t count,
+                            std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
 // retained copies need the original pose of every draw still in the framebuffer.
 void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false) noexcept;

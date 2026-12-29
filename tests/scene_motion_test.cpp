@@ -99,6 +99,22 @@ TEST(SceneMotion, SkyDoesNotVote) {
   EXPECT_FALSE(vote.decide());
 }
 
+TEST(SceneMotion, CameraSupportDoesNotDependOnWorldUnits) {
+  for (const float units : {0.0001f, 0.01f, 1.f, 100000.f}) {
+    CameraMotionVote vote;
+    for (const float z : {-500.f, -900.f}) {
+      vote.add(placed(0.f, 1.f, 0, 0, z * units), placed(0.f, 1.f, 10.f * units, 0, z * units), 100);
+    }
+    const auto actor = placed(0.f, 1.f, 0, 0, -300.f * units);
+    vote.add(actor, actor, 200);
+    const auto sky = placed(0.f, 1.f, 0, 0, -0.001f * units);
+    vote.add(sky, sky, 100000);
+    const auto motion = vote.decide(2);
+    ASSERT_TRUE(motion);
+    EXPECT_NEAR(motion->rows[0][3] / units, -10., 1e-4);
+  }
+}
+
 TEST(SceneMotion, NoticesACameraThatLooksElsewhere) {
   for (const auto& projection : {perspective(1.f, 1.78f), mirrored(perspective(1.f, 1.78f))}) {
     const auto turned_by = [&](float degrees) {
@@ -199,6 +215,31 @@ TEST_F(PartsAroundTest, AKartThatHasGrownReachesFurther) {
   m_parts.clear();
   add_kart(kart, 30.0, 2.2f);
   expect_place(m_parts.motion_at(0, flame, &m_camera), flame, moved(kart, flame));
+}
+
+TEST_F(PartsAroundTest, AttachmentDependsOnSeparationRelativeToDepth) {
+  for (const float units : {0.0001f, 0.01f, 1.f, 100000.f}) {
+    m_parts.clear();
+    const auto now = placed(0.f, 1.f, 0.f, 0.f, -600.f * units);
+    const auto before = placed(0.f, 1.f, 10.f * units, 0.f, -600.f * units);
+    m_parts.add(0, before, now);
+    const Place near{0.f, 0.f, -520.f * units};
+    expect_place(m_parts.motion_at(0, near, nullptr), near, {10. * units, 0., near[2]}, units * 1e-4);
+    EXPECT_FALSE(m_parts.motion_at(0, {0.f, 0.f, -180.f * units}, nullptr));
+    EXPECT_FALSE(m_parts.motion_at(0, {500.f * units, 0.f, near[2]}, nullptr));
+  }
+}
+
+TEST_F(PartsAroundTest, AScaledBackgroundPartCannotStealANearerAttachment) {
+  m_parts.add(0, placed(0.f, 1.f, 20.f, 0.f, -500.f), placed(0.f, 1.f, 0.f, 0.f, -500.f));
+  m_parts.add(0, placed(0.f, 4.f, -60.f, 0.f, -600.f), placed(0.f, 4.f, 0.f, 0.f, -600.f));
+  const Place tip{0.f, 0.f, -450.f};
+  expect_place(m_parts.motion_at(0, tip, nullptr), tip, {20., 0., -450.});
+}
+
+TEST_F(PartsAroundTest, PartCrossingTheCameraPlaneCannotCarryAnEffect) {
+  m_parts.add(0, placed(0.f, 1.f, 0.f, 0.f, 20.f), placed(0.f, 1.f, 0.f, 0.f, -20.f));
+  EXPECT_FALSE(m_parts.motion_at(0, {0.f, 0.f, -20.f}, nullptr));
 }
 
 TEST_F(PartsAroundTest, WhatSpinsAloneOnlyTellsWhereItWent) {

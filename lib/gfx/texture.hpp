@@ -39,6 +39,9 @@ struct TextureRef {
   // last GX texture frame whose draws sampled this texture (UINT64_MAX: never).
   uint32_t contentVersion = 0;
   uint64_t lastSampledFrame = UINT64_MAX;
+  // recording thread only, in frame packet order
+  uint64_t replayReadFrame = UINT64_MAX;
+  uint64_t replayWriteFrame = UINT64_MAX;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

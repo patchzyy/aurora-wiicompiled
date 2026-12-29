@@ -27,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -103,12 +104,10 @@ public:
     }
     m_wake.notify_all();
     consume();
-    // Wait for stragglers to leave consume() entirely, not just finish their chunks,
-    // so the next dispatch can safely reset the shared counters.
-    while (m_remaining.load(std::memory_order_acquire) != 0 ||
-           m_active.load(std::memory_order_acquire) != 0) {
-      std::this_thread::yield();
-    }
+    while (m_remaining.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    // close this generation before a late worker can start consuming it
+    std::lock_guard lock(m_mutex);
+    while (m_active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     m_invoke = nullptr;
   }
 
@@ -148,8 +147,7 @@ private:
         std::unique_lock lock(m_mutex);
         m_wake.wait(lock, [&] { return m_generation != seenGeneration; });
         seenGeneration = m_generation;
-        // Counted under the mutex: when the dispatcher sees m_active == 0 every worker is
-        // parked or has not read the current generation, so a counter reset is safe.
+        if (!m_invoke) continue;
         m_active.fetch_add(1, std::memory_order_relaxed);
       }
       consume();
@@ -189,7 +187,10 @@ struct FrameTransformEntry {
   // Constant-velocity prediction of a non-indexed transform, so repeated meshes match
   // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
   Mat3x4<float> predictedPosition{};
-  bool hasPrediction = false;
+  // the accepted predecessor carries this track forward, in units per retrace
+  std::array<float, 3> velocity{};
+  uint8_t confidence = 0;
+  bool relative = false;
   float travelSquared = 0.f;
   float turnSquared = 0.f;
   // Where its (first) matrix was loaded from, 0 if that is not known, and how many draws used it before.
@@ -226,13 +227,22 @@ struct RecordedBlock {
   // In RecordedBlocks::fields, and the first of its steps in RecordedBlocks::textureSteps.
   uint32_t fields = 0;
   uint32_t textureSteps = 0;
-  // Its quads, if they belong to objects, in RecordedBlocks::quads, and their vertices in RecordedBlocks::vertices and
-  // in the frame's staging.
+  // tracked quads and direct commands share the vertex snapshot
   uint32_t firstQuad = 0;
   uint32_t quads = 0;
   uint32_t vertices = 0;
   uint32_t stagedVertices = 0;
   uint32_t vertexStride = 0;
+  uint32_t directBytes = 0;
+  uint32_t firstCommand = 0;
+  uint32_t commands = 0;
+  AttrConfig position{};
+};
+
+struct VertexCommand {
+  GXPrimitive primitive;
+  uint16_t count;
+  bool operator==(const VertexCommand&) const = default;
 };
 
 // The corners of a quad as the camera sees them.
@@ -255,6 +265,7 @@ struct RecordedBlocks {
   // NaN where the draw has no known predecessor.
   std::vector<float> textureSteps;
   std::vector<RecordedQuad> quads;
+  std::vector<VertexCommand> commands;
   ByteBuffer vertices;
 
   void clear() noexcept {
@@ -263,6 +274,7 @@ struct RecordedBlocks {
     fields.clear();
     textureSteps.clear();
     quads.clear();
+    commands.clear();
     vertices.clear();
   }
   std::span<float> steps_of(const RecordedBlock& block) {
@@ -350,6 +362,7 @@ uint32_t s_perspectiveCandidates = 0;
 uint32_t s_perspectiveMatchable = 0;
 uint32_t s_perspectiveMatches = 0;
 uint32_t s_previousInterpolationFps = 0;
+bool s_frameOpen = false;
 
 constexpr float kMinimumScale = 1.0e-5f;
 // Within one retrace. See maximum_translation.
@@ -535,13 +548,31 @@ float rotation_compensated_residual(const Rotation3& previousRotation, const Rot
   return squared;
 }
 
+float travel_limit(float previousZ, float currentZ) noexcept {
+  if (previousZ < 0.f && currentZ < 0.f) {
+    return std::max(-previousZ, -currentZ) * static_cast<float>(s_stepRetraces);
+  }
+  return maximum_translation();
+}
+
+enum class MotionSpace { World, Screen, Carried };
+
+float travel_limit_squared(const Mat3x4<float>& previous, const Mat3x4<float>& current,
+                           MotionSpace space = MotionSpace::World) noexcept {
+  // a carried pose comes from accepted camera or attachment motion
+  if (space == MotionSpace::Carried) return std::numeric_limits<float>::max();
+  const float limit = space == MotionSpace::Screen ? maximum_translation(true)
+                                                    : travel_limit(previous.m2.w(), current.m2.w());
+  return limit * limit;
+}
+
 // The plain gate on the translation change. Draw matching keeps using it: candidates are ranked by
 // raw distance, so letting a camera sweep through there could pair the wrong identical instance.
 bool within_raw_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
   const float dx = current.m0.w() - previous.m0.w();
   const float dy = current.m1.w() - previous.m1.w();
   const float dz = current.m2.w() - previous.m2.w();
-  return dx * dx + dy * dy + dz * dz <= maximum_translation() * maximum_translation();
+  return dx * dx + dy * dy + dz * dz <= travel_limit_squared(previous, current);
 }
 
 // At least two axes keep a usable scale: a flattened matrix (a shadow projected onto the ground)
@@ -562,8 +593,9 @@ bool blendable_degenerate(const Mat3x4<float>& matrix) noexcept {
 // The teleport gate: a pair is interpolable when either its raw translation change or its
 // rotation-compensated one stays under maximum_translation(). Without the compensation, every
 // distant object froze into duplicate frames whenever the camera turned quickly.
-bool within_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
-  const float gate = maximum_translation() * maximum_translation();
+bool within_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current,
+                        MotionSpace space = MotionSpace::World) noexcept {
+  const float gate = travel_limit_squared(previous, current, space);
   const float dx = current.m0.w() - previous.m0.w();
   const float dy = current.m1.w() - previous.m1.w();
   const float dz = current.m2.w() - previous.m2.w();
@@ -619,7 +651,8 @@ struct PreparedAffinePair {
   enum class Reject : uint8_t { None, Moved, Malformed } reject = Reject::None;
 };
 
-PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept;
+PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current,
+                                         MotionSpace space = MotionSpace::World) noexcept;
 
 struct PreparedTransformInterpolation {
   size_t nonIndexedPairOffset = kNoPreparedPair;
@@ -635,7 +668,7 @@ struct PreparedTransformInterpolation {
 };
 
 PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
-                                       const Mat3x4<float>& current) noexcept {
+                                       const Mat3x4<float>& current, MotionSpace space = MotionSpace::World) noexcept {
   PreparedAffinePair pair{.previous = previous, .current = current};
   if (std::memcmp(&previous, &current, sizeof(current)) == 0) {
     pair.identical = true;
@@ -653,7 +686,7 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     // decomposition. Blend their coefficients like palette matrices instead of freezing them, but
     // let a matrix collapsed to a point (hidden) snap rather than shrink and drift from picture to picture.
     if (blendable_degenerate(previous) && blendable_degenerate(current)) {
-      auto linearPair = prepare_indexed_pair(previous, current);
+      auto linearPair = prepare_indexed_pair(previous, current, space);
       // Only skinned bones keep their current basis when turned.
       linearPair.turned = false;
       return linearPair;
@@ -695,7 +728,7 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
   pair.quaternionDot = quaternionDot;
   // Unless the whole view does (see finalize_frame_interpolation), what turns that far does it in place.
   pair.turned = quaternionDot < kMinimumQuaternionDot;
-  const float gate = maximum_translation() * maximum_translation();
+  const float gate = travel_limit_squared(previous, current, space);
   if (!pair.turned && std::isfinite(residualSquared) && residualSquared < translationDeltaSquared) {
     if (residualSquared > gate) {
       pair.reject = PreparedAffinePair::Reject::Moved;
@@ -713,7 +746,7 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
 // Indexed matrices are final palette transforms, so interpolate coefficients instead
 // of decomposing: ((1-t)M0 + tM1)v keeps a shared mesh boundary shared.
 PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
-                                        const Mat3x4<float>& current) noexcept {
+                                        const Mat3x4<float>& current, MotionSpace space) noexcept {
   PreparedAffinePair pair{
       .previous = previous,
       .current = current,
@@ -737,7 +770,7 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
     }
   }
 
-  if (!within_motion_gate(previous, current)) {
+  if (!within_motion_gate(previous, current, space)) {
     pair.reject = PreparedAffinePair::Reject::Moved;
     return pair;
   }
@@ -1000,7 +1033,7 @@ float snapshot_match_distance_squared(const FrameTransformEntry& previousEntry,
     // Match against the predicted position, falling back to the last known one for
     // entries with no motion history.
     const Mat3x4<float>& reference =
-        previousEntry.hasPrediction ? previousEntry.predictedPosition : previous.position;
+        previousEntry.confidence ? previousEntry.predictedPosition : previous.position;
     return transform_match_distance_squared(reference, current.position);
   }
 
@@ -1075,11 +1108,12 @@ void begin_frame_interpolation(bool recording) noexcept {
   s_snapshotBytes = 0;
   s_skinCount = 0;
   const uint32_t targetFps = frame_interpolation_fps();
-  if (targetFps != s_previousInterpolationFps) {
+  if (!recording || s_frameOpen || targetFps != s_previousInterpolationFps) {
     recycle_transform_entries(s_previousFrameTransforms);
     s_previousVertices.clear();
     s_previousInterpolationFps = targetFps;
   }
+  s_frameOpen = recording && targetFps != 0;
   detail::g_frameInterpolationRecording.store(recording && targetFps != 0, std::memory_order_release);
   // Normally empty (finalize swapped and recycled); an aborted frame can leave
   // entries behind, whose matrix blocks go back to the pool here.
@@ -1469,6 +1503,7 @@ struct ViewCamera {
   CameraMotionVote vote;
   // From the new view to the one before. Empty without scenery.
   std::optional<Affine> toPrevious;
+  std::optional<Affine> toCurrent;
   // A draw of the previous frame that this camera saw.
   size_t previousEntry = kNoPreparedPair;
   // How far the camera went.
@@ -1521,8 +1556,77 @@ std::vector<ViewCamera> scenery_views() {
     }
     view->vote.add(old.transform.position, t.position, now.vertices);
   }
-  for (auto& view : views) view.toPrevious = view.vote.decide(2);
+  for (auto& view : views) {
+    CameraMotionVote::Support support;
+    view.toPrevious = view.vote.decide(1, &support);
+    if (support.votes < 2) view.toPrevious.reset();
+    if (view.toPrevious) view.toCurrent = view.toPrevious->inverse();
+  }
   return views;
+}
+
+// inherit motion only along an uninterrupted chain of validated poses
+void continue_track(FrameTransformEntry& now, const FrameTransformEntry& old, const ViewCamera* camera) {
+  const auto& from = old.transform.position;
+  const auto& to = now.transform.position;
+  if (!now.flat && !within_raw_motion_gate(from, to)) return;
+  now.predictedPosition = extrapolate_transform(from, to);
+  now.relative = camera && camera->toCurrent && same_projection(camera->projection, now.transform.projection) &&
+                 same_projection(old.transform.projection,
+                                 s_previousFrameTransforms[camera->previousEntry].transform.projection);
+  const auto origin = now.relative ? camera->toCurrent->after(Affine::from(from)) : Affine::from(from);
+  const auto current = Affine::from(to);
+  double error = 0., speed = 0.;
+  std::array<float, 3> carried{};
+  for (size_t i = 0; i < 3; ++i) {
+    carried[i] = old.velocity[i];
+    if (now.relative) {
+      const auto& row = camera->toCurrent->rows[i];
+      carried[i] = static_cast<float>(row[0] * old.velocity[0] + row[1] * old.velocity[1] + row[2] * old.velocity[2]);
+    }
+    now.velocity[i] = static_cast<float>((current.rows[i][3] - origin.rows[i][3]) / s_stepRetraces);
+    const double change = now.velocity[i] - carried[i];
+    error += change * change;
+    speed += carried[i] * carried[i];
+  }
+  const double depth = std::abs(to.m2.w());
+  const bool steady = old.confidence && old.relative == now.relative &&
+                      error <= 0.0625 * speed + 1e-6 * depth * depth;
+  now.confidence = steady ? 2 : 1;
+  if (steady) {
+    for (size_t i = 0; i < 3; ++i) now.velocity[i] = std::lerp(now.velocity[i], carried[i], 0.25f);
+  }
+}
+
+std::array<float, 3> move_point(const std::array<float, 3>& point, const Affine& motion) noexcept {
+  std::array<float, 3> result;
+  for (size_t axis = 0; axis < 3; ++axis) {
+    const auto& row = motion.rows[axis];
+    result[axis] = static_cast<float>(row[0] * point[0] + row[1] * point[1] + row[2] * point[2] + row[3]);
+  }
+  return result;
+}
+
+// all matching passes use the same predicted position, even when the frame rate changes
+void predict_tracks(const std::vector<ViewCamera>& views) {
+  for (auto& old : s_previousFrameTransforms) {
+    if (!old.confidence) continue;
+    const auto& transform = old.transform;
+    const auto& p = transform.position;
+    std::array<float, 3> place{p.m0.w(), p.m1.w(), p.m2.w()};
+    for (size_t i = 0; i < 3; ++i) place[i] += old.velocity[i] * s_stepRetraces;
+    if (old.relative) {
+      const auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
+        return v.toCurrent && v.viewport == transform.viewportIdentity &&
+               same_projection(s_previousFrameTransforms[v.previousEntry].transform.projection, transform.projection);
+      });
+      if (view == views.end()) continue;
+      place = move_point(place, *view->toCurrent);
+    }
+    old.predictedPosition.m0.w() = place[0];
+    old.predictedPosition.m1.w() = place[1];
+    old.predictedPosition.m2.w() = place[2];
+  }
 }
 
 bool outside_view(const Mat4x4<float>& lens, const Affine& pose) noexcept {
@@ -1537,7 +1641,7 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
                   std::span<const size_t> previous, std::vector<uint8_t>& currentMatched,
                   std::vector<uint8_t>& previousMatched, std::vector<size_t>& partners) {
   constexpr size_t MaxInstances = 256;
-  if (current.size() < 3 || current.size() > MaxInstances || previous.size() > MaxInstances)
+  if (current.empty() || current.size() > MaxInstances || previous.size() > MaxInstances)
     return;
   const auto& first = s_currentFrameTransforms[current.front()];
   if (first.flat || first.transform.indexedMatrices) return;
@@ -1557,6 +1661,7 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
   std::array<size_t, MaxInstances> matches;
   std::array<bool, MaxInstances> used{};
   std::array<bool, MaxInstances> arrivals{};
+  std::array<bool, MaxInstances> tracked{};
   size_t count = 0;
   for (size_t i = 0; i < current.size(); ++i) {
     const auto& e = s_currentFrameTransforms[current[i]];
@@ -1564,14 +1669,22 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
       return;
     const auto predicted = view->toPrevious->after(Affine::from(e.transform.position));
     const auto& rows = predicted.rows;
-    const double tolerance = 0.001 * std::abs(rows[2][3]);
+    const double depth = std::abs(rows[2][3]);
     matches[i] = SIZE_MAX;
     for (size_t j = 0; j < previous.size(); ++j) {
-      const auto& before = s_previousFrameTransforms[previous[j]].transform.position;
-      const double dx = rows[0][3] - before.m0.w(), dy = rows[1][3] - before.m1.w(), dz = rows[2][3] - before.m2.w();
+      const auto& old = s_previousFrameTransforms[previous[j]];
+      const auto& before = old.transform.position;
+      const bool tracking = old.relative && old.confidence == 2;
+      const auto& reference = tracking ? old.predictedPosition : before;
+      const auto& pose = e.transform.position;
+      const double dx = (tracking ? pose.m0.w() : rows[0][3]) - reference.m0.w();
+      const double dy = (tracking ? pose.m1.w() : rows[1][3]) - reference.m1.w();
+      const double dz = (tracking ? pose.m2.w() : rows[2][3]) - reference.m2.w();
+      const double tolerance = (tracking && old.travelSquared > 1e-6f ? 0.01 : 0.001) * depth;
       if (!(dx * dx + dy * dy + dz * dz < tolerance * tolerance)) continue;
       if (matches[i] != SIZE_MAX || used[j]) return;
       matches[i] = previous[j];
+      tracked[i] = tracking;
       used[j] = true;
       ++count;
     }
@@ -1581,25 +1694,29 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
     }
   }
   if (previous.empty()) {
+    if (current.size() < 3) return;
     // a whole group can enter the view at once
     for (const auto index : current) s_currentFrameTransforms[index].followsCamera = true;
     return;
   }
-  if (count * 3 < 2 * std::max(current.size(), previous.size())) return;
+  const bool groupAgrees = count * 3 >= 2 * std::max(current.size(), previous.size());
   // reserve edge crossings, but leave moving objects for the ordinary matching passes
   for (size_t i = 0; i < current.size(); ++i) {
+    if (!groupAgrees && !tracked[i]) continue;
     auto& e = s_currentFrameTransforms[current[i]];
     if (matches[i] == SIZE_MAX) {
       if (!arrivals[i]) continue;
       e.followsCamera = true;
     }
+    if (matches[i] != SIZE_MAX) previousMatched[matches[i]] = 1;
     partners[current[i]] = matches[i];
     currentMatched[current[i]] = 1;
   }
-  const auto forward = view->toPrevious->inverse();
+  if (!groupAgrees) return;
+  const auto& forward = view->toCurrent;
   for (size_t j = 0; j < previous.size(); ++j) {
     const auto& pose = s_previousFrameTransforms[previous[j]].transform.position;
-    if (used[j] || (forward && outside_view(view->projection, forward->after(Affine::from(pose))))) {
+    if (!used[j] && forward && outside_view(view->projection, forward->after(Affine::from(pose)))) {
       previousMatched[previous[j]] = 1;
     }
   }
@@ -1610,6 +1727,7 @@ void find_cameras(const std::vector<size_t>& partners) {
   constexpr double LargestGrowth = 3.0;
   const double largestStart = 450.0 * s_stepRetraces;
   s_previousCameras.swap(s_cameras);
+  if (s_previousFrameTransforms.empty()) s_previousCameras.clear();
   s_cameras.clear();
   for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
     const auto& entry = s_currentFrameTransforms[i];
@@ -1634,19 +1752,22 @@ void find_cameras(const std::vector<size_t>& partners) {
     }
   }
   for (auto& camera : s_cameras) {
-    camera.toPrevious = camera.vote.decide();
-    if (!camera.toPrevious) {
-      continue;
-    }
+    CameraMotionVote::Support support;
+    camera.toPrevious = camera.vote.decide(1, &support);
+    if (!camera.toPrevious) continue;
+    if (support.votes >= 2) camera.toCurrent = camera.toPrevious->inverse();
     const auto& rows = camera.toPrevious->rows;
     camera.step = std::hypot(rows[0][3], rows[1][3], rows[2][3]);
     const auto before = std::ranges::find_if(s_previousCameras, [&camera](const ViewCamera& known) {
       return known.viewport == camera.viewport && known.number == camera.number;
     });
-    const double largest = before != s_previousCameras.end() && before->toPrevious
-                               ? before->step * LargestGrowth + largestStart
-                               : maximum_translation();
-    camera.cut = camera.step > largest || looks_elsewhere(camera.projection, *camera.toPrevious);
+    const bool known = before != s_previousCameras.end() && before->toPrevious;
+    // model origins can coincide with the camera, so depth alone cannot bound the step
+    const double floor = known ? before->step * LargestGrowth + largestStart : maximum_translation();
+    // a pan can cross more of the view than a sudden step into it
+    const double travel = std::hypot(rows[0][3] * 0.25, rows[1][3] * 0.25, rows[2][3]);
+    camera.cut = (camera.step > floor && travel > support.depth * 0.06 * s_stepRetraces) ||
+                 looks_elsewhere(camera.projection, *camera.toPrevious);
     if (camera.cut) {
       s_diagCuts.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1698,8 +1819,13 @@ std::array<float, 3> middle_of(const Corners& corners) noexcept {
   return middle;
 }
 
-Corners move_billboard(Corners corners, const Affine& motion) noexcept {
-  // only move the center. the corners still face the camera.
+
+Corners move_quad(Corners corners, const Affine& motion, bool billboard) noexcept {
+  if (!billboard || std::ranges::any_of(corners, [&](const auto& c) { return c[2] != corners[0][2]; })) {
+    for (auto& corner : corners) corner = move_point(corner, motion);
+    return corners;
+  }
+  // a flat sprite keeps facing the camera
   const auto at = middle_of(corners);
   for (size_t axis = 0; axis < 3; ++axis) {
     const auto& row = motion.rows[axis];
@@ -1765,7 +1891,7 @@ void pair_billboards(std::span<QuadKey> current, std::span<QuadKey> previous) {
     const auto* camera = camera_of(view);
     const bool follows =
         camera && camera->toPrevious && !camera->cut && same_projection(camera->projection, view.projection);
-    const auto predicted = follows ? move_billboard(quad.corners, *camera->toPrevious) : quad.corners;
+    const auto predicted = follows ? move_quad(quad.corners, *camera->toPrevious, true) : quad.corners;
     const float limit = distance_squared(predicted[0], predicted[2]) * 0.25f;
     const auto consider = [&](uint32_t i) {
       auto& old = previous[i];
@@ -1917,6 +2043,112 @@ bool moves(const FrameTransformSnapshot& current, const PreparedTransformInterpo
                                  : differs(prepared.nonIndexedPairOffset);
 }
 
+template <typename F>
+void with_position_type(uint8_t type, F apply) {
+  switch (type) {
+  case GX_U8: apply(uint8_t{}); break;
+  case GX_S8: apply(int8_t{}); break;
+  case GX_U16: apply(uint16_t{}); break;
+  case GX_S16: apply(int16_t{}); break;
+  case GX_F32: apply(float{}); break;
+  }
+}
+
+template <typename T>
+bool direct_motion(const RecordedBlock& block, const RecordedBlock& before, const Affine* camera) {
+  const auto* now = s_blocks.vertices.data() + block.vertices + block.position.offset;
+  const auto* old = s_previousBlocks.vertices.data() + before.vertices + before.position.offset;
+  const float unit = std::is_floating_point_v<T> ? 1.f : std::ldexp(1.f, -block.position.frac);
+  using Point = std::array<float, 3>;
+  const auto point = [unit](const uint8_t* src) -> Point {
+    return {read_bits<T>(src) * unit, read_bits<T>(src + sizeof(T)) * unit, read_bits<T>(src + 2 * sizeof(T)) * unit};
+  };
+  const auto edge = [](const Point& a, const Point& b) -> Point {
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+  };
+  bool moved = false;
+  size_t offset = 0;
+  for (const auto& command : std::span{s_blocks.commands}.subspan(block.firstCommand, block.commands)) {
+    const auto group = command.primitive == GX_TRIANGLES ? 3u : command.primitive == GX_QUADS ? 4u :
+                       command.primitive == GX_LINES ? 2u : command.count;
+    for (size_t first = 0; first < command.count; first += group) {
+      // a short jump for a whole mesh can still swap two small faces
+      const auto count = std::min<size_t>(group, command.count - first);
+      const auto start = point(now + offset), previous = point(old + offset);
+      Point last = start, prior = previous;
+      Point anchor = start, oldAnchor = previous;
+      float size = 0.f, oldSize = 0.f, travel = 0.f, world = 0.f;
+      for (size_t i = 0; i < count; ++i, offset += block.vertexStride) {
+        const auto at = point(now + offset), from = point(old + offset);
+        const float delta = distance_squared(at, from);
+        if (!std::isfinite(delta)) return false;
+        const auto side = edge(at, last), oldSide = edge(from, prior);
+        if (dot3(side, oldSide) < 0.f) return false;
+        if (i >= 2 && command.primitive != GX_LINESTRIP) {
+          const auto normal = cross3(edge(last, anchor), side);
+          const auto oldNormal = cross3(edge(prior, oldAnchor), oldSide);
+          if (dot3(normal, oldNormal) < 0.f) return false;
+        }
+        if (command.primitive == GX_TRIANGLESTRIP) {
+          anchor = last;
+          oldAnchor = prior;
+        }
+        last = at;
+        prior = from;
+        size = std::max(size, distance_squared(at, start));
+        oldSize = std::max(oldSize, distance_squared(from, previous));
+        travel = std::max(travel, delta);
+        if (camera) world = std::max(world, distance_squared(move_point(at, *camera), from));
+      }
+      float limit = 0.25f * std::min(size, oldSize);
+      if (command.primitive == GX_POINTS) {
+        const float reach = -0.01f * std::max(start[2], previous[2]);
+        if (reach <= 0.f) return false;
+        limit = reach * reach;
+      }
+      if (travel > limit && (!camera || world > limit)) return false;
+      moved |= travel > 0.f;
+    }
+  }
+  return moved;
+}
+
+template <typename T>
+void blend_direct(const RecordedBlock& block, const RecordedBlock& before, float weight, size_t destination,
+                  gfx::StagedBytes& vertices) {
+  const auto* now = s_blocks.vertices.data() + block.vertices;
+  const auto* old = s_previousBlocks.vertices.data() + before.vertices;
+  std::array<uint8_t, 4096> bytes;
+  const size_t chunk = bytes.size() / block.vertexStride * block.vertexStride;
+  for (size_t start = 0; start < block.directBytes; start += chunk) {
+    const auto length = std::min(chunk, block.directBytes - start);
+    std::memcpy(bytes.data(), now + start, length);
+    for (size_t i = block.position.offset; i < length; i += block.vertexStride) {
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const auto offset = i + axis * sizeof(T);
+        const float a = read_bits<T>(old + start + offset), b = read_bits<T>(now + start + offset);
+        float value = std::lerp(a, b, weight);
+        if constexpr (std::is_integral_v<T>) {
+          value = std::clamp(std::nearbyint(value), float(std::numeric_limits<T>::lowest()),
+                             float(std::numeric_limits<T>::max()));
+        }
+        auto encoded = static_cast<T>(value);
+        if constexpr (sizeof(T) > 1) encoded = bswap(encoded);
+        std::memcpy(bytes.data() + offset, &encoded, sizeof(encoded));
+      }
+    }
+    vertices.write(destination + start, bytes.data(), length);
+  }
+}
+
+bool same_direct_layout(const RecordedBlock& block, const RecordedBlock& before) {
+  return block.directBytes == before.directBytes && block.vertexStride == before.vertexStride &&
+         block.position.offset == before.position.offset && block.position.compType == before.position.compType &&
+         block.position.frac == before.position.frac &&
+         std::ranges::equal(std::span{s_blocks.commands}.subspan(block.firstCommand, block.commands),
+                            std::span{s_previousBlocks.commands}.subspan(before.firstCommand, before.commands));
+}
+
 // A draw that looks different between the two frames.
 struct BlendedDraw {
   uint32_t draw = 0;
@@ -1926,7 +2158,7 @@ struct BlendedDraw {
   // Its reflections in the list of those that spin along with it.
   uint32_t firstReflection = 0;
   uint32_t reflections = 0;
-  // Its quads move.
+  // its vertices move
   bool vertices = false;
   // Leads back from what the camera sees to the numbers in them.
   Mat3x4<float> toVertices{};
@@ -1964,7 +2196,7 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
   const size_t draws = s_blocks.draws.size();
   const bool knowsPrevious = s_previousBlocks.draws.size() == s_previousFrameTransforms.size();
   copies.assign(draws * extraPictures, NoBlendedCopy);
-  vertexCopies.assign(s_blocks.quads.empty() ? 0 : draws * extraPictures, NoBlendedCopy);
+  vertexCopies.assign(s_blocks.vertices.empty() ? 0 : draws * extraPictures, NoBlendedCopy);
   for (size_t draw = 0; draw < draws; ++draw) {
     const auto& entry = s_currentFrameTransforms[draw];
     const auto& current = entry.transform;
@@ -1981,6 +2213,18 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
         s_previousBlocks.draws[partner].size == block.size) {
       const auto& description = s_blocks.fields[block.fields];
       const auto& before = s_previousBlocks.draws[partner];
+      if (block.commands && !entry.kept && !entry.flat && !current.indexedMatrices &&
+          size_t{entry.vertices} * block.vertexStride == block.directBytes &&
+          s_previousFrameTransforms[partner].vertices == entry.vertices && same_direct_layout(block, before) &&
+          std::memcmp(s_blocks.vertices.data() + block.vertices, s_previousBlocks.vertices.data() + before.vertices,
+                      block.directBytes) != 0) {
+        const auto* camera = in_view_space(current.position) ? camera_of(current) : nullptr;
+        const auto* view = camera && camera->toPrevious && same_projection(camera->projection, current.projection)
+                               ? &*camera->toPrevious : nullptr;
+        with_position_type(block.position.compType, [&](auto type) {
+          moving.vertices = direct_motion<decltype(type)>(block, before, view);
+        });
+      }
       const uint8_t* const previousBytes = s_previousBlocks.bytes.data() + before.offset;
       const uint8_t* const currentBytes = s_blocks.bytes.data() + block.offset;
       const bool spins = !entry.owned && turned(current, prepared, preparedPairs);
@@ -2010,13 +2254,18 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
       const bool moved = !std::ranges::equal(recordedQuads, std::span{origins}.subspan(block.firstQuad, block.quads),
                                              {}, &RecordedQuad::corners);
       const auto back = moved ? Affine::from(current.position).inverse() : std::nullopt;
-      const size_t each = size_t{block.quads} * 4 * block.vertexStride;
-      if (const auto begin = back ? vertices.reserve(each * extraPictures, 4, 0) : std::nullopt) {
-        moving.vertices = true;
-        moving.toVertices = back->to_float();
+      moving.vertices = back.has_value();
+      if (back) moving.toVertices = back->to_float();
+    }
+    if (moving.vertices && extraPictures) {
+      const size_t each = block.commands ? AURORA_ALIGN(size_t{block.directBytes}, size_t{4})
+                                         : size_t{block.quads} * 4 * block.vertexStride;
+      if (const auto begin = vertices.reserve(each * extraPictures, 4, 0)) {
         for (size_t picture = 0; picture < extraPictures; ++picture) {
           vertexCopies[picture * draws + draw] = static_cast<uint32_t>(*begin + picture * each);
         }
+      } else {
+        moving.vertices = false;
       }
     }
     moving.block = moving.fields.count + moving.reflections != 0 ||
@@ -2057,8 +2306,14 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
         prepared.previousProjectionEntry < s_previousFrameTransforms.size()
             ? &s_previousFrameTransforms[prepared.previousProjectionEntry].transform.projection
             : nullptr;
-    // Stages the quads as they are at `weight`.
-    const auto write_quads = [&](float weight, size_t offset) {
+    const auto write_vertices = [&](float weight, size_t offset) {
+      if (block.commands) {
+        const auto& before = s_previousBlocks.draws[partners[draw]];
+        with_position_type(block.position.compType, [&](auto type) {
+          blend_direct<decltype(type)>(block, before, weight, offset, vertices);
+        });
+        return;
+      }
       const size_t quadSize = size_t{4} * block.vertexStride;
       std::array<uint8_t, 4 * std::numeric_limits<uint8_t>::max()> quad;
       for (uint32_t i = 0; i < block.quads; ++i) {
@@ -2079,10 +2334,10 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
     };
     if (moving.vertices) {
       for (size_t picture = 0; picture < extraPictures; ++picture) {
-        write_quads(weights[picture], vertexCopies[picture * draws + draw]);
+        write_vertices(weights[picture], vertexCopies[picture * draws + draw]);
       }
       if (changesFrame) {
-        write_quads(weights.back(), block.stagedVertices);
+        write_vertices(weights.back(), block.stagedVertices);
       }
     }
     if (!moving.block) {
@@ -2295,15 +2550,14 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   // Quantizes a translation onto the matching grid. Cell size equals the gate distance,
   // so every acceptable pair lies within one cell along every axis.
   constexpr uint64_t kInvalidCell = std::numeric_limits<uint64_t>::max();
-  const float inverseCell = 1.0f / maximum_translation();
-  const auto translation_cell = [inverseCell](const Mat3x4<float>& m) noexcept -> uint64_t {
+  float inverseCell = 0.f;
+  const auto translation_cell = [&inverseCell](const Mat3x4<float>& m) noexcept -> uint64_t {
     const float x = m.m0.w();
     const float y = m.m1.w();
     const float z = m.m2.w();
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-      return kInvalidCell;
-    }
     constexpr int64_t kBias = int64_t{1} << 20;
+    if (!(std::abs(x * inverseCell) < kBias && std::abs(y * inverseCell) < kBias &&
+          std::abs(z * inverseCell) < kBias)) return kInvalidCell;
     const int64_t cx = static_cast<int64_t>(std::floor(x * inverseCell)) + kBias;
     const int64_t cy = static_cast<int64_t>(std::floor(y * inverseCell)) + kBias;
     const int64_t cz = static_cast<int64_t>(std::floor(z * inverseCell)) + kBias;
@@ -2362,7 +2616,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       const auto appendEdge = [&](size_t previousIndex, size_t currentIndex) {
         const auto& previousEntry = s_previousFrameTransforms[previousIndex];
         const auto& currentSnapshot = s_currentFrameTransforms[currentIndex].transform;
-        if (!previousEntry.transform.indexedMatrices && !currentSnapshot.indexedMatrices &&
+        if (!s_currentFrameTransforms[currentIndex].flat && !previousEntry.transform.indexedMatrices &&
+            !currentSnapshot.indexedMatrices &&
             !within_raw_motion_gate(previousEntry.transform.position, currentSnapshot.position)) {
           return;
         }
@@ -2396,9 +2651,10 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
           if (different_objects(previousEntry, currentEntry)) {
             continue;
           }
-          if (!previousEntry.transform.indexedMatrices &&
-              !currentEntry.transform.indexedMatrices &&
-              !within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
+          if (currentEntry.flat ? !continues(previousEntry, currentEntry)
+                                : !previousEntry.transform.indexedMatrices && !currentEntry.transform.indexedMatrices &&
+                                      !within_raw_motion_gate(previousEntry.transform.position,
+                                                              currentEntry.transform.position)) {
             continue;
           }
           currentToPrevious[groupCurrentIndices[i]] = groupPreviousIndices[i];
@@ -2446,10 +2702,20 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         } else {
           // Previous entries are matched against their predicted position, so bucket them by
           // that same reference (see snapshot_match_distance_squared).
+          float cellWidth = maximum_translation();
+          for (const auto i : groupPreviousIndices) {
+            const float z = s_previousFrameTransforms[i].transform.position.m2.w();
+            cellWidth = std::max(cellWidth, travel_limit(z, z));
+          }
+          for (const auto i : groupCurrentIndices) {
+            const float z = s_currentFrameTransforms[i].transform.position.m2.w();
+            cellWidth = std::max(cellWidth, travel_limit(z, z));
+          }
+          inverseCell = 1.f / cellWidth;
           gridCells.clear();
           for (const size_t previousIndex : groupPreviousIndices) {
             const auto& previousEntry = s_previousFrameTransforms[previousIndex];
-            const Mat3x4<float>& reference = previousEntry.hasPrediction
+            const Mat3x4<float>& reference = previousEntry.confidence
                                                  ? previousEntry.predictedPosition
                                                  : previousEntry.transform.position;
             const uint64_t cell = translation_cell(reference);
@@ -2501,7 +2767,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         if (lhs.distance != rhs.distance) {
           return lhs.distance < rhs.distance;
         }
-        return lhs.sameTexture && !rhs.sameTexture;
+        if (lhs.sameTexture != rhs.sameTexture) return lhs.sameTexture;
+        if (lhs.current != rhs.current) return lhs.current < rhs.current;
+        return lhs.previous < rhs.previous;
       });
       const auto assign = [&](bool sameTextureFirst, double& cost) {
         size_t pairs = 0;
@@ -2579,7 +2847,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   const auto shape = [](const FrameTransformEntry& entry) { return entry.identity.shape; };
   pair_panes(currentMatched, previousMatched, accept);
   pair_objects(currentMatched, previousMatched, look, accept, reject);
-  const auto views = blending ? scenery_views() : std::vector<ViewCamera>{};
+  const auto views = frame_interpolation_active() ? scenery_views() : std::vector<ViewCamera>{};
+  predict_tracks(views);
   for (const auto& [signature, currentIndices] : s_currentTransformIndices) {
     if (currentIndices.empty()) {
       continue;
@@ -2677,28 +2946,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     }
   }
 
-  // Only ordinary one-matrix draws use motion prediction. Indexed draws keep the slot
-  // identity encoded by PNMTXIDX and are prepared as one coherent draw below.
-  for (size_t currentIndex = 0; currentIndex < currentToPrevious.size(); ++currentIndex) {
-    const size_t previousIndex = currentToPrevious[currentIndex];
-    if (previousIndex == SIZE_MAX) {
-      continue;
-    }
-    auto& currentEntry = s_currentFrameTransforms[currentIndex];
-    const auto& previousEntry = s_previousFrameTransforms[previousIndex];
-    if (currentEntry.transform.indexedMatrices || previousEntry.transform.indexedMatrices) {
-      continue;
-    }
-    // Seed the next frame's matching with a constant-velocity reference, but never from
-    // a pair past the raw gate: extrapolating a camera-turn sweep misplaces the reference as soon as
-    // the turn eases (NaN fails the gate too).
-    if (within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
-      currentEntry.predictedPosition = extrapolate_transform(previousEntry.transform.position,
-                                                             currentEntry.transform.position);
-      currentEntry.hasPrediction = true;
-    }
-  }
-
   if (!eligible) {
     s_diagFrozen.store(0, std::memory_order_relaxed);
     s_diagFrozenMoved.store(0, std::memory_order_relaxed);
@@ -2716,7 +2963,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     // previous/current matrices. A flat vector keeps the sample tasks parallel.
     std::vector<PreparedTransformInterpolation> preparedTransforms(s_currentFrameTransforms.size());
     std::vector<PreparedAffinePair> preparedPairs;
-    preparedPairs.reserve(blending ? s_currentFrameTransforms.size() * 2 : 0);
+    preparedPairs.reserve(s_currentFrameTransforms.size() * 2);
 
     uint32_t frozenPairs = 0;
     uint32_t frozenMoved = 0;
@@ -2726,16 +2973,16 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                                         const Mat3x4<float>& currentPosition,
                                         const Mat3x4<float>& previousNormal,
                                         const Mat3x4<float>& currentNormal,
-                                        bool indexed) {
+                                        bool indexed, MotionSpace space = MotionSpace::World) {
       const size_t pairOffset = preparedPairs.size();
-      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousPosition, currentPosition)
-                                      : prepare_affine_pair(previousPosition, currentPosition));
+      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousPosition, currentPosition, space)
+                                      : prepare_affine_pair(previousPosition, currentPosition, space));
       const auto& positionPair = preparedPairs.back();
       frozenPairs += positionPair.valid ? 0u : 1u;
       frozenMoved += positionPair.reject == PreparedAffinePair::Reject::Moved ? 1u : 0u;
       arcPairs += positionPair.valid && positionPair.arc ? 1u : 0u;
-      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousNormal, currentNormal)
-                                      : prepare_affine_pair(previousNormal, currentNormal));
+      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousNormal, currentNormal, space)
+                                      : prepare_affine_pair(previousNormal, currentNormal, space));
       if (indexed) {
         // Lighting follows whichever way the mesh itself is drawn.
         preparedPairs.back().turned = preparedPairs[pairOffset].turned;
@@ -2850,21 +3097,23 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     static std::vector<size_t> strangers;
     strangers.clear();
     uint32_t flatDraws = 0;
-    for (size_t draw = 0; blending && draw < s_currentFrameTransforms.size(); ++draw) {
+    for (size_t draw = 0; draw < s_currentFrameTransforms.size(); ++draw) {
       auto& entry = s_currentFrameTransforms[draw];
       const auto& current = entry.transform;
       auto& prepared = preparedTransforms[draw];
-      if (entry.kept) {
+      if (entry.kept || (!blending && (entry.owned || current.indexedMatrices))) {
         continue;
       }
       if (entry.flat && !entry.owned) {
         const size_t partner = currentToPrevious[draw];
         if (partner < s_previousFrameTransforms.size() && continues(s_previousFrameTransforms[partner], entry)) {
+          continue_track(entry, s_previousFrameTransforms[partner], nullptr);
+          if (!blending) continue;
           const auto& previous = s_previousFrameTransforms[partner].transform;
           prepared.previousProjectionEntry = partner;
           prepared.nonIndexedPairOffset = preparedPairs.size();
-          preparedPairs.push_back(prepare_affine_pair(previous.position, current.position));
-          preparedPairs.push_back(prepare_affine_pair(previous.normal, current.normal));
+          preparedPairs.push_back(prepare_affine_pair(previous.position, current.position, MotionSpace::Screen));
+          preparedPairs.push_back(prepare_affine_pair(previous.normal, current.normal, MotionSpace::Screen));
           flatDraws += preparedPairs[prepared.nonIndexedPairOffset].identical ? 0u : 1u;
         }
         continue;
@@ -2926,7 +3175,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         const auto& previous = old.transform;
         if (camera && camera->toPrevious && same_projection(camera->projection, current.projection) &&
             !has_name(entry.source) && !in_view_space(current.position) && animation_reset(entry, old, *camera->toPrevious)) {
-          entry.hasPrediction = false;
           entry.followsCamera = true;
           strangers.push_back(draw);
           continue;
@@ -3094,7 +3342,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     const auto place_of = [](const Mat3x4<float>& pose) {
       return std::array<float, 3>{pose.m0.w(), pose.m1.w(), pose.m2.w()};
     };
-    for (size_t draw = 0; blending && draw < preparedTransforms.size(); ++draw) {
+    for (size_t draw = 0; draw < preparedTransforms.size(); ++draw) {
       const auto& prepared = preparedTransforms[draw];
       const auto& entry = s_currentFrameTransforms[draw];
       const size_t offset = entry.transform.indexedMatrices
@@ -3104,6 +3352,10 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                                 : prepared.nonIndexedPairOffset;
       if (!entry.flat && offset != kNoPreparedPair && preparedPairs[offset].valid &&
           !in_view_space(preparedPairs[offset].current)) {
+        if (!entry.transform.indexedMatrices && preparedPairs[offset + 1].valid) {
+          continue_track(s_currentFrameTransforms[draw], s_previousFrameTransforms[currentToPrevious[draw]],
+                         camera_of(entry.transform));
+        }
         parts.add(entry.transform.viewportIdentity, preparedPairs[offset].previous, preparedPairs[offset].current);
       }
     }
@@ -3127,7 +3379,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     };
     static std::vector<Carried> carried;
     carried.clear();
+    if (!blending) strangers.clear();
     for (const size_t draw : strangers) {
+      if (viewTurnOfDraw(draw)->flipped()) continue;
       const auto& transform = s_currentFrameTransforms[draw].transform;
       const auto* camera = camera_of(transform);
       if (camera == nullptr || (transform.indexedMatrices && transform.usedMatrixMask == 0)) {
@@ -3167,7 +3421,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         const auto from = middle_of(before);
         const auto to = middle_of(quad.corners);
         const std::array<float, 3> way{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
-        if (dot3(way, way) <= maximum_translation(flat) * maximum_translation(flat)) {
+        const float reach = flat ? maximum_translation(true) : travel_limit(from[2], to[2]);
+        if (dot3(way, way) <= reach * reach) {
           origin = before;
           ++movedQuads;
           continue;
@@ -3177,21 +3432,11 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       if (quad.billboard && camera && !same_projection(camera->projection, transform.projection)) continue;
       // limit part scans during bursts. remaining billboards still move with their view.
       if (quad.billboard && nearbySearches++ >= 256) {
-        if (camera && camera->toPrevious) origin = move_billboard(quad.corners, *camera->toPrevious);
+        if (camera && camera->toPrevious) origin = move_quad(quad.corners, *camera->toPrevious, true);
         continue;
       }
       if (const auto toPrevious = flat ? std::nullopt : carried_from(transform, middle_of(quad.corners))) {
-        if (quad.billboard) {
-          origin = move_billboard(quad.corners, *toPrevious);
-          continue;
-        }
-        for (size_t corner = 0; corner < origin.size(); ++corner) {
-          for (size_t axis = 0; axis < 3; ++axis) {
-            const auto& row = toPrevious->rows[axis];
-            const auto& at = quad.corners[corner];
-            origin[corner][axis] = static_cast<float>(row[0] * at[0] + row[1] * at[1] + row[2] * at[2] + row[3]);
-          }
-        }
+        origin = move_quad(quad.corners, *toPrevious, quad.billboard);
       }
     }
     s_diagQuads.store(movedQuads, std::memory_order_relaxed);
@@ -3213,7 +3458,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       if (!current.indexedMatrices) {
         const bool wasFrozen = prepared.nonIndexedPairOffset != kNoPreparedPair;
         prepared.nonIndexedPairOffset = appendPreparedPair(before(current.position), current.position,
-                                                           normal_before(current.normal), current.normal, false);
+                                                           normal_before(current.normal), current.normal, false,
+                                                           MotionSpace::Carried);
         frozenPairs -= wasFrozen ? 1u : 0u;
         frozenMoved -= wasFrozen ? 1u : 0u;
         continue;
@@ -3234,7 +3480,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         }
         const auto& position = current.indexedMatrices->position[slot];
         const auto& normal = current.indexedMatrices->normal[slot];
-        const size_t offset = appendPreparedPair(before(position), position, normal_before(normal), normal, true);
+        const size_t offset = appendPreparedPair(before(position), position, normal_before(normal), normal, true,
+                                                 MotionSpace::Carried);
         prepared.indexedPairOffsets[slot] = offset;
         allSlotsValid = allSlotsValid && preparedPairs[offset].valid && preparedPairs[offset + 1].valid;
       }
@@ -3258,6 +3505,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   if (skin.storage) {
     moves = stage_skinned_vertices(weights, *skin.storage, skin.base, *skin.offsets) || moves;
   }
+  s_frameOpen = false;
   retire_frame_transforms();
   return moves;
 }
@@ -3510,6 +3758,32 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
   s_blocks.textureSteps.resize(s_blocks.textureSteps.size() + fields.textureMatricesUsed * FieldBlender::StepsPerMatrix,
                                std::numeric_limits<float>::quiet_NaN());
   return static_cast<uint32_t>(currentTransformIndex);
+}
+
+void record_direct_vertices(GXPrimitive primitive, const AttrConfig& position, uint16_t count,
+                            std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept {
+  constexpr size_t budget = 2u << 20;
+  if (s_blocks.draws.empty() || !count || s_blocks.vertices.size() + vertices.size() > budget) return;
+  // point clouds have neither connectivity nor stable vertex identities
+  if (primitive == GX_POINTS && (count != 1 || !in_view_space(s_currentFrameTransforms.back().transform.position))) return;
+  auto& block = s_blocks.draws.back();
+  const auto stride = vertices.size() / count;
+  const unsigned component = position.compType == GX_F32 ? 4 : position.compType >= GX_U16 ? 2 : 1;
+  if (position.attrType != GX_DIRECT || position.cnt != 3 || position.compType > GX_F32 || position.le ||
+      stride > UINT8_MAX || stride < position.offset + 3 * component || stride * count != vertices.size()) return;
+  if (!block.commands) {
+    block.position = position;
+    block.vertexStride = static_cast<uint32_t>(stride);
+    block.firstCommand = static_cast<uint32_t>(s_blocks.commands.size());
+    block.vertices = static_cast<uint32_t>(s_blocks.vertices.size());
+    block.stagedVertices = stagedOffset;
+  }
+  if (block.vertexStride != stride || block.stagedVertices + block.directBytes != stagedOffset) return;
+  // preserve strip and fan boundaries even when the gpu draw is merged
+  s_blocks.commands.push_back({primitive, count});
+  s_blocks.vertices.append(vertices.data(), vertices.size());
+  block.directBytes += static_cast<uint32_t>(vertices.size());
+  ++block.commands;
 }
 
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept {
