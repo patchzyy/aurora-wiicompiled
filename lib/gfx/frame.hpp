@@ -44,6 +44,8 @@ std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderT
 namespace aurora::gfx {
 void initialize();
 void shutdown();
+// Layout of the passes that draw the 3D scene, with or without a motion target.
+RenderTargetLayout scene_render_target_layout(bool motion) noexcept;
 bool begin_frame();
 void end_frame(EndFrameCallback callback);
 uint32_t current_frame() noexcept;

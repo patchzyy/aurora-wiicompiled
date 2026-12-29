@@ -11,6 +11,7 @@
 #include "../rmlui/pipeline.hpp"
 #endif
 #include "../sqlite_utils.hpp"
+#include "../webgpu/dlss.hpp"
 #include "../webgpu/gpu.hpp"
 
 #include <algorithm>
@@ -1151,15 +1152,7 @@ PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
 }
 #endif
 
-void rebuild_pipeline_cache() {
-  ZoneScoped;
-  const auto scene = scene_render_target_layout();
-  auto offscreen = scene;
-  offscreen.colorAttachmentCount = 1;
-  offscreen.sampleCount = 1;
-  detail::finalize_render_target_layout(offscreen);
-  g_pipelineLayoutKey = scene.key;
-
+static void warm_pipelines(const RenderTargetLayout& scene, const RenderTargetLayout& offscreen) {
   std::vector<KnownPipeline> known;
   {
     std::lock_guard lock{g_pipelineMutex};
@@ -1179,6 +1172,23 @@ void rebuild_pipeline_cache() {
         },
         pipeline.config);
   }
+}
+
+void rebuild_pipeline_cache() {
+  ZoneScoped;
+  const auto scene = scene_render_target_layout();
+  auto offscreen = scene;
+  offscreen.colorAttachmentCount = 1;
+  offscreen.sampleCount = 1;
+  detail::finalize_render_target_layout(offscreen);
+  g_pipelineLayoutKey = scene.key;
+  warm_pipelines(scene, offscreen);
+}
+
+void prepare_pipelines(const RenderTargetLayout& layout) {
+  // Once these are loaded as well, everything in the GPU cache that is of use has been used.
+  g_gpuCachePrunePending = !g_pipelineCacheBroken;
+  warm_pipelines(layout, layout);
 }
 
 void initialize_pipeline_cache() {
@@ -1201,7 +1211,9 @@ void initialize_pipeline_cache() {
   const size_t loadedCount = load_pipeline_cache();
   rebuild_pipeline_cache();
   if (!g_pipelineCacheBroken && loadedCount > 0) {
-    g_gpuCachePrunePending = true;
+    // With DLSS installed there is a second set of the scene's pipelines, which nothing has asked for yet: their
+    // entries are no stale ones.
+    g_gpuCachePrunePending = !webgpu::dlss::installed(webgpu::g_backendType, webgpu::g_adapterInfo.vendorID);
   }
 
   if (!g_pipelineCacheBroken) {

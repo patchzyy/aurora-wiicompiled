@@ -19,6 +19,11 @@ wgpu::ColorWriteMask clear_write_mask(bool clearColor, bool clearAlpha) {
   return writeMask;
 }
 
+// Targets that describe the surface the depth belongs to.
+bool is_cleared_with_depth(ColorAttachmentSemantic semantic) {
+  return semantic == ColorAttachmentSemantic::Normal || semantic == ColorAttachmentSemantic::Motion;
+}
+
 std::string shader_source(const PipelineConfig& config, const RenderTargetLayout& layout) {
   std::string source{R"""(
 struct VertexOutput {
@@ -46,7 +51,7 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
     values += "    out.color = vec4f(1.0);\n";
   }
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
-    if (config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) {
+    if (config.clearDepth && is_cleared_with_depth(layout.colorAttachments[i].semantic)) {
       outputs += fmt::format("    @location({0}) normal{0}: vec4f,\n", i);
       values += fmt::format("    out.normal{} = vec4f(0.0);\n", i);
     }
@@ -106,7 +111,7 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     colorTargets[i] = {
         .format = layout.colorAttachments[i].format,
-        .writeMask = config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal
+        .writeMask = config.clearDepth && is_cleared_with_depth(layout.colorAttachments[i].semantic)
                          ? wgpu::ColorWriteMask::All
                          : wgpu::ColorWriteMask::None,
     };

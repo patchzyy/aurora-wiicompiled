@@ -1,4 +1,5 @@
 #include "../gfx/hash.hpp"
+#include "../gfx/temporal.hpp"
 #include "../gfx/types.hpp"
 
 #include "../internal.hpp"
@@ -993,10 +994,82 @@ bool is_new_shader(gfx::ShaderRef hash) {
   return s_seenShaders.insert(hash).second;
 }
 
+// Functions of shaders with a motion target.
+std::string motion_functions(bool copiesPictures) {
+  return fmt::format(
+      R"""(
+@group(3) @binding(1) var<uniform> scene_jitter: vec4f;
+
+fn motion_row(at: u32) -> vec4f {{
+  return vec4f(bitcast<f32>(abuf[at]), bitcast<f32>(abuf[at + 1u]), bitcast<f32>(abuf[at + 2u]),
+               bitcast<f32>(abuf[at + 3u]));
+}}
+
+// Applies the gx::DrawPlacement at `at`. Only what lies between two of the guest's pixels is moved to an edge between
+// two of the target's.
+fn placed(pos: vec4f, at: u32) -> vec4f {{
+  let origins = motion_row(at);
+  let scale = vec2f(bitcast<f32>(abuf[at + 4u]), bitcast<f32>(abuf[at + 5u]));
+  let guest = origins.xy + (pos.xy * vec2f(0.5, -0.5) + 0.5) * ubuf.logical_viewport_size;
+  let between_pixels = abs(guest - round(guest)) < vec2f(0.01);
+  let pixel = select(guest * scale, ceil(guest * scale - {12}), between_pixels);
+  return vec4f(((pixel - origins.zw) / ubuf.render_viewport_size - 0.5) * vec2f(2.0, -2.0), pos.zw);
+}}
+
+// From where a surface is to where it was in the previous picture, in pixels.
+fn motion_vector(clip_before: vec3f, clip_now: vec3f) -> vec2f {{
+  // Nothing behind the previous camera was in its picture, and neither was what comes from beyond a partial view.
+  var before = select(vec2f(16.0, -16.0), clip_before.xy / max(clip_before.z, 1e-6), clip_before.z > 0.0);
+  if ((imm._pad & {0}u) != 0u && any(abs(before) > vec2f(1.0))) {{
+    before = vec2f(64.0, -64.0);
+  }}
+  let motion = (before - clip_now.xy / clip_now.z) * vec2f(0.5, -0.5) * ubuf.render_viewport_size;
+  // One value that is no number would spread through the whole picture. Told by its bits, as compilers take for granted
+  // that there is none.
+  let exponent = bitcast<vec2u>(motion) & vec2u(0x7f800000u);
+  if (exponent.x == 0x7f800000u || exponent.y == 0x7f800000u) {{
+    return vec2f(0.0);
+  }}
+  return clamp(motion, vec2f(-32000.0), vec2f(32000.0));
+}}
+{1}
+// The motion of a pixel, and in alpha how much of it replaces what is there.
+fn motion_output(color: vec4f, clip_before: vec3f, clip_now: vec3f, pixel: vec2f) -> vec4f {{
+  let mode = imm._pad >> {2}u;
+  let brightness = max(max(color.r, color.g), color.b) * select(1.0, color.a, (imm._pad & {3}u) != 0u);
+  switch (mode) {{
+    case {4}u: {{ return vec4f(motion_vector(clip_before, clip_now), 0.0, 1.0); }}
+    case {5}u: {{ return vec4f(motion_vector(clip_before, clip_now), 0.0, step(0.5, color.a)); }}
+    case {6}u: {{ return vec4f(motion_vector(clip_before, clip_now), 0.0, step(0.5, brightness)); }}
+    case {7}u: {{ return vec4f(0.0, 0.0, 0.0, 1.0); }}
+    case {13}u: {{ return vec4f(0.0, 0.0, 0.0, step(0.5, color.a)); }}
+    case {14}u: {{ return vec4f(0.0, 0.0, 0.0, step(0.5, brightness)); }}
+    case {8}u: {{ return copied_motion_at(pixel); }}
+    case {9}u: {{ return vec4f(1.0, 0.0, 0.0, 1.0); }}
+    case {10}u: {{ return vec4f(1.0, 0.0, 0.0, clamp(color.a, 0.0, 1.0)); }}
+    case {11}u: {{ return vec4f(1.0, 0.0, 0.0, clamp(brightness, 0.0, 1.0) * 0.5); }}
+    default: {{ return vec4f(0.0); }}
+  }}
+}}
+)""",
+      MotionPartialView,
+      copiesPictures ? "\n@group(3) @binding(0) var copied_motion: texture_2d<f32>;\n"
+                       "fn copied_motion_at(pixel: vec2f) -> vec4f {\n"
+                       "  return vec4f(textureLoad(copied_motion, vec2i(pixel), 0).xy, 0.0, 1.0);\n"
+                       "}\n"sv
+                     : "\nfn copied_motion_at(pixel: vec2f) -> vec4f {\n"
+                       "  return vec4f(0.0);\n"
+                       "}\n"sv,
+      MotionModeShift, MotionScaledByAlpha, underlying(MotionMode::Moved), underlying(MotionMode::MovedWhereOpaque),
+      underlying(MotionMode::MovedWhereBright), underlying(MotionMode::Still), underlying(MotionMode::Copied),
+      underlying(MotionMode::Covers), underlying(MotionMode::CoversBlended), underlying(MotionMode::CoversAdded),
+      gfx::temporal::PixelMiddle, underlying(MotionMode::StillWhereOpaque), underlying(MotionMode::StillWhereBright));
+}
+
 } // namespace
 
-std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment) noexcept {
+std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode, uint32_t normalAttachment,
+                                uint32_t motionAttachment) noexcept {
   ZoneScoped;
   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
   const auto info = build_shader_info(config);
@@ -1197,6 +1270,39 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         "\n    let offset_ndc = (offset_px * 2.0) / ubuf.render_viewport_size;"
         "\n    let clip_base = select(clip_a, clip_b, use_b);"
         "\n    out.pos = vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);";
+  }
+
+  if (motionAttachment != UINT32_MAX) {
+    // The vertex in this picture and in the previous one, as clip x, y and w. Lines and points are widened alike in
+    // both, so their middle tells the movement.
+    const std::string_view clip = config.lineMode == 0 ? "out.pos"sv : config.lineMode == 3 ? "clip"sv : "clip_base"sv;
+    const std::string_view matrix =
+        config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE ? "0u"sv : "u32(in_pnmtxidx) * 12u"sv;
+    vtxOutAttrs += fmt::format("\n    @location({}) motion_now: vec3f,\n    @location({}) motion_before: vec3f,",
+                               vtxOutIdx, vtxOutIdx + 1);
+    vtxOutIdx += 2;
+    // Only then does the picture's jitter shift the scene, as it is no movement.
+    vtxXfrAttrsPre += fmt::format(
+        "\n    out.motion_now = {0}.xyw;"
+        "\n    out.motion_before = out.motion_now;"
+        "\n    let motion_mode = imm._pad >> {1}u;"
+        "\n    if (motion_mode >= {2}u && motion_mode <= {3}u) {{"
+        "\n        let motion_rows = (imm._pad & {4}u) + {5};"
+        "\n        let motion_pos = vec4f({6}, 1.0);"
+        "\n        out.motion_before = vec3f(dot(motion_row(motion_rows), motion_pos),"
+        "\n                                dot(motion_row(motion_rows + 4u), motion_pos),"
+        "\n                                dot(motion_row(motion_rows + 8u), motion_pos));"
+        // The last picture shown may lie in between. Interpolated poses are blended evenly, and so is this, as long as
+        // it happens before the division by depth.
+        "\n        out.motion_before = mix(out.motion_before, out.motion_now, scene_jitter.z);"
+        "\n    }}"
+        "\n    if ((imm._pad & {7}u) != 0u) {{"
+        "\n        out.pos = vec4f(out.pos.xy + scene_jitter.xy / ubuf.render_viewport_size * out.pos.w, out.pos.zw);"
+        "\n    }} else if ((imm._pad & {8}u) != 0u) {{"
+        "\n        out.pos = placed(out.pos, imm._pad & {4}u);"
+        "\n    }}",
+        clip, MotionModeShift, underlying(MotionMode::Moved), underlying(MotionMode::MovedWhereBright), MotionRowsMask,
+        matrix, vtx_attr(config, GX_VA_POS), MotionJittered, MotionPlaced);
   }
 
   vtxXfrAttrsPre += fmt::format(
@@ -1896,6 +2002,22 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     fragmentReturn += "\n    return out;";
   }
 
+  if (motionAttachment != UINT32_MAX) {
+    uniformPre += motion_functions(info.usesZTexture);
+    fragmentOutput = fmt::format(
+        "\nstruct FragmentOutput {{\n"
+        "    @location(0) color: vec4f,\n"
+        "    @location({}) motion: vec4f,\n"
+        "}};\n",
+        motionAttachment);
+    fragmentOutputType = "FragmentOutput"sv;
+    fragmentReturn =
+        "\n    var out: FragmentOutput;"
+        "\n    out.color = prev;"
+        "\n    out.motion = motion_output(prev, in.motion_before, in.motion_now, in.pos.xy);"
+        "\n    return out;";
+  }
+
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     fragmentOutput =
         "\nstruct FragmentOutput {\n"
@@ -2333,17 +2455,21 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
                                 DstAlphaMode dstAlphaMode) noexcept {
   ZoneScoped;
   uint32_t normalAttachment = UINT32_MAX;
+  uint32_t motionAttachment = UINT32_MAX;
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Normal) {
       normalAttachment = i;
+    } else if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Motion) {
+      motionAttachment = i;
     }
   }
   // Use the complete configuration as the key, including collision-safe equality.
   std::string key(reinterpret_cast<const char*>(&config), sizeof(config));
   key.append(reinterpret_cast<const char*>(&normalAttachment), sizeof(normalAttachment));
   key.append(reinterpret_cast<const char*>(&dstAlphaMode), sizeof(dstAlphaMode));
+  key.append(reinterpret_cast<const char*>(&motionAttachment), sizeof(motionAttachment));
   const auto shared = shaderModules.get_or_create(key, [&] {
-    const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment);
+    const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment, motionAttachment);
     const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
     wgpu::ShaderSourceWGSL wgslDescriptor{};
     wgslDescriptor.code = shaderSource.c_str();

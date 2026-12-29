@@ -36,6 +36,8 @@ void shutdown_pipeline_cache();
 void begin_pipeline_frame();
 void end_pipeline_frame();
 void rebuild_pipeline_cache();
+// Compiles every known pipeline for `layout` in the background, ahead of a switch to it.
+void prepare_pipelines(const RenderTargetLayout& layout);
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
 PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);

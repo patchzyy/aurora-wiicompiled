@@ -1,8 +1,10 @@
 #pragma once
 
+#include "staged_bytes.hpp"
 #include "types.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <utility>
 #include <memory>
@@ -11,6 +13,7 @@
 namespace aurora::gfx::detail {
 
 struct FramePacket;
+struct StagingRegion;
 
 struct RecordedFrame {
   FramePacket* packet;
@@ -21,6 +24,17 @@ void begin_recording(FramePacket& packet, size_t frameSlot);
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
+
+// A region of the frame that was recorded last.
+class StagedRegion final : public StagedBytes {
+public:
+  explicit StagedRegion(StagingRegion& region) noexcept : m_region(region) {}
+  std::optional<uint32_t> reserve(size_t size, size_t alignment, size_t spare) override;
+  void write(size_t offset, const void* data, size_t size) noexcept override;
+
+private:
+  StagingRegion& m_region;
+};
 
 namespace testing {
 struct OffscreenCacheStats {
@@ -75,6 +89,30 @@ void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();
 bool has_normal_attachment() noexcept;
 RenderTargetLayout get_render_target_layout() noexcept;
+
+// While DLSS runs, a frame is drawn in two layers until its picture is needed (see temporal.hpp).
+enum class DrawLayer : uint8_t {
+  Scene,
+  // In front of the scene.
+  Overlay,
+  // Neither: ends the split, and the rest of the frame is drawn in order.
+  Unknown,
+};
+// Before each draw: directs it to its layer. `area` is what it can cover, in EFB pixels.
+void select_draw_layer(DrawLayer layer, bool perspective, const ClipRect& area) noexcept;
+// Before a copy from the EFB: selects the scene, or joins the layers if a 2D layer lies over `area`.
+void select_copy_layer(const ClipRect& area) noexcept;
+void join_layers() noexcept;
+// What the motion target of the current pass is for.
+enum class MotionTarget : uint8_t {
+  None,
+  Scene,
+  // How much the 2D layers cover.
+  Coverage,
+};
+MotionTarget motion_target() noexcept;
+// Level of detail to add for textures of the draws that go into the scene layer now.
+float scene_mip_bias() noexcept;
 namespace tex_palette_conv {
 struct ConvRequest;
 }
@@ -93,8 +131,6 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
 Range push_uniform(const uint8_t* data, size_t length);
 // Reserves contiguous uniform space, writable until the frame ends.
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
-// Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free.
-bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept;
 template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
@@ -112,6 +148,8 @@ template <typename T>
 Range push_storage(const T& data) {
   return push_storage(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
+// Reserves contiguous storage space, writable until the frame ends. Empty when the frame has none left.
+std::pair<std::span<uint8_t>, Range> map_storage(size_t length);
 
 template <typename DrawData>
 void push_draw_command(DrawData data);
@@ -129,6 +167,10 @@ struct ResolveOptions {
   bool clampTop = false;
   bool clampBottom = false;
   bool persistent = false;
+  // Gets the same copy, made from the picture as it was before the 2D layers.
+  TextureHandle withoutOverlay;
+  // Keep the motion of what is copied for when it is drawn back.
+  bool copyMotion = false;
 };
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
@@ -136,6 +178,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                        GXPixelFmt sourceFormat, const ResolveOptions& options = {});
 uint32_t align_uniform(uint32_t value);
 Vec2<uint32_t> get_render_target_size() noexcept;
+// Render target pixels per EFB pixel, for an EFB of `efbSize`.
+Vec2<float> get_efb_scale(Vec2<uint32_t> efbSize) noexcept;
 void set_viewport(const Viewport& viewport) noexcept;
 void set_scissor(const ClipRect& scissor) noexcept;
 void push_debug_group(std::string label);

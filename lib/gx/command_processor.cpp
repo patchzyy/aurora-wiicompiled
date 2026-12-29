@@ -3,6 +3,7 @@
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resources.hpp"
+#include "../gfx/temporal.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -141,9 +143,13 @@ struct DrawCache {
   bool hasFogRange = false;
   GXVtxFmt lastDrawFmt = GX_MAX_VTXFMT;
   // Frame interpolation state of the cached uniform block.
-  uint32_t interpUniformBase = UINT32_MAX;
+  uint32_t blendedDraw = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
+  // The block's draw consists of quads that belong to objects (see GXSetVertexOwner).
+  bool owned = false;
+  // DLSS: the rows that lead the block's vertices into the previous picture.
+  std::optional<u32> motionRows;
 };
 DrawCache sDrawCache;
 
@@ -181,8 +187,9 @@ void stage_array(AttrArray& array) noexcept {
     sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, array.cachedRange});
   }
 }
-// Uniform block of the draw being recorded for interpolation, in memory it can read back.
+// Uniform block of the draw being recorded for interpolation, in memory it can read back, and what of it blends.
 ByteBuffer sInterpolationUniform;
+BlendedFields sBlendedFields;
 
 struct PnMtxUsage {
   uint16_t mask = 0;
@@ -322,6 +329,108 @@ bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
   return false;
 }
 
+// How a draw joins with what is behind it.
+struct SurfaceKind {
+  bool opaque = false;
+  bool writesDepth = false;
+  bool blended = false;
+  bool added = false;
+  bool scaledByAlpha = false;
+};
+
+SurfaceKind surface_kind() noexcept {
+  const auto& state = g_gxState;
+  SurfaceKind kind{.writesDepth = state.depthCompare && state.depthUpdate};
+  switch (state.blendMode) {
+  case GX_BM_BLEND:
+    kind.opaque = state.blendFacSrc == GX_BL_ONE && state.blendFacDst == GX_BL_ZERO;
+    kind.blended = state.blendFacDst == GX_BL_INVSRCALPHA;
+    kind.added = state.blendFacDst == GX_BL_ONE;
+    kind.scaledByAlpha = state.blendFacSrc == GX_BL_SRCALPHA;
+    break;
+  case GX_BM_LOGIC:
+    kind.opaque = state.blendOp == GX_LO_COPY;
+    break;
+  case GX_BM_SUBTRACT:
+    break;
+  default:
+    kind.opaque = true;
+    break;
+  }
+  return kind;
+}
+
+// Whether the draw's view is only a part of the picture, as in split screen.
+bool is_partial_view() noexcept {
+  const auto& picture = gfx::temporal::state().scene.visible;
+  const auto& view = g_gxState.renderViewport;
+  return view.width + 1.f < static_cast<f32>(picture.x) || view.height + 1.f < static_cast<f32>(picture.y);
+}
+
+// DrawImmediateData::motion for the draw about to be recorded.
+u32 motion_word(const std::optional<u32>& rows) noexcept {
+  const auto target = gfx::motion_target();
+  if (target == gfx::MotionTarget::None) {
+    return 0;
+  }
+  u32 word = 0;
+  if (target == gfx::MotionTarget::Scene) {
+    if (g_gxState.projType == GX_PERSPECTIVE) {
+      word = MotionJittered;
+    } else {
+      const auto [memory, range] = gfx::map_storage(sizeof(DrawPlacement));
+      if (!memory.empty()) {
+        const auto placement = draw_placement();
+        std::memcpy(memory.data(), &placement, sizeof(placement));
+        word = MotionPlaced | static_cast<u32>(range.offset / sizeof(u32));
+      }
+    }
+  }
+  if (!g_gxState.colorUpdate) {
+    return word;
+  }
+  const auto kind = surface_kind();
+  auto mode = MotionMode::None;
+  word |= kind.scaledByAlpha ? MotionScaledByAlpha : 0;
+  if (target == gfx::MotionTarget::Coverage) {
+    mode = kind.opaque    ? MotionMode::Covers
+           : kind.blended ? MotionMode::CoversBlended
+           : kind.added   ? MotionMode::CoversAdded
+                          : MotionMode::None;
+  } else if (g_gxState.projType != GX_PERSPECTIVE) {
+    // A picture drawn back with its depth is one: the time trial ghost.
+    mode = g_gxState.zTextureOp != GX_ZT_DISABLE ? MotionMode::Copied : MotionMode::None;
+  } else if (rows) {
+    mode = kind.opaque || kind.writesDepth ? MotionMode::Moved
+           : kind.blended                  ? MotionMode::MovedWhereOpaque
+           : kind.added                    ? MotionMode::MovedWhereBright
+                                           : MotionMode::None;
+    word |= *rows | (is_partial_view() ? MotionPartialView : 0);
+  }
+  return word | static_cast<u32>(mode) << MotionModeShift;
+}
+
+// While DLSS runs: directs the draw about to be recorded to the scene or to the 2D layers over it, which the game tells
+// apart by the viewport's depth range.
+void select_layer() noexcept {
+  if (!gfx::temporal::active()) {
+    return;
+  }
+  constexpr f32 Tolerance = 0.001f;
+  const auto& viewport = g_gxState.logicalViewport;
+  const f32 start = gfx::temporal::scene_depth_start();
+  const auto layer = viewport.znear >= start - Tolerance  ? gfx::DrawLayer::Scene
+                     : viewport.zfar <= start + Tolerance ? gfx::DrawLayer::Overlay
+                                                          : gfx::DrawLayer::Unknown;
+  const auto left = static_cast<s32>(std::floor(viewport.left));
+  const auto top = static_cast<s32>(std::floor(viewport.top));
+  gfx::select_draw_layer(layer, g_gxState.projType == GX_PERSPECTIVE,
+                         {.x = left,
+                          .y = top,
+                          .width = static_cast<s32>(std::ceil(viewport.left + viewport.width)) - left,
+                          .height = static_cast<s32>(std::ceil(viewport.top + viewport.height)) - top});
+}
+
 u8 line_mode_for_prim(GXPrimitive prim) noexcept {
   switch (prim) {
   case GX_LINES:
@@ -405,6 +514,10 @@ ProcessResult process(const u8* data, u32 size) noexcept {
 #ifndef NDEBUG
         Log.debug("Unimplemented indexed XF load (opcode 0x{:02X}, dstAddr=%04x)", opcode, dstAddr);
 #endif
+      } else if (opcode == CP_CMD_LOAD_INDX_A && len == 12 && dstAddr % 12 == 0 && dstAddr / 12 < MaxPnMtx) {
+        g_gxState.pnMtxSources[dstAddr / 12] = {.address = g_gxState.pnMtxArrayObject != 0
+                                                               ? object_matrix(g_gxState.pnMtxArrayObject, srcArrayIdx)
+                                                               : reinterpret_cast<uintptr_t>(srcData)};
       }
       break;
     }
@@ -548,7 +661,7 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
 // `vertexData` is the command-stream copy of the vertices staged at `vertRange`; interpolation reads
 // it instead of the write-combined staging.
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData, gfx::Range vertRange,
-                         gfx::Range idxRange, u32 numIndices) noexcept {
+                         gfx::Range idxRange, u32 numIndices, u64 owner = 0) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
@@ -601,12 +714,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
-  const bool interpolate = frame_interpolation_active() && state.projType == GX_PERSPECTIVE;
+  // The 2D layers only matter to pictures in between.
+  const bool flat = state.projType != GX_PERSPECTIVE;
+  const bool interpolate = flat ? frame_interpolation_blends() : frame_interpolation_active();
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
   bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
   if (interpolate && uniformValid && cache.interpRecorded && !indexedMatrices &&
       cache.interpCurrentMatrix != state.currentPnMtx) {
+    uniformValid = false;
+  }
+  // The number that finds a draw's block in a picture in between finds its vertices as well.
+  if (owner != 0 || cache.owned) {
     uniformValid = false;
   }
   PnMtxUsage usage{};
@@ -619,11 +738,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
-    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
+    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, cache.config.shaderConfig,
+                                                             sInterpolationUniform, sBlendedFields)
                                              : build_uniform(cache.shaderInfo);
     state.dirty &= ~DirtyUniform;
-    cache.interpUniformBase = UINT32_MAX;
+    cache.blendedDraw = UINT32_MAX;
     cache.interpRecorded = false;
+    cache.owned = false;
+    cache.motionRows.reset();
     if (recordInterpolation) {
       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
@@ -634,30 +756,45 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
       const HashType drawShape = static_cast<HashType>(vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
-      const auto ranges = record_interpolation_draw(
-          make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
-                                           xxh3_hash(cache.pipelineRef, drawShape),
-                                           xxh3_hash(cache.bindGroups.textureBindGroup),
-                                           usage.topologySignature),
-          projection, usage.mask,
+      const auto kind = surface_kind();
+      cache.blendedDraw = record_interpolation_draw(
+          InterpolatedDraw{
+              .identity = make_interpolation_draw_identity(
+                  draw_geometry_signature(vertices, vtxCount, vtxStride), xxh3_hash(cache.pipelineRef, drawShape),
+                  xxh3_hash(cache.bindGroups.textureBindGroup), usage.topologySignature),
+              .projection = projection,
+              .usedPnMtxMask = usage.mask,
+              .vertices = vtxCount,
+              .solid = kind.opaque && kind.writesDepth,
+              .flat = flat,
+              .owned = owner != 0,
+              .textures = cache.bindGroups.textureBindGroupHandle,
+          },
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,
               .uniformSize = cache.uniformRange.size,
+              .stagedOffset = cache.uniformRange.offset,
               .projectionOffset = projectionOffset,
               .positionOffset = positionOffset,
               .normalOffset = normalOffset,
+              .fields = &sBlendedFields,
               .currentMatrix = std::min<size_t>(state.currentPnMtx, MaxPnMtx - 1),
               .indexedMatrices = indexedMatrices,
           });
-      if (ranges[0].size != 0) {
-        cache.interpUniformBase = ranges[0].offset;
-      }
       cache.interpRecorded = true;
       cache.interpCurrentMatrix = state.currentPnMtx;
+      if (owner != 0) {
+        cache.owned = true;
+        record_interpolation_quad(owner, {vertices, size_t{vtxCount} * vtxStride}, vertRange.offset);
+      }
+      if (!flat && gfx::motion_target() == gfx::MotionTarget::Scene) {
+        cache.motionRows = stage_motion_rows();
+      }
     }
   } else if (interpolate && cache.interpRecorded && vertices != nullptr) {
-    extend_interpolation_draw(usage.mask);
+    extend_interpolation_draw(usage.mask, vtxCount);
   }
+  immediates.motion = motion_word(cache.motionRows);
   if (cache.config.shaderConfig.fogRangeEnabled) {
     const auto key = fog_range_lut_key();
     if (!cache.hasFogRange || cache.fogRangeKey != key) {
@@ -685,7 +822,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       .vertRange = vertRange,
       .idxRange = idxRange,
       .uniformRange = cache.uniformRange,
-      .interpUniformBase = cache.interpUniformBase,
+      .blendedDraw = cache.blendedDraw,
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,
@@ -695,7 +832,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 }
 
 static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData,
-                                 gfx::Range vertRange) noexcept {
+                                 gfx::Range vertRange, u64 owner) noexcept {
   ZoneScoped;
   u32 numIndices = 0;
   gfx::Range idxRange;
@@ -708,7 +845,18 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
     idxRange.size = static_cast<u32>(indices.size_bytes());
   }
 
-  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
+  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices, owner);
+}
+
+// Whether interpolation can move the corners of a quad: they are complete in the vertices.
+static bool has_own_corners(GXVtxFmt fmt) noexcept {
+  const auto& position = g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+  for (int i = GX_VA_PNMTXIDX; i < GX_VA_POS; ++i) {
+    if (g_gxState.vtxDesc[i] != GX_NONE) {
+      return false;
+    }
+  }
+  return g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT && position.type == GX_F32 && position.cnt == GX_POS_XYZ;
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -726,6 +874,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       return;
     }
 
+  const u64 owner = std::exchange(g_gxState.vertexOwner, 0);
   const u16 usableCount = usable_vertex_count(prim, vtxCount);
   const bool culledAll =
       g_gxState.cullMode == GX_CULL_ALL && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
@@ -742,8 +891,12 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
+  const bool owned =
+      owner != 0 && prim == GX_QUADS && vtxCount == 4 && frame_interpolation_blends() && has_own_corners(fmt);
+  // First of all: it changes the target and the pass, and so what this draw can be merged with.
+  select_layer();
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
-                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+                          owned == sDrawCache.owned && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
@@ -803,14 +956,16 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     }
     lastDraw->vtxCount += vtxCount;
     lastDraw->indexCount += numIndices;
-    if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
-      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask);
+    if (owned) {
+      record_interpolation_quad(owner, vertexData, vertRange.offset);
+    } else if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
+      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask, vtxCount);
     }
     gfx::detail::increment_merged_draw_count();
     return;
   }
 
-  handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
+  handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange, owned ? owner : 0);
 }
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
@@ -860,6 +1015,15 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.xfRegValid.reset(reg);
     }
     g_gxState.dirty |= DirtyUniform;
+  } else if (subCmd == GX_AURORA_MTX_SOURCE) {
+    const u8 slot = reader.read<u8>();
+    const u64 address = reader.read<u64>();
+    CHECK(slot < MaxPnMtx, "invalid position matrix slot {}", slot);
+    g_gxState.pnMtxSources[slot] = {.address = address};
+  } else if (subCmd == GX_AURORA_MTX_ARRAY_OBJECT) {
+    g_gxState.pnMtxArrayObject = reader.read<u64>();
+  } else if (subCmd == GX_AURORA_VERTEX_OWNER) {
+    g_gxState.vertexOwner = reader.read<u64>();
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
     const u32 attrIdx = subCmd - GX_AURORA_LOAD_ARRAYBASE + GX_VA_POS;
     const u64 arrayAddr = reader.read<u64>();
@@ -1046,6 +1210,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
+    select_layer();
     if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);
@@ -1079,6 +1244,7 @@ std::span<const u16> static_indices() noexcept { return index_patterns().indices
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
+  sDrawCache.owned = false;
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
 }

@@ -11,8 +11,8 @@ struct DrawData {
   gfx::Range vertRange;
   gfx::Range idxRange;
   gfx::Range uniformRange;
-  // First interpolated copy of the uniform block; slot k follows at k aligned block sizes.
-  uint32_t interpUniformBase = UINT32_MAX;
+  // Its number among the draws recorded for frame interpolation (see g_blendedBlocks), or UINT32_MAX.
+  uint32_t blendedDraw = UINT32_MAX;
   DrawImmediateData immediateData;
   uint32_t vtxCount;
   uint32_t indexCount;
@@ -44,6 +44,10 @@ struct PipelineOptions {
   bool alphaUpdate = false;
   bool depthUpdate = false;
 };
+
+// A picture shown between two rendered ones was encoded before the current one: draws that have no copy for it, and so
+// are already where they end up, do not move any more. Render worker only.
+extern bool g_drawsWithoutCopiesAreStill;
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout);
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass);
