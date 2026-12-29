@@ -203,6 +203,15 @@ TEST_F(PartsAroundTest, WhatSpinsAloneOnlyTellsWhereItWent) {
   expect_place(m_parts.motion_at(0, trail, nullptr), trail, {0.0, -100.0, -510.0});
 }
 
+TEST_F(PartsAroundTest, SamePartSeenThroughTwoCameras) {
+  const Place center{0.f, 0.f, -500.f};
+  const Place tip{10.f, 0.f, -500.f};
+  const auto camera = turned(90.0, {0.0, 0.0, -500.0}, 'z');
+  add(camera, center, 1.f);
+  expect_place(m_parts.motion_at(0, tip, nullptr), tip, {10.0, 0.0, -500.0});
+  expect_place(m_parts.motion_at(0, tip, &camera), tip, moved(camera, tip));
+}
+
 TEST_F(PartsAroundTest, EveryKartHasItsOwnParts) {
   // Side by side, one faster than the other.
   Affine slow;

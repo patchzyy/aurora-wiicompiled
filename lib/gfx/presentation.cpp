@@ -475,6 +475,7 @@ void note_picture(bool tooMuch) noexcept {
 
 // The last pictures given to the graphics card. Render worker, except for when it was done with them.
 struct SubmittedPicture {
+  uint32_t number = 0;
   PictureSubmission submission;
   // The last time somebody asked and it was not done.
   uint64_t waitingNanos = 0;
@@ -484,6 +485,8 @@ struct SubmittedPicture {
   std::atomic_uint64_t sceneDoneNanos = 0;
   std::atomic_bool sceneExact = false;
 };
+// callbacks can outlive a slot. check its number under the same lock as reuse.
+std::mutex g_completionMutex;
 constexpr uint32_t SubmittedPictures = 16;
 std::array<SubmittedPicture, SubmittedPictures> g_submitted{};
 uint32_t g_submittedCount = 0;
@@ -783,12 +786,18 @@ bool is_graphics_card_busy() noexcept {
 }
 
 uint32_t note_scene_submitted() noexcept {
-  g_submitted[g_submittedCount % SubmittedPictures].sceneDoneNanos.store(0, std::memory_order_release);
+  if (g_submittedCount - g_finishedCount >= SubmittedPictures) ++g_finishedCount;
+  std::lock_guard lock{g_completionMutex};
+  auto& picture = g_submitted[g_submittedCount % SubmittedPictures];
+  picture.number = g_submittedCount;
+  picture.sceneDoneNanos.store(0, std::memory_order_release);
   return g_submittedCount;
 }
 
 void note_scene_done(uint32_t number) noexcept {
+  std::lock_guard lock{g_completionMutex};
   auto& picture = g_submitted[number % SubmittedPictures];
+  if (picture.number != number) return;
   picture.sceneExact.store(!render_worker::is_worker_thread(), std::memory_order_relaxed);
   picture.sceneDoneNanos.store(now_nanos(), std::memory_order_release);
 }
@@ -805,6 +814,8 @@ uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept {
     ++g_finishedCount;
   }
   auto& picture = g_submitted[g_submittedCount % SubmittedPictures];
+  std::lock_guard lock{g_completionMutex};
+  picture.number = g_submittedCount;
   picture.submission = submission;
   picture.waitingNanos = 0;
   picture.doneNanos.store(0, std::memory_order_release);
@@ -812,11 +823,14 @@ uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept {
 }
 
 void note_picture_done(uint32_t number) noexcept {
-  g_submitted[number % SubmittedPictures].doneNanos.store(now_nanos(), std::memory_order_release);
+  std::lock_guard lock{g_completionMutex};
+  auto& picture = g_submitted[number % SubmittedPictures];
+  if (picture.number == number) picture.doneNanos.store(now_nanos(), std::memory_order_release);
 }
 
 void note_image(uint32_t number, uint64_t showNanos) noexcept {
   collect_seen_images();
+  std::lock_guard lock{g_completionMutex};
   auto& image = g_images[number % WindowImages];
   image.showNanos = showNanos;
   image.seenNanos.store(WindowImage::NotYet, std::memory_order_relaxed);
@@ -825,6 +839,7 @@ void note_image(uint32_t number, uint64_t showNanos) noexcept {
 }
 
 void note_image_seen(uint32_t number, uint64_t seenNanos) noexcept {
+  std::lock_guard lock{g_completionMutex};
   auto& image = g_images[number % WindowImages];
   if (image.number.load(std::memory_order_acquire) == number) {
     image.seenNanos.store(seenNanos, std::memory_order_release);
@@ -1021,7 +1036,10 @@ uint32_t aurora_get_interpolated_picture_rate() {
     return 0;
   }
   const uint64_t refresh = shows_at_once() ? 0 : aurora::window::refresh_period_nanos();
-  const uint64_t shown = std::max(wanted_spacing(step_nanos()), refresh) * stride;
+  const uint64_t step = step_nanos();
+  const uint64_t shown = std::max(std::max(wanted_spacing(step), refresh) * stride,
+                                  step / (aurora::gfx::PictureClock::MostPictures - 1));
+  if (shown == 0) return 0;
   return static_cast<uint32_t>((Second + shown / 2) / shown);
 }
 

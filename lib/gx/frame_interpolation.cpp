@@ -269,7 +269,7 @@ struct RecordedBlocks {
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
-// The first draw since the guest last copied what it had drawn.
+// first unprotected draw still in the framebuffer.
 size_t s_firstSinceCopy = 0;
 bool s_needsNativePose = false;
 std::atomic_bool s_paneHandover{false};
@@ -3124,11 +3124,11 @@ void enable_pane_handover(bool enabled) noexcept {
   s_paneHandover.store(enabled, std::memory_order_relaxed);
 }
 
-void note_interpolation_copy(bool kept, bool depth) noexcept {
+void note_interpolation_copy(bool kept, bool depth, bool cleared) noexcept {
   s_needsNativePose |= depth;
   for (size_t i = s_firstSinceCopy; kept && i < s_currentFrameTransforms.size(); ++i) {
     s_currentFrameTransforms[i].kept = true;
   }
-  s_firstSinceCopy = s_currentFrameTransforms.size();
+  if (kept || cleared) s_firstSinceCopy = s_currentFrameTransforms.size();
 }
 } // namespace aurora::gx

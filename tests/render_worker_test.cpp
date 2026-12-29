@@ -25,6 +25,14 @@ protected:
   void TearDown() override { aurora::gfx::render_worker::shutdown(); }
 };
 
+TEST(RenderWorkerQueue, ExpiredDeadlineLeavesWorkQueued) {
+  BoundedQueue queue{1};
+  ASSERT_TRUE(queue.push(QueueItem{.type = ItemType::BeginFrame}));
+  EXPECT_FALSE(queue.pop_ahead(std::chrono::steady_clock::now() - 1ms));
+  bool closed = false;
+  EXPECT_TRUE(queue.pop_for(0ms, closed));
+}
+
 TEST(RenderWorkerQueue, PreservesOrdering) {
   BoundedQueue queue{4};
   ASSERT_TRUE(queue.push(QueueItem{.type = ItemType::BeginFrame, .frameId = 1}));

@@ -85,9 +85,7 @@ void BlendedFields::add_texture_matrix(const TextureMatrix& matrix) noexcept {
   const auto known = std::ranges::find(used, matrix.offset, &TextureMatrix::offset);
   if (known != used.end()) {
     known->coordinates |= matrix.coordinates;
-    for (size_t i = 0; i < matrix.period.size(); ++i) {
-      known->period[i] = std::max(known->period[i], matrix.period[i]);
-    }
+    known->period = common_period(known->period, matrix.period);
     return;
   }
   AURORA_ASSERT(textureMatricesUsed < MaxTextureMatrices, "Too many texture matrices: {}", textureMatricesUsed);

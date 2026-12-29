@@ -159,7 +159,7 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
 uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 std::vector<bool> g_testKeptCopies;
-void note_interpolation_copy(bool kept, bool) noexcept { g_testKeptCopies.push_back(kept); }
+void note_interpolation_copy(bool kept, bool, bool) noexcept { g_testKeptCopies.push_back(kept); }
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
 }

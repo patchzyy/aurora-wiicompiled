@@ -34,8 +34,13 @@ public:
       m_missed = 0;
       m_least = Unknown;
       m_later = 0;
+      m_fractional = false;
+    } else if (periodNanos != 0 && showNanos > m_lastShow) {
+      const auto phase = (showNanos - m_lastShow) % periodNanos;
+      m_fractional |= std::min(phase, periodNanos - phase) > periodNanos / 20;
     }
     const auto half = static_cast<int64_t>(periodNanos / 2);
+    m_lastShow = showNanos;
     ++m_count;
     if (seenNanos == 0) {
       ++m_missed;
@@ -88,7 +93,8 @@ private:
       m_uneven = 0;
       return Advice::None;
     }
-    const uint32_t odd = m_missed + std::min(m_later, seen - m_later);
+    // a fractional refresh cadence can wait anywhere up to one extra refresh.
+    const uint32_t odd = m_missed + (m_fractional ? 0u : std::min(m_later, seen - m_later));
     if (odd * 100 > m_count * MostOddPercent) {
       m_leftOut = false;
       if (++m_uneven < UnevenWindows || nowNanos < m_notBefore) {
@@ -129,6 +135,8 @@ private:
 
   // The current half second: since when, its pictures, those that were never seen, how soon after its moment one was
   // seen at best, and how many were seen a time of the display later than that.
+  uint64_t m_lastShow = 0;
+  bool m_fractional = false;
   uint64_t m_from = 0;
   uint32_t m_count = 0;
   uint32_t m_missed = 0;

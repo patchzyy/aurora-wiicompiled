@@ -31,6 +31,12 @@ struct BlendedFields {
 
     bool operator==(const TextureMatrix&) const = default;
   };
+  static constexpr std::array<uint8_t, 2> common_period(std::array<uint8_t, 2> a, std::array<uint8_t, 2> b) {
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i] != 0 && (b[i] == 0 || b[i] > a[i])) a[i] = b[i];
+    }
+    return a;
+  }
   static constexpr size_t MaxFloats = 3;
   static constexpr size_t MaxTextureMatrices = MaxTexMtx + MaxTexCoord;
 

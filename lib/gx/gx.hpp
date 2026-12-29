@@ -308,7 +308,8 @@ inline bool operator!=(const AttrArray& lhs, const AttrArray& rhs) { return !(lh
 // Names matrix number `index` of an object. Told from an address in memory by the first bit.
 constexpr uint64_t ObjectMatrix = 1ull << 63;
 constexpr uint64_t object_matrix(uint64_t object, uint32_t index) noexcept {
-  return ObjectMatrix | object << 16 | (index & 0xffff);
+  if (object >= (ObjectMatrix >> 16) || index > 0xffff) return 0;
+  return ObjectMatrix | object << 16 | index;
 }
 
 struct GXState {

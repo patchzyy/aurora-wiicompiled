@@ -17,7 +17,7 @@ BoundedQueue g_queue{QueueCapacity};
 thread::Thread g_thread;
 std::atomic_bool g_running = false;
 std::atomic_size_t g_pendingItems = 0;
-std::thread::id g_workerThreadId;
+thread_local bool g_isWorkerThread = false;
 std::atomic<ProducerWaitCallback> g_producerWaitCallback = nullptr;
 std::atomic<BetweenWorkCallback> g_betweenWorkCallback = nullptr;
 
@@ -43,7 +43,7 @@ void run(QueueItem& item) {
 }
 
 void worker_main(std::stop_token token) {
-  g_workerThreadId = std::this_thread::get_id();
+  g_isWorkerThread = true;
 
   while (true) {
     bool closed = false;
@@ -63,7 +63,7 @@ void worker_main(std::stop_token token) {
     }
   }
 
-  g_workerThreadId = {};
+  g_isWorkerThread = false;
 }
 
 void enqueue(QueueItem item) {
@@ -128,7 +128,7 @@ std::optional<QueueItem> BoundedQueue::pop_ahead(std::chrono::steady_clock::time
   std::unique_lock lock{m_mutex};
   thread::wait_for(m_notEmpty, lock, deadline - Oversleep - std::chrono::steady_clock::now(),
                    [&] { return m_closed || m_size != 0; });
-  if (m_size == 0) {
+  if (m_size == 0 || std::chrono::steady_clock::now() >= deadline) {
     return std::nullopt;
   }
   const auto type = m_items[m_head].type;
@@ -326,7 +326,7 @@ bool synchronize_for(std::chrono::microseconds timeout) {
   return thread::wait_for(sync->cv, lock, timeout, [&] { return sync->complete; });
 }
 
-bool is_worker_thread() noexcept { return g_workerThreadId == std::this_thread::get_id(); }
+bool is_worker_thread() noexcept { return g_isWorkerThread; }
 
 void set_between_work_callback(BetweenWorkCallback callback) noexcept {
   g_betweenWorkCallback.store(callback, std::memory_order_release);

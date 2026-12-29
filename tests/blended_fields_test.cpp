@@ -305,6 +305,27 @@ TEST_F(BlendedFieldsTest, PointsToTheRightNumbers) {
   EXPECT_EQ(at<Vec4<float>>(fields.lights + 7 * sizeof(Light)), g_gxState.lights[7].pos);
 }
 
+TEST_F(BlendedFieldsTest, ClampedConsumerPreventsTileAdjustment) {
+  auto config = surface();
+  config.tevStages[1].texCoordId = GX_TEXCOORD0;
+  g_gxState.loadedTextures[GX_TEXMAP2].mode0 = GX_REPEAT | (GX_REPEAT << 2);
+  g_gxState.loadedTextures[GX_TEXMAP0].mode0 = GX_CLAMP | (GX_MIRROR << 2);
+  describe(config);
+  ASSERT_GT(fields.textureMatricesUsed, 0);
+  EXPECT_EQ(fields.textureMatrices[0].period, (std::array<uint8_t, 2>{0, 2}));
+  fields.add_texture_matrix({.offset = fields.textureMatrices[0].offset, .period = {1, 0}});
+  EXPECT_EQ(fields.textureMatrices[0].period, (std::array<uint8_t, 2>{0, 0}));
+}
+
+TEST_F(BlendedFieldsTest, ProjectiveCoordinatesDoNotRepeatBeforeDivision) {
+  auto config = surface();
+  config.tcgs[0].type = GX_TG_MTX3x4;
+  g_gxState.loadedTextures[GX_TEXMAP2].mode0 = GX_REPEAT | (GX_REPEAT << 2);
+  describe(config);
+  ASSERT_GT(fields.textureMatricesUsed, 0);
+  EXPECT_EQ(fields.textureMatrices[0].period, (std::array<uint8_t, 2>{0, 0}));
+}
+
 TEST_F(BlendedFieldsTest, OnlyTheEndOfTheWayRepeats) {
   // A texture matrix before another one, and one on its own.
   auto config = surface();

@@ -62,6 +62,7 @@ private:
     // How much larger than usual it is drawn: a kart may have grown.
     float scale = 1.f;
     // What the parts around it decided, once it was asked for.
+    Affine camera{};
     std::optional<Affine> decided;
   };
   [[nodiscard]] Affine decide(const Part& part, const Affine& camera);

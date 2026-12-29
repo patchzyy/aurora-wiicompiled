@@ -207,10 +207,11 @@ std::optional<Affine> PartsAround::motion_at(uint64_t viewport, const Place& pla
   if (nearest == nullptr) {
     return std::nullopt;
   }
-  if (!nearest->decided) {
-    // Where nothing tells how the camera moved, as in the menus, it stands still.
-    constexpr Affine Still{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}}};
-    nearest->decided = decide(*nearest, camera != nullptr ? *camera : Still);
+  constexpr Affine Still{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}}};
+  const auto& view = camera != nullptr ? *camera : Still;
+  if (!nearest->decided || nearest->camera.rows != view.rows) {
+    nearest->camera = view;
+    nearest->decided = decide(*nearest, view);
   }
   return nearest->decided;
 }

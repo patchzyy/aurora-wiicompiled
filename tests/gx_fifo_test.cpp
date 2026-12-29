@@ -28,6 +28,7 @@ extern std::vector<bool> g_testKeptCopies;
 
 namespace aurora::gfx {
 extern uint32_t g_testDrawCount;
+namespace testing { extern bool mergeDraws; }
 extern std::atomic<uint32_t> g_testProcessedDrawCount;
 namespace testing {
 extern std::atomic<uint32_t> beginOffscreenCount;
@@ -2592,6 +2593,34 @@ protected:
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
   }
 };
+
+TEST_F(GXInterpolationTest, MatrixNamesDoNotTruncate) {
+  using aurora::gx::object_matrix;
+  EXPECT_NE(object_matrix(0x7fffffffffffULL, 65535), 0u);
+  EXPECT_EQ(object_matrix(0x800000000001ULL, 0), 0u);
+  EXPECT_EQ(object_matrix(1, 65536), 0u);
+}
+
+TEST_F(GXInterpolationTest, IdenticalMatricesMergeOnlyForTheSameSource) {
+  scene();
+  aurora::Mat3x4<float> a{}, b{};
+  const auto draw = [&](const void* source) {
+    GXLoadPosMtxImm(&a, GX_PNMTX0);
+    if (source) GXSetPosMtxSource(GX_PNMTX0, source);
+    quad();
+    decode_fifo(capture_fifo());
+  };
+  draw(&a);
+  const auto initial = aurora::gfx::g_testDrawCount;
+  aurora::gfx::testing::mergeDraws = true;
+  draw(&a);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial);
+  draw(&b);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial + 1);
+  draw(nullptr);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial + 2);
+  aurora::gfx::testing::mergeDraws = false;
+}
 
 TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
   aurora::Mat3x4<float> mtx{};

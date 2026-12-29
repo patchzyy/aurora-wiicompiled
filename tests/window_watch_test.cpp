@@ -13,7 +13,17 @@ constexpr uint64_t Second = 1'000'000'000;
 constexpr uint64_t Millisecond = 1'000'000;
 constexpr uint64_t Period = Second / 120;
 
-// A display with 120 times a second, which shows each picture some time after it should be seen, or never.
+TEST(WindowCadence, FractionalRefreshDoesNotTriggerRepeatedCorrections) {
+  WindowWatch watch;
+  unsigned corrections = 0;
+  for (uint64_t i = 1; i < 900; ++i) {
+    const auto show = i * Period * 4 / 3;
+    const auto seen = ((show + Period - 1) / Period) * Period;
+    corrections += watch.note(show, seen, Period, show + 25 * Millisecond) != Advice::None;
+  }
+  EXPECT_LE(corrections, 1u);
+}
+
 class Window {
 public:
   // For so long. `after` says how long after its moment picture `number` is seen, in milliseconds, or -1 for never.

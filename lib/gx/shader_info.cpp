@@ -432,14 +432,16 @@ static void describe_texture_matrices(const ShaderInfo& info, const ShaderConfig
   // The wrap modes are numbered like the tiles after which a picture repeats: 0 clamped, 1 repeated, 2 mirrored.
   static_assert(GX_CLAMP == 0 && GX_REPEAT == 1 && GX_MIRROR == 2);
   std::array<std::array<uint8_t, 2>, MaxTexCoord> periods{};
-  const auto shows = [&periods](GXTexCoordID coordinate, GXTexMapID map) {
+  std::array<bool, MaxTexCoord> used{};
+  const auto shows = [&periods, &used](GXTexCoordID coordinate, GXTexMapID map) {
     if (coordinate >= MaxTexCoord || map >= MaxTextures) {
       return;
     }
     const auto& texture = g_gxState.loadedTextures[map];
     auto& period = periods[coordinate];
-    period[0] = std::max(period[0], static_cast<uint8_t>(texture.wrap_s()));
-    period[1] = std::max(period[1], static_cast<uint8_t>(texture.wrap_t()));
+    const std::array<uint8_t, 2> wrap{static_cast<uint8_t>(texture.wrap_s()), static_cast<uint8_t>(texture.wrap_t())};
+    period = used[coordinate] ? BlendedFields::common_period(period, wrap) : wrap;
+    used[coordinate] = true;
   };
   for (u32 i = 0; i < config.tevStageCount; ++i) {
     shows(config.tevStages[i].texCoordId, config.tevStages[i].texMapId);
@@ -457,6 +459,8 @@ static void describe_texture_matrices(const ShaderInfo& info, const ShaderConfig
     }
     const bool coordinates = tcg.src >= GX_TG_TEX0 && tcg.src <= GX_TG_TEXCOORD6;
     const bool moved = tcg.postMtx != GX_PTIDENTITY;
+    // a whole tile before division by q need not be a whole tile afterwards.
+    if (tcg.type == GX_TG_MTX3x4) periods[i] = {};
     if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
       chosenByVertices = true;
     } else if (tcg.mtx != GX_IDENTITY && tcg.mtx / 3 >= MaxPnMtx) {

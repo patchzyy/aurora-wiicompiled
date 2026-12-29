@@ -131,10 +131,8 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
 // are at `stagedOffset` in the frame's staging. `owner` is the object that they were calculated for.
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
-// The guest has copied what was drawn since its last copy. Does it keep that picture, as an icon that it makes once,
-// these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
-// them.
-void note_interpolation_copy(bool kept, bool depth = false) noexcept;
+// retained copies need the original pose of every draw still in the framebuffer.
+void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false) noexcept;
 void enable_pane_handover(bool enabled) noexcept;
 void require_native_pose() noexcept;
 

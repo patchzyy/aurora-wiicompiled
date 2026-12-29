@@ -245,7 +245,7 @@ void GXSetProjectionFull(const void* mtx);
 void GXSetPosMtxSource(u32 id, const void* source);
 
 /**
- * The same with certainty: the matrix is number `index` of an object, which keeps this name for as long as it exists.
+ * object uses 47 bits and index uses 16. larger values leave the source unknown.
  */
 void GXSetPosMtxObject(u32 id, u64 object, u32 index);
 

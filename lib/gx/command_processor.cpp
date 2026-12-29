@@ -144,6 +144,15 @@ struct DrawCache {
   uint32_t blendedDraw = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
+  std::array<uint64_t, MaxPnMtx> matrixSources{};
+
+  bool same_sources() const noexcept {
+    if (!interpRecorded || !frame_interpolation_active()) return true;
+    for (size_t i = 0; i < MaxPnMtx; ++i) {
+      if (matrixSources[i] != g_gxState.pnMtxSources[i].address) return false;
+    }
+    return true;
+  }
   // The block's draw consists of quads that belong to objects (see GXSetVertexOwner).
   bool owned = false;
 };
@@ -628,7 +637,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
   const bool interpolate = frame_interpolation_active();
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
-  bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+  bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0 && cache.same_sources();
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
   if (interpolate && uniformValid && cache.interpRecorded && !indexedMatrices &&
       cache.interpCurrentMatrix != state.currentPnMtx) {
@@ -690,6 +699,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .indexedMatrices = indexedMatrices,
           });
       cache.interpRecorded = true;
+      for (size_t i = 0; i < MaxPnMtx; ++i) cache.matrixSources[i] = state.pnMtxSources[i].address;
       cache.interpCurrentMatrix = state.currentPnMtx;
       if (owner != 0) {
         cache.owned = true;
@@ -797,7 +807,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 
   const bool owned =
       owner != 0 && prim == GX_QUADS && vtxCount == 4 && frame_interpolation_active() && has_own_corners(fmt);
-  const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+  const bool cleanState = g_gxState.dirty == 0 && sDrawCache.same_sources() &&
+                          fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           owned == sDrawCache.owned && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&

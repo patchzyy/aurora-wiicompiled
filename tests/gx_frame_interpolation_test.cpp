@@ -360,6 +360,14 @@ TEST_F(FrameInterpolationTest, PicturesThatTheGameKeepsShowTheFrame) {
   EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 66.f, 1e-3f);
 }
 
+TEST_F(FrameInterpolationTest, RetainedCopyIncludesEarlierUnclearedDraws) {
+  const auto draw = [](float x) { return Draw{.slots = {translation(x, 0.f, -500.f)}, .copied = false}; };
+  const Draw last{.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}, .copied = true};
+  run_frame({draw(0.f), last});
+  run_frame({draw(10.f), last}, {0.3f, 0.7f});
+  EXPECT_EQ(staged_position(block(0, 1, 2)).m0.w(), 10.f);
+}
+
 TEST_F(FrameInterpolationTest, WhatDoesNotMoveNeedsNoCopy) {
   const Draw still{.slots = {translation(5.f, 6.f, -500.f)}};
   run_frame({still, {.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}}});
