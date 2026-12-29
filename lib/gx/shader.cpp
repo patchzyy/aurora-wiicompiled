@@ -1496,7 +1496,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         "\n    // Indirect stage {0}"
         "\n    let ind{0}_sample_fixed = {2} >> vec2u({3}u, {4}u);"
         "\n    var t_IndTexCoord{0} = round(255.0 * textureSampleBias(tex{1}, tex{1}_samp, "
-        "vec2f(ind{0}_sample_fixed) / (ubuf.tex{1}_size_bias.xy * 128.0), ubuf.tex{1}_size_bias.z).abg);",
+        "gx_fixed_uv(ind{0}_sample_fixed, ubuf.tex{1}_size_bias.xy), ubuf.tex{1}_size_bias.z).abg);",
         i, texMapId, fixedUv, ind_scale_shift(indStage.scaleS), ind_scale_shift(indStage.scaleT));
   }
 
@@ -1654,7 +1654,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       fragmentFnPre += "\n    t_TexCoord = (t_TexCoord << vec2u(8u)) >> vec2u(8u);";
 
       if (needsTextureSample && hasBaseTexture) {
-        fragmentFnPre += fmt::format("\n    var ind{0}_uv = vec2f(t_TexCoord) / (ubuf.tex{1}_size_bias.xy * 128.0);",
+        fragmentFnPre += fmt::format("\n    var ind{0}_uv = gx_fixed_uv(t_TexCoord, ubuf.tex{1}_size_bias.xy);",
                                      i, underlying(stage.texMapId));
         uvIn = fmt::format("ind{0}_uv", i);
       }

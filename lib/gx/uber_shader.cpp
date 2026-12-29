@@ -1101,7 +1101,7 @@ constexpr std::string_view UberFragmentMain = R"""(
         let fixed_uv = texcoord_fixed(in, field(desc, 0u, 3u), flag(desc, 3u), coord_scales) >>
                        vec2u(field(desc, 15u, 4u), field(desc, 19u, 4u));
         let size_bias = uniform_vec4(field(desc, 7u, 8u));
-        let uv = vec2f(fixed_uv) / (size_bias.xy * 128.0);
+        let uv = gx_fixed_uv(fixed_uv, size_bias.xy);
         let value = round(255.0 * sample_texture(field(desc, 4u, 3u), uv, size_bias.z).abg);
         switch (i) {
           case 0u { ind0 = value; }
@@ -1149,7 +1149,7 @@ constexpr std::string_view UberFragmentMain = R"""(
       let size_bias = uniform_vec4(field(tex, 7u, 8u));
       var uv: vec2f;
       if (uses_coord) {
-        uv = vec2f(tev_coord) / (size_bias.xy * 128.0);
+        uv = gx_fixed_uv(tev_coord, size_bias.xy);
       } else {
         uv = texcoord_uv(in, field(tex, 0u, 3u), flag(tex, 3u));
       }

@@ -403,6 +403,11 @@ fn expand_line(clip_a: vec4f, clip_b: vec4f, render_size: vec2f, logical_size: v
   return vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);
 }
 
+// sample inside the 1/128 texel interval so normalization cannot round an edge into the previous texel
+fn gx_fixed_uv(coord: vec2i, size: vec2f) -> vec2f {
+  return (vec2f(coord) + 0.5) / (size * 128.0);
+}
+
 // rounding a vertex on the near plane can put z one float above w when z is reversed
 fn snap_near_plane(pos: vec4f) -> vec4f {
   var snapped = pos;
