@@ -93,7 +93,11 @@ static std::vector<std::thread> g_pipelineThreads;
 static std::atomic_bool g_pipelineThreadEnd = false;
 static std::condition_variable g_pipelineQueueCv;
 static std::condition_variable g_pipelineReadyCv;
-static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
+struct PipelineEntry {
+  CompiledPipeline pipeline;
+  uint32_t persistedFrame = UINT32_MAX;
+};
+static absl::flat_hash_map<PipelineRef, PipelineEntry> g_pipelines;
 static absl::flat_hash_set<PipelineRef> g_requiredPipelines;
 static absl::flat_hash_map<HashType, KnownPipeline> g_knownPipelines;
 static std::optional<uint64_t> g_pipelineLayoutKey;
@@ -452,27 +456,37 @@ static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
   g_pipelineReadyCv.notify_all();
 }
 
+static uint32_t persist_known_pipeline_locked(HashType cacheKey);
+
 template <typename Config>
-static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persisted) {
-  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
-  std::lock_guard lock{g_pipelineMutex};
+static void remember_pipeline_config_locked(ShaderType type, HashType cacheKey, const Config& config,
+                                            uint32_t firstFrameUsed, bool persisted) {
   auto [it, inserted] = g_knownPipelines.try_emplace(cacheKey, KnownPipeline{type, config, firstFrameUsed});
   auto& known = it->second;
   known.firstFrameUsed = std::min(known.firstFrameUsed, firstFrameUsed);
   if (persisted) {
     known.persistedFrame = std::min(known.persistedFrame, firstFrameUsed);
+  } else if (known.persistedFrame != UINT32_MAX && known.firstFrameUsed < known.persistedFrame) {
+    persist_known_pipeline_locked(cacheKey);
   }
 }
 
+template <typename Config>
+static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persisted) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+  std::lock_guard lock{g_pipelineMutex};
+  remember_pipeline_config_locked(type, cacheKey, config, firstFrameUsed, persisted);
+}
+
 // Only configs that compiled are persisted, so a bad config can't fail every later startup.
-static void persist_known_pipeline_locked(HashType cacheKey) {
+static uint32_t persist_known_pipeline_locked(HashType cacheKey) {
   const auto it = g_knownPipelines.find(cacheKey);
   if (it == g_knownPipelines.end()) {
-    return;
+    return UINT32_MAX;
   }
   auto& known = it->second;
   if (known.firstFrameUsed >= known.persistedFrame) {
-    return;
+    return known.persistedFrame;
   }
   known.persistedFrame = known.firstFrameUsed;
   std::visit(
@@ -480,18 +494,20 @@ static void persist_known_pipeline_locked(HashType cacheKey) {
         enqueue_pipeline_cache_write(make_pipeline_cache_write(known.type, cacheKey, config, known.firstFrameUsed));
       },
       known.config);
+  return known.persistedFrame;
 }
 
 static void store_pipeline_locked(PipelineRef hash, HashType cacheKey, CompiledPipeline&& pipeline) {
   const bool compiled = static_cast<bool>(pipeline.main);
-  g_pipelines.try_emplace(hash, std::move(pipeline));
-  if (compiled) {
-    persist_known_pipeline_locked(cacheKey);
-  }
+  const uint32_t persistedFrame = compiled ? persist_known_pipeline_locked(cacheKey) : UINT32_MAX;
+  g_pipelines.try_emplace(hash, PipelineEntry{std::move(pipeline), persistedFrame});
 }
 
+template <typename Config>
 static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, NewPipelineCallback&& cb,
-                                      PipelinePriority priority = PipelinePriority::Normal) {
+                                      PipelinePriority priority = PipelinePriority::Normal,
+                                      ShaderType rememberType = ShaderType::GX, const Config* rememberConfig = nullptr,
+                                      uint32_t firstFrameUsed = UINT32_MAX) {
   ZoneScoped;
 
   const bool blocking = priority == PipelinePriority::Blocking;
@@ -501,9 +517,16 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
   bool queued = false;
   {
     std::scoped_lock guard{g_pipelineMutex};
-    if (const auto it = g_pipelines.find(runtimeKey); it != g_pipelines.end()) {
-      if (it->second.main) {
-        persist_known_pipeline_locked(cacheKey);
+    const auto it = g_pipelines.find(runtimeKey);
+    if (it != g_pipelines.end() && it->second.pipeline.main && it->second.persistedFrame <= firstFrameUsed) {
+      return runtimeKey;
+    }
+    if (rememberConfig != nullptr) {
+      remember_pipeline_config_locked(rememberType, cacheKey, *rememberConfig, firstFrameUsed, false);
+    }
+    if (it != g_pipelines.end()) {
+      if (it->second.pipeline.main) {
+        it->second.persistedFrame = persist_known_pipeline_locked(cacheKey);
       }
       return runtimeKey;
     }
@@ -570,28 +593,31 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
-                                    PipelinePriority priority) {
+                                    PipelinePriority priority, bool remember = false, uint32_t firstFrameUsed = 0) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
-  return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+  return find_pipeline_impl<gx::PipelineConfig>(
+      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority, type,
+      remember ? &config : nullptr, remember ? firstFrameUsed : UINT32_MAX);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
-                                    const RenderTargetLayout& layout, PipelinePriority priority) {
+                                    const RenderTargetLayout& layout, PipelinePriority priority, bool remember = false,
+                                    uint32_t firstFrameUsed = 0) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
-  return find_pipeline_impl(
+  return find_pipeline_impl<clear::PipelineConfig>(
       runtimeKey, cacheKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; },
-      priority);
+      priority, type, remember ? &config : nullptr, remember ? firstFrameUsed : UINT32_MAX);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 static PipelineRef resolve_pipeline(ShaderType type, const rmlui::PipelineConfig& config, const RenderTargetLayout&,
-                                    PipelinePriority priority) {
+                                    PipelinePriority priority, bool remember = false, uint32_t firstFrameUsed = 0) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
-  return find_pipeline_impl(
-      cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
+  return find_pipeline_impl<rmlui::PipelineConfig>(
+      cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority, type,
+      remember ? &config : nullptr, remember ? firstFrameUsed : UINT32_MAX);
 }
 #endif
 
@@ -1133,21 +1159,18 @@ static void stop_pipeline_cache_writer() {
 }
 
 PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
-  remember_pipeline_config(ShaderType::Clear, config, current_frame(), false);
   return resolve_pipeline(ShaderType::Clear, config, layout,
-                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal, true, current_frame());
 }
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
-  remember_pipeline_config(ShaderType::GX, config, current_frame(), false);
   return resolve_pipeline(ShaderType::GX, config, layout,
-                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal, true, current_frame());
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
-  remember_pipeline_config(ShaderType::Rml, config, 0, false);
-  return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking);
+  return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking, true, 0);
 }
 #endif
 
@@ -1294,10 +1317,10 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
   }
 
   const auto it = g_pipelines.find(ref);
-  if (it == g_pipelines.end() || !it->second.main) {
+  if (it == g_pipelines.end() || !it->second.pipeline.main) {
     return false;
   }
-  pipeline = it->second;
+  pipeline = it->second.pipeline;
   return true;
 }
 

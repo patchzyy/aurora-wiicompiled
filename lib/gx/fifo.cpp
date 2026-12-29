@@ -13,6 +13,12 @@
 #include <limits>
 #include <mutex>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include <tracy/Tracy.hpp>
 
 extern "C" void __GXInvalidateVtxState();
@@ -112,21 +118,69 @@ void process_to(uint64_t target) noexcept {
 // Conservative byte scan for commands that must reach the processor without batching: draw sync
 // tokens, draw done, EFB copies and offscreen transitions. Vertex bytes that look like one of these
 // only cost an early publish.
-bool needs_prompt_publish(const uint8_t* data, uint32_t size) noexcept {
+static inline bool check_prompt_publish_at(const uint8_t* data, uint32_t size, uint32_t i) noexcept {
   constexpr uint8_t kBpOpcode = GX_LOAD_BP_REG & GX_OPCODE_MASK;
   constexpr uint8_t kAuroraOpcode = GX_AURORA & GX_OPCODE_MASK;
-  for (uint32_t i = 0; i + 1 < size; ++i) {
-    const uint8_t opcode = data[i] & GX_OPCODE_MASK;
-    if (opcode == kBpOpcode) {
-      const uint8_t reg = data[i + 1];
-      if (reg == GX_BP_REG_DRAWDONE || reg == 0x47 || reg == 0x48 || reg == 0x52) {
-        return true;
+  const uint8_t opcode = data[i] & GX_OPCODE_MASK;
+  if (opcode == kBpOpcode) {
+    const uint8_t reg = data[i + 1];
+    return reg == GX_BP_REG_DRAWDONE || reg == 0x47 || reg == 0x48 || reg == 0x52;
+  }
+  if (opcode == kAuroraOpcode) {
+    return i + 2 < size && data[i + 1] == 0 &&
+           (data[i + 2] == GX_AURORA_BEGIN_OFFSCREEN || data[i + 2] == GX_AURORA_END_OFFSCREEN);
+  }
+  return false;
+}
+
+bool needs_prompt_publish(const uint8_t* data, uint32_t size) noexcept {
+  if (size < 2) {
+    return false;
+  }
+  const uint32_t limit = size - 1;
+  uint32_t i = 0;
+#if defined(__ARM_NEON) || defined(__SSE2__)
+  constexpr uint8_t kMask = GX_OPCODE_MASK;
+  constexpr uint8_t kBpOpcode = GX_LOAD_BP_REG & GX_OPCODE_MASK;
+  constexpr uint8_t kAuroraOpcode = GX_AURORA & GX_OPCODE_MASK;
+#if defined(__ARM_NEON)
+  using Vec = uint8x16_t;
+  const auto splat = [](uint8_t b) { return vdupq_n_u8(b); };
+  const auto load = [](const uint8_t* p) { return vld1q_u8(p); };
+  const auto band = [](Vec a, Vec b) { return vandq_u8(a, b); };
+  const auto bor = [](Vec a, Vec b) { return vorrq_u8(a, b); };
+  const auto eq = [](Vec a, Vec b) { return vceqq_u8(a, b); };
+  const auto any = [](Vec v) { return vmaxvq_u8(v) != 0; };
+#else
+  using Vec = __m128i;
+  const auto splat = [](uint8_t b) { return _mm_set1_epi8(static_cast<char>(b)); };
+  const auto load = [](const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+  const auto band = [](Vec a, Vec b) { return _mm_and_si128(a, b); };
+  const auto bor = [](Vec a, Vec b) { return _mm_or_si128(a, b); };
+  const auto eq = [](Vec a, Vec b) { return _mm_cmpeq_epi8(a, b); };
+  const auto any = [](Vec v) { return _mm_movemask_epi8(v) != 0; };
+#endif
+  const Vec mask = splat(kMask), bp = splat(kBpOpcode), au = splat(kAuroraOpcode), zero = splat(0);
+  const Vec r45 = splat(GX_BP_REG_DRAWDONE), r47 = splat(0x47), r48 = splat(0x48), r52 = splat(0x52);
+  for (; i + 16 <= limit; i += 16) {
+    const Vec op = band(load(data + i), mask);
+    const Vec next = load(data + i + 1);
+    const Vec bpReg = bor(bor(eq(next, r45), eq(next, r47)), bor(eq(next, r48), eq(next, r52)));
+    if (any(band(eq(op, bp), bpReg))) {
+      return true;
+    }
+    if (any(band(eq(op, au), eq(next, zero)))) {
+      for (uint32_t j = 0; j < 16; ++j) {
+        if (check_prompt_publish_at(data, size, i + j)) {
+          return true;
+        }
       }
-    } else if (opcode == kAuroraOpcode) {
-      if (i + 2 < size && data[i + 1] == 0 &&
-          (data[i + 2] == GX_AURORA_BEGIN_OFFSCREEN || data[i + 2] == GX_AURORA_END_OFFSCREEN)) {
-        return true;
-      }
+    }
+  }
+#endif
+  for (; i < limit; ++i) {
+    if (check_prompt_publish_at(data, size, i)) {
+      return true;
     }
   }
   return false;

@@ -77,19 +77,55 @@ const IndexPatterns& index_patterns() {
   return patterns;
 }
 
-u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
-  const size_t offset = buf.size();
+static inline void write_shifted_indices(u16* __restrict out, const u16* __restrict src, size_t count,
+                                         u16 vtxStart) noexcept {
+  using u16x8 = u16 __attribute__((vector_size(16), aligned(2)));
+  using u16x4 = u16 __attribute__((vector_size(8), aligned(2)));
+  size_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    u16x8 v;
+    std::memcpy(&v, src + i, 16);
+    v += vtxStart;
+    std::memcpy(out + i, &v, 16);
+  }
+  for (; i + 4 <= count; i += 4) {
+    u16x4 v;
+    std::memcpy(&v, src + i, 8);
+    v += vtxStart;
+    std::memcpy(out + i, &v, 8);
+  }
+  if (i + 2 <= count) {
+    const u32 pair = (static_cast<u32>(static_cast<u16>(src[i] + vtxStart))) |
+                     (static_cast<u32>(static_cast<u16>(src[i + 1] + vtxStart)) << 16);
+    std::memcpy(out + i, &pair, 4);
+    i += 2;
+  }
+  if (i < count) {
+    out[i] = static_cast<u16>(src[i] + vtxStart);
+  }
+}
+
+static inline void write_iota_indices(u16* __restrict out, u16 vtxStart, u16 vtxCount) noexcept {
+  for (u16 i = 0; i < vtxCount; ++i) {
+    out[i] = static_cast<u16>(vtxStart + i);
+  }
+}
+
+static inline u32 write_idx_into(u16* __restrict out, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
   if (prim == GX_TRIANGLES) {
-    buf.append_uninitialized(vtxCount * sizeof(u16));
-    auto* out = reinterpret_cast<u16*>(buf.data() + offset);
-    std::iota(out, out + vtxCount, vtxStart);
+    write_iota_indices(out, vtxStart, vtxCount);
     return vtxCount;
   }
   const auto pattern = index_patterns().pattern(prim, vtxCount);
-  buf.append_uninitialized(pattern.size_bytes());
-  auto* out = reinterpret_cast<u16*>(buf.data() + offset);
-  std::transform(pattern.begin(), pattern.end(), out, [vtxStart](u16 i) { return u16(i + vtxStart); });
+  write_shifted_indices(out, pattern.data(), pattern.size(), vtxStart);
   return static_cast<u32>(pattern.size());
+}
+
+static inline size_t prim_index_count(GXPrimitive prim, u16 vtxCount) noexcept {
+  if (prim == GX_TRIANGLES) {
+    return vtxCount;
+  }
+  return index_patterns().pattern(prim, vtxCount).size();
 }
 
 // GX FIFO opcodes - use CP_ prefix to avoid clashing with GXCommandList.h macros
@@ -146,6 +182,67 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+
+struct PipelineL1Entry {
+  PipelineConfig config{};
+  ShaderInfo shaderInfo{};
+  gfx::PipelineRef pipelineRef{};
+  uint64_t targetLayoutKey = 0;
+  bool valid = false;
+};
+constexpr size_t kPipelineL1Size = 32;
+std::array<PipelineL1Entry, kPipelineL1Size> sPipelineL1{};
+
+static inline uint64_t fold_words(const void* data, size_t bytes, uint64_t seed) noexcept {
+  const auto* p = static_cast<const uint64_t*>(data);
+  const size_t n = bytes / 8;
+  uint64_t a = seed, b = 0x9E3779B97F4A7C15ULL, c = 0xBF58476D1CE4E5B9ULL, d = 0x94D049BB133111EBULL;
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    a ^= p[i];
+    b ^= p[i + 1];
+    c ^= p[i + 2];
+    d ^= p[i + 3];
+  }
+  for (; i < n; ++i) {
+    a ^= p[i];
+  }
+  uint64_t h = (a ^ (b * 0x9E3779B97F4A7C15ULL)) ^ ((c * 0xBF58476D1CE4E5B9ULL) ^ (d * 0x94D049BB133111EBULL));
+  return h ^ (h >> 32);
+}
+
+template <typename Fn>
+static inline bool for_each_active_config_slice(const PipelineConfig& cfg, Fn&& fn) noexcept {
+  const auto& sc = cfg.shaderConfig;
+  constexpr size_t tailOff = offsetof(PipelineConfig, shaderConfig) + sizeof(ShaderConfig);
+  return fn(reinterpret_cast<const uint8_t*>(&cfg) + tailOff, sizeof(PipelineConfig) - tailOff) &&
+         fn(&sc, offsetof(ShaderConfig, tevStages)) &&
+         fn(sc.tevStages.data(), static_cast<size_t>(sc.tevStageCount) * sizeof(TevStage)) &&
+         fn(&sc.colorChannels, offsetof(ShaderConfig, indStages) - offsetof(ShaderConfig, colorChannels)) &&
+         (sc.numIndStages == 0 || fn(sc.indStages.data(), static_cast<size_t>(sc.numIndStages) * sizeof(IndStage)));
+}
+
+static inline size_t fast_config_slot(const PipelineConfig& cfg, uint64_t layoutKey) noexcept {
+  uint64_t h = layoutKey ^ (cfg.shaderConfig.tevStageCount << 8) ^ cfg.shaderConfig.numIndStages;
+  for_each_active_config_slice(cfg, [&](const void* data, size_t bytes) {
+    h = fold_words(data, bytes, h);
+    return true;
+  });
+  return static_cast<size_t>((h ^ (h >> 16)) & (kPipelineL1Size - 1));
+}
+
+static inline bool fast_config_eq(const PipelineConfig& a, const PipelineConfig& b) noexcept {
+  if (a.shaderConfig.tevStageCount != b.shaderConfig.tevStageCount ||
+      a.shaderConfig.numIndStages != b.shaderConfig.numIndStages) {
+    return false;
+  }
+  const auto* baseA = reinterpret_cast<const uint8_t*>(&a);
+  const auto* baseB = reinterpret_cast<const uint8_t*>(&b);
+  return for_each_active_config_slice(a, [&](const void* ptrA, size_t bytes) {
+    const size_t off = static_cast<const uint8_t*>(ptrA) - baseA;
+    return std::memcmp(ptrA, baseB + off, bytes) == 0;
+  });
+}
 
 // Device offsets remain valid until the storage buffer wraps or the vertex cache is invalidated.
 struct StagedArray {
@@ -296,23 +393,27 @@ constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
 // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
 // large draws and renders incomplete, instead of aborting the process.
 bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
-  size_t storageBytes = FogRangeLutReserve;
-  size_t storageAllocations = 1;
-  auto& state = g_gxState;
-  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-    if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
-      continue;
+  const auto fits = [&](bool resolve) {
+    size_t storageBytes = FogRangeLutReserve;
+    size_t storageAllocations = 1;
+    auto& state = g_gxState;
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
+        continue;
+      }
+      auto& array = state.arrays[i];
+      if (resolve) {
+        resolve_staged_array(array);
+      }
+      if (array.cachedRange.size == 0) {
+        storageBytes += array.size;
+        ++storageAllocations;
+      }
     }
-    // Arrays already staged this frame need no new storage.
-    auto& array = state.arrays[i];
-    resolve_staged_array(array);
-    if (array.cachedRange.size == 0) {
-      storageBytes += array.size;
-      ++storageAllocations;
-    }
-  }
+    return gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize);
+  };
   // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
-  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize)) {
+  if (fits(false) || fits(true)) {
     return true;
   }
   static u64 sSkippedDraws = 0;
@@ -574,8 +675,19 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     populate_pipeline_config(cache.config, prim, fmt);
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
-    cache.pipelineRef = gfx::pipeline_ref(cache.config);
+    auto& l1 = sPipelineL1[fast_config_slot(cache.config, targetLayoutKey)];
+    if (l1.valid && l1.targetLayoutKey == targetLayoutKey && fast_config_eq(l1.config, cache.config)) {
+      cache.shaderInfo = l1.shaderInfo;
+      cache.pipelineRef = l1.pipelineRef;
+    } else {
+      cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
+      cache.pipelineRef = gfx::pipeline_ref(cache.config);
+      l1.config = cache.config;
+      l1.shaderInfo = cache.shaderInfo;
+      l1.pipelineRef = cache.pipelineRef;
+      l1.targetLayoutKey = targetLayoutKey;
+      l1.valid = true;
+    }
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
@@ -771,21 +883,40 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   if (canMerge) {
     u32 numIndices = 0;
     gfx::Range idxRange;
-    static ByteBuffer idxBuf;
-    if (staticIndices) {
-      const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
-      idxBuf.append(index_patterns().indices.data() + first, lastDraw->idxRange.size);
-      lastDraw->idxRange = {};
-    }
-    const bool hadIndexRange = lastDraw->idxRange.size != 0;
-    if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
-      // Generate triangle index buffer for previous draw
-      lastDraw->indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, lastDraw->vtxCount);
-    }
-    if (lastDraw->indexCount != 0) {
-      numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
-      idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
-      idxBuf.clear();
+    const bool hadIndexRange = !staticIndices && lastDraw->idxRange.size != 0;
+    const bool needPrevTri = lastDraw->indexCount == 0 && prim != GX_TRIANGLES;
+    const bool emitIndices = lastDraw->indexCount != 0 || prim != GX_TRIANGLES;
+    if (emitIndices) {
+      const size_t staticCount = staticIndices ? (lastDraw->idxRange.size / sizeof(u16)) : 0;
+      const size_t prevTriCount = needPrevTri ? lastDraw->vtxCount : 0;
+      const size_t addedCount = prim_index_count(prim, vtxCount);
+      const size_t totalCount = staticCount + prevTriCount + addedCount;
+      const auto emit_into = [&](u16* out) {
+        if (staticIndices) {
+          const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
+          std::memcpy(out, index_patterns().indices.data() + first, lastDraw->idxRange.size);
+          out += staticCount;
+          lastDraw->idxRange = {};
+        }
+        if (needPrevTri) {
+          write_iota_indices(out, 0, lastDraw->vtxCount);
+          out += prevTriCount;
+          lastDraw->indexCount = lastDraw->vtxCount;
+        }
+        numIndices = write_idx_into(out, prim, lastDraw->vtxCount, vtxCount);
+      };
+      const size_t align = hadIndexRange ? 0 : 4;
+      auto [mapped, mappedRange] = gfx::map_indices(totalCount, align);
+      if (!mapped.empty()) {
+        emit_into(mapped.data());
+        idxRange = mappedRange;
+      } else {
+        static std::vector<u16> chunkFallback;
+        chunkFallback.resize(totalCount);
+        emit_into(chunkFallback.data());
+        idxRange = gfx::push_indices(reinterpret_cast<const u8*>(chunkFallback.data()),
+                                     totalCount * sizeof(u16), align);
+      }
     }
     CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
           "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,

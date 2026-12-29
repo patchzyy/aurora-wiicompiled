@@ -197,6 +197,16 @@ Range push_storage(const uint8_t* data, size_t length) { return push_test_data(t
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return testing::mergeDraws ? push_test_data(testing::mergedIndices, data, length) : Range{};
 }
+std::pair<std::span<uint16_t>, Range> map_indices(size_t count, size_t alignment) {
+  if (!testing::mergeDraws) {
+    return {};
+  }
+  const size_t bytes = count * sizeof(uint16_t);
+  const auto offset = static_cast<uint32_t>(testing::mergedIndices.size());
+  testing::mergedIndices.resize(offset + bytes);
+  return {std::span{reinterpret_cast<uint16_t*>(testing::mergedIndices.data() + offset), count},
+          Range{offset, static_cast<uint32_t>(bytes)}};
+}
 
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}

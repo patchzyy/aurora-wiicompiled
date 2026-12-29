@@ -1258,6 +1258,23 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
+std::pair<std::span<uint16_t>, Range> map_indices(size_t count, size_t alignment) {
+  if (!check_recording("map_indices")) {
+    return {};
+  }
+  auto& indices = current_frame_packet().indices;
+  const size_t bytes = count * sizeof(uint16_t);
+  const size_t begin = alignment != 0 ? contiguous_begin(indices, bytes, alignment) : indices.size;
+  const size_t end = begin + bytes;
+  if (bytes > StagingChunkSize || end > indices.capacity ||
+      (begin % StagingChunkSize) + bytes > StagingChunkSize) {
+    return {};
+  }
+  indices.size = end;
+  return {std::span{reinterpret_cast<uint16_t*>(region_data(indices, begin)), count},
+          Range{static_cast<uint32_t>(begin), static_cast<uint32_t>(bytes)}};
+}
+
 Range push_uniform(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_uniform")) {

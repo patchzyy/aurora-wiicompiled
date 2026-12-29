@@ -11,7 +11,6 @@
 namespace aurora::gfx::render_worker {
 namespace {
 constexpr size_t QueueCapacity = 256;
-constexpr auto IdlePumpInterval = std::chrono::milliseconds{1};
 
 BoundedQueue g_queue{QueueCapacity};
 thread::Thread g_thread;
@@ -34,10 +33,11 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
 
 void worker_main(std::stop_token token) {
   g_workerThreadId = std::this_thread::get_id();
+  std::stop_callback wakeOnStop{token, [] { g_queue.close(); }};
 
   while (true) {
     bool closed = false;
-    auto item = g_queue.pop_for(IdlePumpInterval, closed);
+    auto item = g_queue.pop(closed);
     if (!item) {
       if (closed || token.stop_requested()) {
         break;
@@ -100,9 +100,14 @@ bool BoundedQueue::push(QueueItem item) {
   return true;
 }
 
-std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
+std::optional<QueueItem> BoundedQueue::pop_impl(std::optional<std::chrono::milliseconds> timeout, bool& closed) {
   std::unique_lock lock{m_mutex};
-  thread::wait_for(m_notEmpty, lock, timeout, [&] { return m_closed || m_size != 0; });
+  const auto ready = [&] { return m_closed || m_size != 0; };
+  if (timeout) {
+    thread::wait_for(m_notEmpty, lock, *timeout, ready);
+  } else {
+    m_notEmpty.wait(lock, ready);
+  }
   closed = m_closed && m_size == 0;
   if (m_size == 0) {
     return std::nullopt;
@@ -113,6 +118,12 @@ std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout
   lock.unlock();
   m_notFull.notify_one();
   return item;
+}
+
+std::optional<QueueItem> BoundedQueue::pop(bool& closed) { return pop_impl(std::nullopt, closed); }
+
+std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
+  return pop_impl(timeout, closed);
 }
 
 void BoundedQueue::close() {

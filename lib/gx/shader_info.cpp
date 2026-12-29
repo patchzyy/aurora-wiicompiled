@@ -456,9 +456,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     buf.append(g_gxState.pnMtx[i].pos);
   }
 
-  for (int i = 0; i < MaxTexMtx; i++) {
-    buf.append(g_gxState.texMtxs[i]);
-  }
+  buf.append(g_gxState.texMtxs);
 
   for (int i = 0; i < MaxPnMtx; i++) {
     buf.append(g_gxState.pnMtx[i].nrm);
@@ -507,9 +505,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     }
   }
   if (info.usesPTTexMtx.any()) {
-    for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
-      buf.append(g_gxState.ptTexMtxs[i]);
-    }
+    buf.append(g_gxState.ptTexMtxs);
   }
   if (info.usesFog) {
     const auto& state = g_gxState.fog;
