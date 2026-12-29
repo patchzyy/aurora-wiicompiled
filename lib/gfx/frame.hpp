@@ -45,7 +45,8 @@ namespace aurora::gfx {
 void initialize();
 void shutdown();
 bool begin_frame();
-void end_frame(EndFrameCallback callback);
+void end_frame(EndFrameCallback callback, bool present = true);
+bool submit_readback(uint64_t stream);
 uint32_t current_frame() noexcept;
 void gpu_synchronize();
 void after_present() noexcept;

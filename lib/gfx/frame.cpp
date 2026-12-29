@@ -846,7 +846,7 @@ bool begin_frame() {
   return true;
 }
 
-void end_frame(EndFrameCallback callback) {
+void end_frame(EndFrameCallback callback, bool present) {
   ZoneScoped;
 
   if (g_cpuFrameStart.time_since_epoch().count() != 0) {
@@ -865,7 +865,7 @@ void end_frame(EndFrameCallback callback) {
   const bool safe = !recorded.splitsPicture &&
                     !(recorded.loadsEfb && !webgpu::g_hasCoreFeatures && webgpu::g_graphicsConfig.msaaSamples > 1);
   frame.completeNanos = presentation::now_nanos();
-  frame.planned = callback && presentation::plan_pictures(frame.completeNanos, frame.pictures, safe);
+  frame.planned = present && callback && presentation::plan_pictures(frame.completeNanos, frame.pictures, safe);
   if (!frame.readbackTasks.empty() || frame.needsNativePose) {
     gx::require_native_pose();
   }
@@ -975,6 +975,30 @@ void end_frame(EndFrameCallback callback) {
 }
 
 uint32_t current_frame() noexcept { return g_frameIndex; }
+
+bool submit_readback(uint64_t stream) {
+  finish();
+  end_frame([](wgpu::CommandEncoder& encoder, std::vector<AfterSubmitCallback> callbacks, const InterpolationReplay&) {
+    webgpu::gpu_prof::frame_end(encoder);
+    const auto commands = encoder.Finish();
+    g_queue.Submit(1, &commands);
+    webgpu::gpu_prof::after_submit();
+    for (auto& callback : callbacks) {
+      if (callback) callback();
+    }
+    depth_peek::after_submit();
+  }, false);
+  render_worker::synchronize();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+  while (!readback::latest(stream)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      Log.warn("timed out waiting for texture copy");
+      return false;
+    }
+    wait_for_gpu_progress(std::chrono::milliseconds{1});
+  }
+  return true;
+}
 
 void gpu_synchronize() { render_worker::synchronize(); }
 

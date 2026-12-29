@@ -8,6 +8,7 @@
 #include "gfx/resources.hpp"
 #include "gfx/presentation.hpp"
 #include <dolphin/gx.h>
+#include <dolphin/gx/GXAurora.h>
 #include <aurora/texture.hpp>
 #include "gfx/frame.hpp"
 #include "gfx/depth_peek.hpp"
@@ -1004,6 +1005,31 @@ void aurora_end_frame_gx(AuroraImguiFrame* frame) {
   std::unique_ptr<AuroraImguiFrame> owned{frame};
   aurora::end_frame_gx(owned ? std::move(owned->drawData) : aurora::imgui::DrawData{});
 }
+
+#ifdef AURORA_ENABLE_GX
+GXBool AuroraReadbackCopyToRam(void* dest, u32 size) {
+  using namespace aurora;
+  const auto stream = AuroraReadbackCreateStream();
+  if (!stream) return GX_FALSE;
+  const AuroraReadbackCopySrc source{.key = 0, .src = dest};
+  AuroraReadbackDest result{.key = 0, .dest = dest, .size = size};
+  GXBool copied = GX_FALSE;
+  gx::fifo::drain();
+  const auto capture = gfx::readback_capture();
+  if (capture.active && !capture.offscreen && AuroraReadbackCaptureCopies(stream, &source, 1)) {
+    gx::fifo::drain();
+    gx::fifo::end_frame();
+    if (gfx::submit_readback(stream)) {
+      copied = AuroraReadbackGet(stream, &result, 1);
+      if (copied) gfx::presentation::notify_guest_write(dest, size);
+    }
+    AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after texture copy");
+    gx::fifo::begin_frame();
+  }
+  AuroraReadbackDestroyStream(stream);
+  return copied;
+}
+#endif
 
 SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
 
