@@ -18,6 +18,7 @@ namespace aurora::gfx::render_worker {
 enum class ItemType : uint8_t {
   BeginFrame,
   EncodePass,
+  SubmitScene,
   EndFrame,
   Sync,
   Shutdown,
@@ -85,6 +86,8 @@ void set_between_work_callback(BetweenWorkCallback callback) noexcept;
 
 void enqueue_begin_frame(uint64_t frameId, WorkCallback work);
 void enqueue_encode_pass(uint64_t frameId, uint32_t passIndex, WorkCallback work);
+// What can be submitted of a frame before the previous one has ended.
+void enqueue_submit_scene(uint64_t frameId, WorkCallback work);
 void enqueue_end_frame(uint64_t frameId, WorkCallback work);
 // Render worker only, at the end of a frame that has nothing left to do but wait: does what comes in of the next one,
 // up to its end. Starts nothing after `deadline`.

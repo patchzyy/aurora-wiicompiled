@@ -6,6 +6,7 @@
 #include "gfx/readback/readback.hpp"
 #include "gfx/recording.hpp"
 #include "gfx/resources.hpp"
+#include "gfx/temporal.hpp"
 #include "gfx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -108,12 +109,16 @@ TEST_F(GfxRecordingTest, StorageOffsetsAreAbsoluteAndCopySizesStayLocal) {
   const uint32_t value = 42;
   EXPECT_EQ(push_storage(value).offset, 4096u);
   EXPECT_EQ(push_storage(value).offset, 4352u);
+  // Memory to write into later: at its place in the staging memory, with the place on the device.
+  const auto [mapped, range] = map_storage(sizeof(value));
+  EXPECT_EQ(range.offset, 4608u);
+  EXPECT_EQ(mapped.data(), memory.data() + 512);
   finish();
   ASSERT_FALSE(frame.ops.empty());
-  EXPECT_EQ(frame.storage.size, 260u);
+  EXPECT_EQ(frame.storage.size, 516u);
   detail::end_recording();
   recordingActive = false;
-  EXPECT_EQ(frame.stats.lastStorageSize, 260u);
+  EXPECT_EQ(frame.stats.lastStorageSize, 516u);
 }
 
 TEST_F(GfxRecordingTest, PushSplitsAcrossChunksWithoutPadding) {
@@ -406,5 +411,113 @@ TEST_F(GfxRecordingTest, OffscreenKeyIncludesColorAndDepthFormats) {
   }
 }
 
+// A frame with a 3D scene while DLSS runs, after another one.
+class LayeredRecordingTest : public GfxRecordingTest {
+protected:
+  static constexpr ClipRect Everything{0, 0, 608, 456};
+  static constexpr ClipRect UpperHalf{0, 0, 608, 228};
+
+  void SetUp() override {
+    webgpu::g_sceneBuffers.color = {.size = {427, 320, 1}, .format = ColorFormat};
+    webgpu::g_sceneBuffers.depth = {.size = {427, 320, 1}, .format = DepthFormat};
+    webgpu::g_sceneBuffers.motion = {.size = {427, 320, 1}, .format = webgpu::MotionBufferFormat};
+    temporal::detail::g_state = {
+        .active = true,
+        .upscaling = true,
+        .scene = {.target = {427, 320}, .visible = {405, 276}, .scale = {0.667f, 0.606f}},
+        .output = {.target = {640, 480}, .visible = {608, 414}, .scale = {1.f, 0.909f}},
+    };
+    GfxRecordingTest::SetUp();
+    select_draw_layer(DrawLayer::Scene, true, Everything);
+    next_frame();
+  }
+
+  void TearDown() override {
+    GfxRecordingTest::TearDown();
+    temporal::detail::g_state = {};
+    webgpu::g_sceneBuffers = {};
+  }
+
+  [[nodiscard]] size_t count(detail::FrameOpType type) const {
+    return static_cast<size_t>(std::ranges::count(frame.ops, type, &detail::FrameOp::type));
+  }
+  [[nodiscard]] const detail::RenderPass& current() const { return frame.renderPasses.back(); }
+  [[nodiscard]] bool draws_scene() const { return current().layer == temporal::EfbLayer::Scene; }
+};
+
+TEST_F(LayeredRecordingTest, FramesWithoutASceneAreDrawnInOrder) {
+  // The scene of the frame before this one is over: no 3D in this one, so none is expected in the next.
+  next_frame();
+  EXPECT_FALSE(draws_scene());
+  EXPECT_EQ(current().colorAttachmentCount, 1u);
+  select_draw_layer(DrawLayer::Overlay, false, Everything);
+  EXPECT_FALSE(draws_scene());
+  EXPECT_EQ(count(detail::FrameOpType::JoinLayers), 0u);
+}
+
+TEST_F(LayeredRecordingTest, SceneHasItsOwnSizeAndAMotionTarget) {
+  EXPECT_TRUE(draws_scene());
+  ASSERT_EQ(current().colorAttachmentCount, 2u);
+  EXPECT_EQ(current().colorAttachments[1].semantic, ColorAttachmentSemantic::Motion);
+  EXPECT_EQ(get_render_target_size(), (Vec2<uint32_t>{427, 320}));
+  EXPECT_EQ(get_efb_scale({640, 528}), (Vec2<float>{0.667f, 0.606f}));
+}
+
+TEST_F(LayeredRecordingTest, LayersTakeTurnsAndTheSceneComesFirst) {
+  // Two players: each scene is followed by its own name tags.
+  select_draw_layer(DrawLayer::Scene, true, UpperHalf);
+  select_draw_layer(DrawLayer::Overlay, false, UpperHalf);
+  EXPECT_FALSE(draws_scene());
+  EXPECT_EQ(get_efb_scale({640, 528}), (Vec2<float>{1.f, 0.909f}));
+  select_draw_layer(DrawLayer::Scene, true, {0, 228, 608, 228});
+  EXPECT_TRUE(draws_scene());
+  select_draw_layer(DrawLayer::Overlay, false, {0, 228, 608, 228});
+  EXPECT_TRUE(frame.ops.empty());
+
+  join_layers();
+  EXPECT_FALSE(draws_scene());
+  ASSERT_EQ(frame.ops.size(), 2u);
+  EXPECT_EQ(frame.ops[0].type, detail::FrameOpType::RenderPass);
+  EXPECT_EQ(frame.ops[0].renderPass->layer, temporal::EfbLayer::Scene);
+  EXPECT_EQ(frame.ops[1].type, detail::FrameOpType::JoinLayers);
+  EXPECT_TRUE(frame.temporalFrame.layered);
+  EXPECT_TRUE(frame.temporalFrame.scene);
+  EXPECT_FALSE(frame.temporalFrame.sceneAfterJoin);
+  // Only once.
+  join_layers();
+  EXPECT_EQ(frame.ops.size(), 2u);
+}
+
+TEST_F(LayeredRecordingTest, CopiesBesideTheOverlayStayInTheScene) {
+  select_draw_layer(DrawLayer::Overlay, false, UpperHalf);
+  select_copy_layer({0, 456, 32, 32});
+  EXPECT_TRUE(draws_scene());
+  EXPECT_EQ(count(detail::FrameOpType::JoinLayers), 0u);
+}
+
+TEST_F(LayeredRecordingTest, CopiesOfTheOverlayJoinTheLayers) {
+  select_draw_layer(DrawLayer::Overlay, false, UpperHalf);
+  select_draw_layer(DrawLayer::Scene, true, {0, 228, 608, 228});
+  select_copy_layer(Everything);
+  EXPECT_FALSE(draws_scene());
+  EXPECT_EQ(count(detail::FrameOpType::JoinLayers), 1u);
+}
+
+TEST_F(LayeredRecordingTest, UnknownDrawsEndTheSplit) {
+  select_draw_layer(DrawLayer::Unknown, true, Everything);
+  EXPECT_FALSE(draws_scene());
+  EXPECT_FALSE(frame.temporalFrame.scene);
+  select_draw_layer(DrawLayer::Scene, true, Everything);
+  EXPECT_FALSE(draws_scene());
+  EXPECT_TRUE(frame.temporalFrame.sceneAfterJoin);
+}
+
+TEST_F(LayeredRecordingTest, EveryFrameEndsJoined) {
+  select_draw_layer(DrawLayer::Scene, true, Everything);
+  finish();
+  EXPECT_EQ(count(detail::FrameOpType::JoinLayers), 1u);
+  EXPECT_EQ(frame.ops.back().type, detail::FrameOpType::RenderPass);
+  EXPECT_EQ(frame.ops.back().renderPass->layer, temporal::EfbLayer::Output);
+}
 } // namespace
 } // namespace aurora::gfx

@@ -21,6 +21,8 @@ add_library(aurora_gx STATIC
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/dds_io.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/tex_copy_conv.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/tex_palette_conv.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/temporal.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/temporal_plan.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/picture_clock.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_format.cpp

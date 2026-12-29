@@ -16,6 +16,7 @@
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gx {
+bool g_drawsWithoutCopiesAreStill = false;
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
   ZoneScoped;
@@ -100,6 +101,14 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
       data.blendedDraw < g_blendedVertices.size() ? g_blendedVertices[data.blendedDraw] : NoBlendedCopy;
   if (blendedVertices != NoBlendedCopy) {
     immediateData.vtxStart = blendedVertices;
+  }
+  // The frame's own picture is drawn while the frame is still being recorded: which draws get copies for the pictures
+  // before it is not known yet, only which ones can. Those have moved since the last of them.
+  const bool mayHaveCopies = g_blendedBlocks.empty() && g_blendedVertices.empty() && data.blendedDraw != UINT32_MAX;
+  if (g_drawsWithoutCopiesAreStill && blendedBlock == NoBlendedCopy && blendedVertices == NoBlendedCopy &&
+      !mayHaveCopies) {
+    // Shown at its final place since the first picture of this frame.
+    immediateData.motion = still_motion(immediateData.motion);
   }
   if (!state.hasImmediates) {
     pass.SetImmediates(0, &immediateData, sizeof(immediateData));

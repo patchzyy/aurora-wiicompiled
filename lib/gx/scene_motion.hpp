@@ -1,6 +1,7 @@
 #pragma once
 
-// How the camera and what is new in the picture moved between two frames, for frame interpolation.
+// How the camera and what is new in the picture moved between two frames, for frame interpolation, and where the
+// surfaces of the current frame were in the previous one, for DLSS.
 
 #include <aurora/math.hpp>
 
@@ -73,4 +74,32 @@ private:
 // Whether the camera turned so far within one frame that hardly anything in the picture was in the previous one, as
 // when a player looks behind. Judged by the far distance, where only the direction counts.
 bool looks_elsewhere(const Mat4x4<float>& projection, const Affine& toPreviousView) noexcept;
+
+// The previous pose to use for a draw found in both frames. A part that spins fast (a wheel turns further than it seems
+// to within one frame) keeps its current rotation, or its surface would be sent far across the part.
+Mat3x4<float> previous_pose(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept;
+
+// What the vertex shader needs to find a vertex in the previous picture: the rows of projection * pose that give clip
+// x, y and w.
+using MotionRows = std::array<float, 12>;
+MotionRows motion_rows(const Mat4x4<float>& projection, const Mat3x4<float>& pose) noexcept;
+// Rows that put every vertex far outside the previous picture, for surfaces without a past.
+MotionRows motion_rows_without_past(const Mat4x4<float>& projection, const Mat3x4<float>& pose) noexcept;
+
+// Matrices for vectors multiplied from the left, rows first, as NGX takes them.
+using RowMatrix = std::array<float, 16>;
+struct CameraMatrices {
+  RowMatrix viewToClip{};
+  RowMatrix clipToView{};
+  RowMatrix clipToPreviousClip{};
+  RowMatrix previousClipToClip{};
+  float nearPlane = 1.f;
+  float farPlane = 1.f;
+  float fieldOfView = 1.f;
+  float aspectRatio = 1.f;
+};
+// From GX projections as the shader gets them (depth 1 at the near plane and 0 far away). `toPreviousView` leads from
+// the current view space to the previous one. Empty if a projection cannot be inverted.
+std::optional<CameraMatrices> camera_matrices(const Mat4x4<float>& projection, const Mat4x4<float>& previousProjection,
+                                              const Affine& toPreviousView) noexcept;
 } // namespace aurora::gx

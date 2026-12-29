@@ -150,6 +150,70 @@ typedef struct {
 } AuroraPictureTiming;
 void aurora_get_picture_timing(AuroraPictureTiming* timing);
 
+// NVIDIA DLSS, with Direct3D 12 and a GeForce RTX card. NVIDIA's libraries are no part of this project: they are used
+// when they lie in AuroraConfig::dlssPath or next to the program (nvngx_dlss.dll for Super Resolution, nvngx_dlssg.dll
+// for Frame Generation).
+typedef enum {
+  AURORA_DLSS_OFF,
+  // Renders at the size of the picture in the window and only replaces the anti-aliasing.
+  AURORA_DLSS_DLAA,
+  // These render fewer pixels: 1/1.5, 0.58, 1/2 and 1/3 of the picture's width and height.
+  AURORA_DLSS_QUALITY,
+  AURORA_DLSS_BALANCED,
+  AURORA_DLSS_PERFORMANCE,
+  AURORA_DLSS_ULTRA_PERFORMANCE,
+} AuroraDlssMode;
+
+typedef enum {
+  AURORA_DLSS_STATUS_OFF,
+  AURORA_DLSS_STATUS_ACTIVE,
+  // On, but the current picture has no 3D scene, or for generated frames the display is too slow to show them
+  // (aurora_display_shows_interpolation).
+  AURORA_DLSS_STATUS_WAITING,
+  // Shaders for it are being compiled (see aurora_get_queued_pipeline_count).
+  AURORA_DLSS_STATUS_PREPARING,
+  AURORA_DLSS_STATUS_LIBRARY_MISSING,
+  AURORA_DLSS_STATUS_DRIVER_TOO_OLD,
+  // Frame Generation needs "Hardware-accelerated GPU scheduling", which is off in Windows' graphics settings.
+  AURORA_DLSS_STATUS_GPU_SCHEDULING_OFF,
+  AURORA_DLSS_STATUS_UNSUPPORTED,
+  AURORA_DLSS_STATUS_ERROR,
+} AuroraDlssStatus;
+
+typedef struct {
+  AuroraDlssStatus superResolution;
+  AuroraDlssStatus frameGeneration;
+  // Size of the visible picture as rendered, and as DLSS rebuilds it.
+  uint32_t renderWidth;
+  uint32_t renderHeight;
+  uint32_t outputWidth;
+  uint32_t outputHeight;
+  // Pictures generated between two rendered ones, and as many as the card can make (0 until DLSS has been started).
+  uint32_t generatedFrames;
+  uint32_t maxGeneratedFrames;
+} AuroraDlssInfo;
+
+// Whether there is an NVIDIA card in use on Direct3D 12, so that DLSS can be offered.
+bool aurora_dlss_possible();
+// The same, and at least one of NVIDIA's libraries is there.
+bool aurora_dlss_installed();
+// Take effect with the next frame. With Super Resolution the picture is always as large as in the window.
+void aurora_set_dlss_mode(AuroraDlssMode mode);
+AuroraDlssMode aurora_get_dlss_mode();
+// Pictures DLSS generates between two rendered ones: 0 (off) to 5. Takes the place of transform interpolation.
+void aurora_set_dlss_generated_frames(uint32_t count);
+uint32_t aurora_get_dlss_generated_frames();
+// The same, but 0 as soon as it is known that there will be none, because the card, the driver or a library is missing.
+uint32_t aurora_get_dlss_expected_generated_frames();
+void aurora_get_dlss_info(AuroraDlssInfo* info);
+// Describes the game's frames, which DLSS has to know. `depthStart` is the viewport depth at which the 3D scene starts:
+// what is drawn in front of it lies over the scene in 2D and keeps its full size. `unitsPerMeter` is the scale of the
+// game's world.
+void aurora_set_scene_layout(float depthStart, float unitsPerMeter);
+// Whether the process has to end without running the exit code of its libraries (TerminateProcess on Windows): once
+// NVIDIA's are loaded, theirs can fault after the program's own threads have been ended.
+bool aurora_exit_needs_termination();
+
 // When enabled, draws whose pipeline is still compiling are skipped instead of stalling.
 void aurora_set_skip_unready_pipelines(bool enabled);
 bool aurora_get_skip_unready_pipelines();

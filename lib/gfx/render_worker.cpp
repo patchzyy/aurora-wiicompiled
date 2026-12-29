@@ -132,7 +132,7 @@ std::optional<QueueItem> BoundedQueue::pop_ahead(std::chrono::steady_clock::time
     return std::nullopt;
   }
   const auto type = m_items[m_head].type;
-  if (type != ItemType::BeginFrame && type != ItemType::EncodePass) {
+  if (type != ItemType::BeginFrame && type != ItemType::EncodePass && type != ItemType::SubmitScene) {
     return std::nullopt;
   }
   auto item = std::move(m_items[m_head]);
@@ -267,6 +267,14 @@ void enqueue_encode_pass(uint64_t frameId, uint32_t passIndex, WorkCallback work
       .type = ItemType::EncodePass,
       .frameId = frameId,
       .passIndex = passIndex,
+      .work = std::move(work),
+  });
+}
+
+void enqueue_submit_scene(uint64_t frameId, WorkCallback work) {
+  enqueue({
+      .type = ItemType::SubmitScene,
+      .frameId = frameId,
       .work = std::move(work),
   });
 }

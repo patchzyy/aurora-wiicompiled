@@ -45,6 +45,10 @@ struct PipelineOptions {
   bool depthUpdate = false;
 };
 
+// A picture shown between two rendered ones was encoded before the current one: draws that have no copy for it, and so
+// are already where they end up, do not move any more. Render worker only.
+extern bool g_drawsWithoutCopiesAreStill;
+
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout);
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass);
 // Forgets the pass state render() skips re-setting. Call at pass boundaries and after any other code

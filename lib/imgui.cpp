@@ -1,5 +1,6 @@
 #include "imgui.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
@@ -280,6 +281,10 @@ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexc
     ImGui_ImplSDLRenderer3_RenderDrawData(data, renderer);
     SDL_RenderPresent(renderer);
   } else {
+    // The window can have changed its size after this frame began. What lies outside the picture may not be drawn.
+    const auto& surface = webgpu::g_graphicsConfig.surfaceConfiguration;
+    data->DisplaySize.x = std::min(data->DisplaySize.x, static_cast<float>(surface.width) / data->FramebufferScale.x);
+    data->DisplaySize.y = std::min(data->DisplaySize.y, static_cast<float>(surface.height) / data->FramebufferScale.y);
     pass.PushDebugGroup("Aurora: Dear Imgui");
     ImGui_ImplWGPU_RenderDrawData(data, pass.Get());
     pass.PopDebugGroup();

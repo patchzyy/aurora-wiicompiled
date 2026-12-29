@@ -291,6 +291,7 @@ if (AURORA_ENABLE_GX)
     blended_fields_test.cpp
     gfx_recording_test.cpp
     render_target_layout_test.cpp
+    scene_motion_frames_test.cpp
     shader_info_test.cpp
     gpu_cache_test.cpp
   )
@@ -342,6 +343,16 @@ if (AURORA_ENABLE_GX)
   target_include_directories(window_watch_tests PRIVATE ../lib)
   target_link_libraries(window_watch_tests PRIVATE gtest gtest_main)
   gtest_discover_tests(window_watch_tests)
+
+  add_executable(temporal_plan_tests
+    temporal_plan_test.cpp
+    ../lib/gfx/temporal_plan.cpp
+  )
+  target_include_directories(temporal_plan_tests PRIVATE ../include ../lib)
+  target_compile_definitions(temporal_plan_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(temporal_plan_tests PRIVATE aurora::core dawn::webgpu_dawn gtest gtest_main)
+  aurora_copy_runtime_dlls(temporal_plan_tests)
+  gtest_discover_tests(temporal_plan_tests)
 
   add_executable(gfx_readback_tests
     gfx_readback_test.cpp

@@ -131,6 +131,10 @@ typedef struct {
 
   // Keeps the window hidden for the whole run without pausing rendering.
   bool startHidden;
+
+  // Folder with NVIDIA's DLSS libraries, nvngx_dlss.dll and nvngx_dlssg.dll. NULL, or without them: next to the
+  // program.
+  const char* dlssPath;
 } AuroraConfig;
 
 typedef enum {
@@ -188,7 +192,8 @@ void aurora_set_display_mode(AuroraDisplayMode mode);
 AuroraDisplayMode aurora_get_display_mode();
 // Refresh rate of the display showing the window in Hz, or 0 when unknown.
 double aurora_get_display_refresh_rate();
-// False on a display with the game's own rate: there is no time for a picture between two frames.
+// False on a display with the game's own rate: there is no time for a picture between two frames. For those that DLSS
+// generates it has to be faster.
 bool aurora_display_shows_interpolation();
 
 typedef enum {

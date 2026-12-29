@@ -1,5 +1,6 @@
 #include "gx/frame_interpolation.hpp"
 #include "gfx/recording.hpp"
+#include "gfx/temporal.hpp"
 #include "internal.hpp"
 
 #include <gtest/gtest.h>
@@ -25,6 +26,14 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context
 namespace aurora::gx {
 GXState g_gxState{};
 } // namespace aurora::gx
+
+namespace aurora::gfx {
+std::pair<std::span<uint8_t>, Range> map_storage(size_t) { return {}; }
+namespace temporal::detail {
+State g_state;
+float g_unitsPerMeter = 1.f;
+} // namespace temporal::detail
+} // namespace aurora::gfx
 
 namespace aurora::gx {
 namespace {

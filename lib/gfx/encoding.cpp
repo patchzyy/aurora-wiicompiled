@@ -124,10 +124,19 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   ClipRect currentScissor{};
   bool hasViewport = false;
   bool hasScissor = false;
+  const bool hasMotionTarget =
+      passInfo.colorAttachmentCount > 1 && passInfo.colorAttachments[1].semantic == ColorAttachmentSemantic::Motion;
+  const auto motion = hasMotionTarget ? gx::motion_bind_group() : gx::MotionBindGroup{};
 
   // Bind bind group for the whole pass
-  pass.SetBindGroup(0, resources().staticBindGroup);
-  pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+  const auto bind_pass_groups = [&] {
+    pass.SetBindGroup(0, resources().staticBindGroup);
+    pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+    if (hasMotionTarget) {
+      pass.SetBindGroup(3, motion.group, 1, &motion.offset);
+    }
+  };
+  bind_pass_groups();
 
   for (auto& cmd : passInfo.commands) {
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -176,8 +185,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
       g_currentPipeline = nullptr;
       gx::reset_encode_state();
       lastEncoder = nullptr;
-      pass.SetBindGroup(0, resources().staticBindGroup);
-      pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+      bind_pass_groups();
       if (hasViewport) {
         apply_viewport(pass, currentViewport);
       }
@@ -271,6 +279,12 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   }
 
+  if (passInfo.copyMotion) {
+    const wgpu::TexelCopyTextureInfo src{.texture = webgpu::g_sceneBuffers.motion.texture};
+    const wgpu::TexelCopyTextureInfo dst{.texture = webgpu::g_sceneBuffers.copiedMotion.texture};
+    cmd.CopyTextureToTexture(&src, &dst, &webgpu::g_sceneBuffers.motion.size);
+  }
+
   if (passInfo.resolveTarget) {
     const auto& dstSize = passInfo.resolveTarget->size;
     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
@@ -316,6 +330,9 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
           .depthOrArrayLayers = 1,
       };
       cmd.CopyTextureToTexture(&src, &dst, &size);
+    }
+    if (passInfo.resolveTargetWithoutOverlay) {
+      temporal::encode_copy_without_overlay(cmd, convReq, passInfo.resolveTargetWithoutOverlay);
     }
   }
 
@@ -368,7 +385,7 @@ void encode_texture_uploads(wgpu::CommandEncoder& cmd, const FrameOp& op) {
 
 // Re-encodes an op for one of a frame's other pictures: render passes and texture copies only, so
 // readbacks and guest-visible tasks run once, with the frame itself.
-void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
+void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op, float weight) {
   switch (op.type) {
   case FrameOpType::RenderPass:
     if (op.renderPass != nullptr) {
@@ -379,6 +396,9 @@ void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const Frame
     if (op.textureCopy != nullptr) {
       cmd.CopyTextureToTexture(&op.textureCopy->src, &op.textureCopy->dst, &op.textureCopy->size);
     }
+    break;
+  case FrameOpType::JoinLayers:
+    temporal::encode_join(cmd, frame, weight);
     break;
   default:
     break;
@@ -408,6 +428,9 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
     if (op.readbackTask != nullptr) {
       readback::gpu::encode_job(cmd, frame, op.readbackTask->job);
     }
+    break;
+  case FrameOpType::JoinLayers:
+    temporal::encode_join(cmd, frame, -1.f);
     break;
   }
 }

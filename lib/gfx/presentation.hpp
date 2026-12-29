@@ -55,10 +55,13 @@ struct VBlankGrid {
 std::optional<VBlankGrid> display_vblank_grid() noexcept;
 // Makes frame interpolation look for the grid anew (surface configured or released).
 void reset_vblank_pacing() noexcept;
+// Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
+bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
 
 // Frame interpolation. These are for the frame producer.
-// Whether pictures that blend two frames are to be shown.
+// Whether pictures that blend two frames are to be shown, and usually more than one for each frame.
 bool blends_pictures() noexcept;
+bool usually_several_pictures() noexcept;
 // The pictures to show of the frame that is complete now. False if frame interpolation does not decide that.
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures);
 // How many retraces the game takes for a step, as far as it is known: 2 at 30 FPS.

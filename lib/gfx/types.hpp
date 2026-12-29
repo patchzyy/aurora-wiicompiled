@@ -38,6 +38,9 @@ using webgpu::Viewport;
 struct TextureRef;
 using TextureHandle = std::shared_ptr<TextureRef>;
 using AfterSubmitCallback = std::function<void()>;
+namespace detail {
+struct FramePacket;
+}
 // A picture that blends a frame with the one before.
 struct BlendedPicture {
   // When the display shows it, and when it has to be handed over for that: from `presentNanos` until `latestNanos`.
@@ -60,6 +63,7 @@ struct InterpolationReplay {
   std::function<void(wgpu::CommandEncoder& cmd, uint32_t index)> encode;
   // When the guest completed the frame.
   uint64_t completeNanos = 0;
+  detail::FramePacket* frame = nullptr;
 };
 using EndFrameCallback =
     std::function<void(wgpu::CommandEncoder&, std::vector<AfterSubmitCallback>, const InterpolationReplay&)>;

@@ -132,7 +132,7 @@ std::string order_with(bool ahead, bool otherWork, std::chrono::milliseconds tim
   if (otherWork) {
     render_worker::enqueue_work([&] { order += "other "; });
   }
-  render_worker::enqueue_encode_pass(2, 1, [&] { order += "last "; });
+  render_worker::enqueue_submit_scene(2, [&] { order += "scene "; });
   render_worker::enqueue_end_frame(2, [&] { order += "2"; });
   secondFrame.set_value();
   render_worker::synchronize();
@@ -146,14 +146,14 @@ std::string order_with(bool ahead, bool otherWork, std::chrono::milliseconds tim
 }
 
 TEST_F(RenderWorkerTest, WaitingFrameLetsTheNextOneStart) {
-  EXPECT_EQ(order_with(false, false, 1s), "[1 1] begin pass last 2");
-  EXPECT_EQ(order_with(true, false, 1s), "[1 begin pass last 1] 2");
+  EXPECT_EQ(order_with(false, false, 1s), "[1 1] begin pass scene 2");
+  EXPECT_EQ(order_with(true, false, 1s), "[1 begin pass scene 1] 2");
   // Resizing and settings rely on the order of such work.
-  EXPECT_EQ(order_with(true, true, 1s), "[1 begin pass 1] other last 2");
-  EXPECT_EQ(order_with(true, false, -1ms), "[1 1] begin pass last 2");
+  EXPECT_EQ(order_with(true, true, 1s), "[1 begin pass 1] other scene 2");
+  EXPECT_EQ(order_with(true, false, -1ms), "[1 1] begin pass scene 2");
 }
 
-// The next frame may still be recorded when the last picture starts to wait.
+// With one generated picture per frame, the next frame is still being recorded when the last picture starts to wait.
 TEST_F(RenderWorkerTest, WaitingFrameTakesWhatIsRecordedMeanwhile) {
   namespace render_worker = aurora::gfx::render_worker;
   const auto order_when_recorded_after = [](std::chrono::milliseconds recorded, std::chrono::milliseconds time) {
@@ -171,15 +171,15 @@ TEST_F(RenderWorkerTest, WaitingFrameTakesWhatIsRecordedMeanwhile) {
     std::this_thread::sleep_for(recorded);
     render_worker::enqueue_encode_pass(2, 0, [&] { order += "pass "; });
     std::this_thread::sleep_for(recorded);
-    render_worker::enqueue_encode_pass(2, 1, [&] { order += "last "; });
+    render_worker::enqueue_submit_scene(2, [&] { order += "scene "; });
     render_worker::enqueue_end_frame(2, [&] { order += "2"; });
     render_worker::synchronize();
     render_worker::shutdown();
     return order;
   };
-  EXPECT_EQ(order_when_recorded_after(5ms, 10s), "[1 begin pass last 1] 2");
+  EXPECT_EQ(order_when_recorded_after(5ms, 10s), "[1 begin pass scene 1] 2");
   // Too late: it must not hold up the waiting picture.
-  EXPECT_EQ(order_when_recorded_after(200ms, 50ms), "[1 begin 1] pass last 2");
+  EXPECT_EQ(order_when_recorded_after(200ms, 50ms), "[1 begin 1] pass scene 2");
 }
 
 // How much later than asked for a wait ends here.

@@ -870,12 +870,12 @@ void set_display_mode(AuroraDisplayMode mode) {
   } else {
     const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window);
     const SDL_DisplayMode* desktop = display != 0 ? SDL_GetDesktopDisplayMode(display) : nullptr;
-    const uint32_t interpolationFps = aurora_get_frame_interpolation_fps();
+    const uint32_t generatedFrames = aurora_get_dlss_expected_generated_frames();
+    const uint32_t shownFps = generatedFrames != 0 ? 60 * (generatedFrames + 1) : aurora_get_frame_interpolation_fps();
     // The display's own rate is the one it has on the desktop.
-    const float targetHz = interpolationFps == AURORA_INTERPOLATION_DISPLAY_RATE && desktop != nullptr
-                               ? desktop->refresh_rate
-                           : interpolationFps > 60 ? static_cast<float>(interpolationFps)
-                                                   : 60.0f;
+    const float targetHz = shownFps == AURORA_INTERPOLATION_DISPLAY_RATE && desktop != nullptr ? desktop->refresh_rate
+                           : shownFps > 60 ? static_cast<float>(shownFps)
+                                           : 60.0f;
     SDL_DisplayMode closest{};
     if (desktop == nullptr ||
         !SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, targetHz, true, &closest)) {

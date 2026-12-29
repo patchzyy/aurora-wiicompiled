@@ -12,10 +12,12 @@
 #include "recording.hpp"
 #include "render_worker.hpp"
 #include "resource_cache.hpp"
+#include "temporal.hpp"
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture_replacement.hpp"
 #include "../gx/gx.hpp"
+#include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -420,7 +422,9 @@ wgpu::TextureFormat depth_format() noexcept { return webgpu::g_graphicsConfig.de
 
 uint32_t sample_count() noexcept { return webgpu::g_graphicsConfig.msaaSamples; }
 
-RenderTargetLayout scene_render_target_layout() noexcept {
+RenderTargetLayout scene_render_target_layout() noexcept { return scene_render_target_layout(temporal::active()); }
+
+RenderTargetLayout scene_render_target_layout(bool motion) noexcept {
   RenderTargetLayout layout{
       .colorAttachmentCount = 1,
       .colorAttachments = {{{
@@ -438,6 +442,14 @@ RenderTargetLayout scene_render_target_layout() noexcept {
         .format = webgpu::g_normalBuffer.format,
         .width = webgpu::g_normalBuffer.size.width,
         .height = webgpu::g_normalBuffer.size.height,
+    };
+  }
+  if (motion) {
+    layout.colorAttachments[layout.colorAttachmentCount++] = {
+        .semantic = ColorAttachmentSemantic::Motion,
+        .format = webgpu::MotionBufferFormat,
+        .width = webgpu::g_sceneBuffers.motion.size.width,
+        .height = webgpu::g_sceneBuffers.motion.size.height,
     };
   }
   finalize_render_target_layout(layout);
@@ -690,6 +702,7 @@ void initialize() {
 void shutdown() {
   render_worker::synchronize();
   render_worker::shutdown();
+  temporal::shutdown();
   g_processEventsQueued.store(false, std::memory_order_release);
   g_lastPresentNs.store(0, std::memory_order_release);
   g_presentPeriodNs.store(0, std::memory_order_release);
@@ -739,6 +752,15 @@ void shutdown() {
   g_resources.uniformBindGroupLayout = {};
   g_frameIndex = UINT32_MAX;
   g_frameSlots.reset();
+}
+
+// Render worker. Once for each frame, by whoever needs the frame's data on its way first.
+void send_staging(FramePacket& frame) {
+  if (std::exchange(frame.stagingSent, true)) {
+    return;
+  }
+  submit_staging(frame);
+  unmap_staging(frame.textureStaging);
 }
 
 size_t acquire_frame_slot() {
@@ -792,10 +814,13 @@ bool begin_frame() {
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
   gx::begin_frame_interpolation(presentation::blends_pictures());
-  render_worker::enqueue_begin_frame(frame.frameId, [frameSlot] {
+  const bool followsInterpolatedFrames = temporal::active() && presentation::usually_several_pictures();
+  render_worker::enqueue_begin_frame(frame.frameId, [frameSlot, followsInterpolatedFrames] {
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
     webgpu::gpu_prof::frame_begin(g_framePackets[frameSlot].encoder);
+    temporal::begin_encoding();
+    gx::g_drawsWithoutCopiesAreStill = followsInterpolatedFrames;
   });
   g_cpuFrameStart = PresentClock::now();
   return true;
@@ -847,11 +872,20 @@ void end_frame(EndFrameCallback callback) {
   // With what the other pictures need of their own.
   frame.stats.lastUniformSize = frame.uniforms.size;
   frame.stats.lastVertSize = frame.verts.size;
+  if (temporal::active()) {
+    gx::describe_scene_motion(frame.temporalFrame);
+  }
 
+  if (temporal::state().generatedFrames != 0 && !frame.planned) {
+    render_worker::enqueue_submit_scene(frameId, [frameSlot] {
+      auto& packet = g_framePackets[frameSlot];
+      send_staging(packet);
+      temporal::submit_scene(packet);
+    });
+  }
   render_worker::enqueue_end_frame(frameId, [frameSlot, callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
-    submit_staging(packet);
-    unmap_staging(packet.textureStaging);
+    send_staging(packet);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
@@ -864,12 +898,16 @@ void end_frame(EndFrameCallback callback) {
         .pictures = packet.pictures,
         .encode =
             [&packet, &texturesUploaded, blendedDraws](wgpu::CommandEncoder& cmd, uint32_t index) {
-              if (!texturesUploaded) {
+              const bool first = !texturesUploaded;
+              if (first) {
                 for (const auto& op : packet.ops) {
                   detail::encode_texture_uploads(cmd, op);
                 }
                 texturesUploaded = true;
               }
+              const float weight = packet.pictures[index].weight;
+              temporal::begin_replay(weight);
+              gx::g_drawsWithoutCopiesAreStill = !first;
               gx::g_blendedBlocks = std::span{packet.blendedBlocks}.subspan(index * blendedDraws, blendedDraws);
               gx::g_blendedVertices =
                   packet.blendedVertices.empty()
@@ -880,13 +918,15 @@ void end_frame(EndFrameCallback callback) {
                       ? std::span<const WGPUBindGroup>{}
                       : std::span{packet.blendedTextures}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
-                detail::encode_replay_op(cmd, packet, op);
+                detail::encode_replay_op(cmd, packet, op, weight);
               }
               gx::g_blendedBlocks = {};
               gx::g_blendedVertices = {};
               gx::g_blendedTextures = {};
+              temporal::finish_replay(cmd, packet);
             },
         .completeNanos = packet.completeNanos,
+        .frame = &packet,
     };
     g_resources.stats.drawCallCount = stats.drawCallCount;
     g_resources.stats.mergedDrawCallCount = stats.mergedDrawCallCount;

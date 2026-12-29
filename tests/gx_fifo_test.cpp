@@ -2570,6 +2570,7 @@ protected:
   static void enable(bool enabled) {
     aurora::gx::detail::g_frameInterpolationFps = enabled ? 120 : 0;
     aurora::gx::detail::g_frameInterpolationRecording = enabled;
+    aurora::gx::detail::g_frameInterpolationBlending = enabled;
   }
   static void quad(GXPrimitive primitive = GX_QUADS) {
     GXBegin(primitive, GX_VTXFMT0, 4);

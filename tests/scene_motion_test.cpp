@@ -36,6 +36,31 @@ Mat4x4<float> perspective(float fieldOfView, float aspect) {
   return {{f / aspect, 0, 0, 0}, {0, f, 0, 0}, {0, 0, a, Far * Near / (Far - Near)}, {0, 0, -1, 0}};
 }
 
+std::array<double, 4> transform(const RowMatrix& m, const std::array<double, 4>& v) {
+  std::array<double, 4> out{};
+  for (size_t c = 0; c < 4; ++c) {
+    for (size_t r = 0; r < 4; ++r) {
+      out[c] += v[r] * m[r * 4 + c];
+    }
+  }
+  return out;
+}
+
+std::array<double, 4> clip(const Mat4x4<float>& projection, const Mat3x4<float>& pose, const std::array<double, 3>& p) {
+  std::array<double, 4> v{0, 0, 0, 1};
+  for (size_t r = 0; r < 3; ++r) {
+    const auto& row = r == 0 ? pose.m0 : r == 1 ? pose.m1 : pose.m2;
+    v[r] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+  }
+  std::array<double, 4> out{};
+  for (size_t r = 0; r < 4; ++r) {
+    for (size_t c = 0; c < 4; ++c) {
+      out[r] += projection[r][c] * v[c];
+    }
+  }
+  return out;
+}
+
 // The same picture turned around, as in Mirror Mode.
 Mat4x4<float> mirrored(Mat4x4<float> projection) {
   projection.m0[0] = -projection.m0[0];
@@ -85,6 +110,93 @@ TEST(SceneMotion, SkyDoesNotVote) {
   CameraMotionVote vote;
   vote.add(view(0.1f, 0, 0, 0), view(0.2f, 0, 0, 0), 100000);
   EXPECT_FALSE(vote.decide());
+}
+
+TEST(SceneMotion, SlowTurnsKeepThePreviousPose) {
+  const auto before = placed(0.2f, 1.f, 1, 2, 3);
+  EXPECT_EQ(previous_pose(before, placed(0.9f, 1.f, 4, 5, 6)), before);
+}
+
+TEST(SceneMotion, SpinningPartsKeepTheirTurn) {
+  const auto before = placed(0.f, 2.f, 1, 2, 3);
+  const auto now = placed(2.5f, 2.f, 4, 5, 6);
+  auto expected = now;
+  expected.m0.w() = 1;
+  expected.m1.w() = 2;
+  expected.m2.w() = 3;
+  EXPECT_EQ(previous_pose(before, now), expected);
+}
+
+TEST(SceneMotion, RowsLeadAVertexToItsPreviousPlace) {
+  const auto projection = perspective(0.8f, 1.8f);
+  const auto rows = motion_rows(projection, Before);
+  const std::array<double, 3> point{40.0, 10.0, -500.0};
+  const auto expected = clip(projection, Before, point);
+  const auto dot = [&](size_t at) {
+    return rows[at] * point[0] + rows[at + 1] * point[1] + rows[at + 2] * point[2] + rows[at + 3];
+  };
+  EXPECT_NEAR(dot(0), expected[0], 1e-2);
+  EXPECT_NEAR(dot(4), expected[1], 1e-2);
+  EXPECT_NEAR(dot(8), expected[3], 1e-2);
+}
+
+TEST(SceneMotion, NewSurfacesComeFromOutsideThePicture) {
+  const auto rows = motion_rows_without_past(perspective(0.8f, 1.8f), Now);
+  const std::array<double, 3> point{40.0, 10.0, -500.0};
+  const auto dot = [&](size_t at) {
+    return rows[at] * point[0] + rows[at + 1] * point[1] + rows[at + 2] * point[2] + rows[at + 3];
+  };
+  EXPECT_GT(dot(8), 0.0);
+  EXPECT_NEAR(dot(0) / dot(8), 16.0, 1e-3);
+  EXPECT_NEAR(dot(4) / dot(8), -16.0, 1e-3);
+}
+
+TEST(SceneMotion, CameraMatricesMapPixelsBetweenFrames) {
+  const auto projection = perspective(0.80f, 1.8f);
+  const auto previousProjection = perspective(0.82f, 1.8f);
+  const auto toPrevious = Affine::from(Before).after(*Affine::from(Now).inverse());
+  const auto matrices = camera_matrices(projection, previousProjection, toPrevious);
+  ASSERT_TRUE(matrices);
+  const std::array<double, 3> point{40.0, 10.0, -500.0};
+  auto now = clip(projection, Now, point);
+  const auto before = clip(previousProjection, Before, point);
+  for (auto& v : now) {
+    v /= clip(projection, Now, point)[3];
+  }
+  const auto mapped = transform(matrices->clipToPreviousClip, now);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(mapped[i] / mapped[3], before[i] / before[3], 1e-5);
+  }
+  const auto back = transform(matrices->previousClipToClip, mapped);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(back[i] / back[3], now[i], 1e-5);
+  }
+  EXPECT_NEAR(matrices->nearPlane, Near, 1e-3);
+  EXPECT_NEAR(matrices->farPlane, Far, Far * 0.02);
+  EXPECT_NEAR(matrices->fieldOfView, 0.80, 1e-4);
+  EXPECT_NEAR(matrices->aspectRatio, 1.8, 1e-4);
+}
+
+TEST(SceneMotion, MirrorModeIsAnOrdinaryCamera) {
+  const auto projection = perspective(0.80f, 1.8f);
+  const auto toPrevious = Affine::from(Before).after(*Affine::from(Now).inverse());
+  const auto matrices = camera_matrices(mirrored(projection), mirrored(projection), toPrevious);
+  ASSERT_TRUE(matrices);
+  EXPECT_NEAR(matrices->aspectRatio, 1.8, 1e-4);
+  EXPECT_NEAR(matrices->viewToClip[0], projection[0][0], 1e-5);
+  const std::array<double, 4> position{3.0, -2.0, -50.0, 1.0};
+  const auto back = transform(matrices->clipToView, transform(matrices->viewToClip, position));
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(back[i] / back[3], position[i], 1e-3);
+  }
+  // Between the pictures nothing changes: they are both turned around.
+  const std::array<double, 3> point{40.0, 10.0, -500.0};
+  const auto now = clip(mirrored(projection), Now, point);
+  const auto before = clip(mirrored(projection), Before, point);
+  const auto mapped = transform(matrices->clipToPreviousClip, now);
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_NEAR(mapped[i] / mapped[3], before[i] / before[3], 1e-5);
+  }
 }
 
 TEST(SceneMotion, NoticesACameraThatLooksElsewhere) {
@@ -221,5 +333,22 @@ TEST_F(PartsAroundTest, EveryKartHasItsOwnParts) {
   // In another view there is nothing.
   EXPECT_FALSE(m_parts.motion_at(1, left, &m_camera).has_value());
   EXPECT_FALSE(m_parts.motion_at(0, {-2000.f, 0.f, -4000.f}, &m_camera).has_value());
+}
+
+// The vertex shader finds the place in a picture shown between two frames by blending the two clip positions.
+TEST(SceneMotion, PicturesInBetweenBlendBeforeTheDivision) {
+  const auto projection = perspective(0.8f, 1.8f);
+  // The road close to the camera at full speed: 100 units per frame.
+  const std::array<double, 3> road{30.0, -120.0, -400.0};
+  const auto pose_at = [](float weight) { return placed(0.f, 1.f, 0.f, 0.f, 100.f * weight); };
+  const auto previous = clip(projection, pose_at(0.f), road);
+  const auto shown = clip(projection, pose_at(0.5f), road);
+  const auto now = clip(projection, pose_at(1.f), road);
+  const auto pixel = [](double y, double w) { return (0.5 - y / w * 0.5) * 1080.0; };
+  const double expected = pixel(shown[1], shown[3]);
+  const auto mix = [](double a, double b) { return a + (b - a) * 0.5; };
+  EXPECT_NEAR(pixel(mix(previous[1], now[1]), mix(previous[3], now[3])), expected, 0.01);
+  // Half of the way in the picture is somewhere else.
+  EXPECT_GT(std::abs(mix(pixel(previous[1], previous[3]), pixel(now[1], now[3])) - expected), 1.0);
 }
 } // namespace aurora::gx

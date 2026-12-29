@@ -5,6 +5,7 @@
 #include "../../gfx/presentation.hpp"
 #include "../../gfx/readback/copy_layout.hpp"
 #include "../../gfx/recording.hpp"
+#include "../../gfx/temporal.hpp"
 #include "../../window.hpp"
 #include "../../webgpu/gpu.hpp"
 #include "../../gx/frame_interpolation.hpp"
@@ -59,6 +60,14 @@ void read_back_probe(void* dest) {
   AuroraReadbackCaptureCopies(it->second, &src, 1);
 }
 
+// The same for the framebuffers DLSS uses, on its own for the reason given at gx.cpp's map_layer_viewport.
+[[gnu::noinline]] aurora::Vec2<uint32_t> scale_layer_copy_dst(u32 logicalWidth, u32 logicalHeight,
+                                                              aurora::Vec2<uint32_t> logicalSize) {
+  const auto [scaleX, scaleY] = aurora::gfx::get_efb_scale(logicalSize);
+  return {std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalWidth) * scaleX)), 1),
+          std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalHeight) * scaleY)), 1)};
+}
+
 aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
     return {logicalWidth, logicalHeight};
@@ -68,6 +77,10 @@ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
   const auto [targetWidth, targetHeight] = aurora::gfx::get_render_target_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return {logicalWidth, logicalHeight};
+  }
+
+  if (aurora::gfx::temporal::active()) {
+    return scale_layer_copy_dst(logicalWidth, logicalHeight, {logicalFbWidth, logicalFbHeight});
   }
 
   const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
@@ -120,6 +133,7 @@ u16 sDispCopySrcHeight = 0;
 
 namespace aurora::gx {
 void copy_disp(GXBool clear, u32 copyControl) noexcept {
+  gfx::join_layers();
   const u32 src0 = g_gxState.bpRegCache[0x49];
   const u32 src1 = g_gxState.bpRegCache[0x4A];
   const gfx::ClipRect src{
@@ -144,6 +158,14 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
   if (g_config.disableCopyFilter) {
     filter = {0, filter[0] + filter[1] + filter[2], 0};
   }
+  // DLSS Frame Generation also wants the picture without what the game drew over the scene.
+  auto& withoutOverlay = g_gxState.displayCopyWithoutOverlay;
+  if (gfx::motion_target() != gfx::MotionTarget::Coverage) {
+    withoutOverlay.reset();
+  } else if (!withoutOverlay || withoutOverlay->size.width != dstWidth || withoutOverlay->size.height != dstHeight) {
+    withoutOverlay = gfx::new_render_texture(dstWidth, dstHeight, GX_TF_RGBA8, "Display Copy without 2D layers");
+  }
+
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
@@ -154,14 +176,26 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
+                             .withoutOverlay = withoutOverlay,
                          });
   g_gxState.displayCopyProduced = true;
   note_interpolation_copy(false);
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
+  gfx::select_copy_layer(g_gxState.texCopySrc);
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
-  const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+  auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+  if (gfx::motion_target() == gfx::MotionTarget::Scene && rect.width > 0 && rect.height > 0) {
+    // Rounding the size on its own can miss the rectangle's by a pixel, and an exact copy would turn into a filtered
+    // one.
+    if (g_gxState.texCopyDstWidth == static_cast<u32>(g_gxState.texCopySrc.width)) {
+      dstWidth = static_cast<u32>(rect.width);
+    }
+    if (g_gxState.texCopyDstHeight == static_cast<u32>(g_gxState.texCopySrc.height)) {
+      dstHeight = static_cast<u32>(rect.height);
+    }
+  }
   const auto texCopyFmt = g_gxState.texCopyFmt;
   const auto copy = texture::resolve_copy_texture({
       .dest = dest,
@@ -191,6 +225,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
+                             .copyMotion = clearDepth && !smallCopy && is_depth_format(texCopyFmt),
                          });
   note_interpolation_copy(!is_depth_format(texCopyFmt) && smallCopy && copy.consecutiveFrames < BakeFrames);
 }

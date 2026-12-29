@@ -10,6 +10,7 @@
 #include "pipeline_cache.hpp"
 #include "readback/readback.hpp"
 #include "render_worker.hpp"
+#include "temporal.hpp"
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
@@ -59,6 +60,20 @@ struct FrameRecorder {
   RenderTargetLayout cachedLayout;
   bool suppressRenderWorker = false;
   bool normalRequested = false;
+
+  // DLSS: the frame is drawn in two layers, and the pass of the one not drawn into waits in parkedLayer.
+  struct ParkedLayer {
+    RenderPass pass;
+    Viewport viewport;
+    ClipRect scissor;
+  };
+  bool layered = false;
+  bool overlaySelected = false;
+  std::optional<ParkedLayer> parkedLayer;
+  // What the 2D layers may have covered so far, in EFB pixels.
+  std::vector<ClipRect> overlayAreas;
+  uint32_t sceneDrawCount = 0;
+  bool sceneInLastFrame = false;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> debugGroupStack;
 #endif
@@ -84,7 +99,43 @@ std::string pass_label(std::string_view kind) {
   return std::string{kind};
 }
 
-void set_efb_targets(RenderPass& pass) {
+void set_attachment(RenderPass::ColorAttachment& attachment, ColorAttachmentSemantic semantic,
+                    const webgpu::TextureWithSampler& target) {
+  attachment.semantic = semantic;
+  attachment.format = target.format;
+  attachment.size = target.size;
+  attachment.view = target.view;
+  attachment.resolveView = nullptr;
+}
+
+void set_layer_targets(RenderPass& pass, temporal::EfbLayer layer) {
+  const bool scene = layer == temporal::EfbLayer::Scene;
+  const auto& color = scene ? webgpu::g_sceneBuffers.color : webgpu::g_frameBuffer;
+  const auto& depth = scene ? webgpu::g_sceneBuffers.depth : webgpu::g_depthBuffer;
+  set_attachment(pass.colorAttachments[SceneColorAttachmentIndex], ColorAttachmentSemantic::SceneColor, color);
+  pass.colorAttachmentCount = 1;
+  // The 2D layers use the same kind of target, and so the same pipelines, for how much of each pixel they cover.
+  if (scene || (g_recorder.layered && webgpu::g_overlayCoverage.texture)) {
+    set_attachment(pass.colorAttachments[pass.colorAttachmentCount++], ColorAttachmentSemantic::Motion,
+                   scene ? webgpu::g_sceneBuffers.motion : webgpu::g_overlayCoverage);
+  }
+  pass.depthStencilView = depth.view;
+  pass.depthStencilFormat = depth.format;
+  pass.copySourceTexture = color.texture;
+  pass.copySourceView = color.view;
+  pass.copySourceDepthView = depth.view;
+  pass.msaaSamples = 1;
+  pass.layer = layer;
+  pass.efbScale = scene ? temporal::state().scene.scale : temporal::state().output.scale;
+  pass.hasDepth = true;
+  pass.hasStencil = false;
+}
+
+void set_efb_targets(RenderPass& pass, temporal::EfbLayer layer = temporal::EfbLayer::Output) {
+  if (temporal::active()) {
+    set_layer_targets(pass, layer);
+    return;
+  }
   const auto layout = scene_render_target_layout();
   pass.colorAttachmentCount = layout.colorAttachmentCount;
   auto& sceneColor = pass.colorAttachments[SceneColorAttachmentIndex];
@@ -445,6 +496,8 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
       .copySourceDepthView = prevPass.copySourceDepthView,
       .copySourceNormalTexture = prevPass.copySourceNormalTexture,
       .msaaSamples = prevPass.msaaSamples,
+      .layer = prevPass.layer,
+      .efbScale = prevPass.efbScale,
       .clearDepth = false,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
@@ -542,7 +595,8 @@ void restore_efb() {
     pass.clearDepth = false;
   }
   ++g_recorder.currentRenderPass;
-  set_efb_targets(current_render_passes()[g_recorder.currentRenderPass]);
+  auto& resumedPass = current_render_passes()[g_recorder.currentRenderPass];
+  set_efb_targets(resumedPass, resumedPass.layer);
 
   g_recorder.cachedViewport = g_recorder.suspendedEfbViewport;
   g_recorder.cachedScissor = g_recorder.suspendedEfbScissor;
@@ -567,7 +621,129 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
   enqueue_op(frame, opIndex);
 }
+
+// A viewport and a scissor that no draw uses, so that the first real ones are recorded.
+constexpr Viewport NoViewport{-1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+constexpr ClipRect NoScissor{-1, -1, -1, -1};
+
+RenderPass make_overlay_pass() {
+  RenderPass pass{.label = pass_label("2D layers")};
+  set_efb_targets(pass, temporal::EfbLayer::Output);
+  for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
+    pass.colorAttachments[i].clear = pass.colorAttachments[i].semantic == ColorAttachmentSemantic::Motion;
+  }
+  pass.clearDepth = false;
+  pass.commands.reserve(1024);
+  return pass;
+}
+
+// Exchanges the two layers' passes. The recording functions always work on the pass at currentRenderPass, and no
+// operation refers to an open pass yet, so its contents may change places with the other one's.
+void show_layer(bool overlay) {
+  if (overlay == g_recorder.overlaySelected) {
+    return;
+  }
+  if (!g_recorder.parkedLayer) {
+    g_recorder.parkedLayer.emplace(FrameRecorder::ParkedLayer{make_overlay_pass(), NoViewport, NoScissor});
+  }
+  auto& parked = *g_recorder.parkedLayer;
+  std::swap(current_render_passes()[g_recorder.currentRenderPass], parked.pass);
+  std::swap(g_recorder.cachedViewport, parked.viewport);
+  std::swap(g_recorder.cachedScissor, parked.scissor);
+  g_recorder.overlaySelected = overlay;
+  gx::refresh_render_area();
+}
+
+bool overlap(const ClipRect& a, const ClipRect& b) noexcept {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
 } // namespace
+
+void select_draw_layer(DrawLayer layer, bool perspective, const ClipRect& area) noexcept {
+  if (g_recorder.inOffscreen || g_recorder.currentRenderPass == UINT32_MAX) {
+    return;
+  }
+  const bool scene = layer == DrawLayer::Scene && perspective;
+  g_recorder.sceneDrawCount += scene ? 1 : 0;
+  if (!g_recorder.layered) {
+    auto& frame = current_frame_packet().temporalFrame;
+    frame.sceneAfterJoin |= scene && frame.layered;
+    return;
+  }
+  switch (layer) {
+  case DrawLayer::Scene:
+    show_layer(false);
+    break;
+  case DrawLayer::Overlay:
+    if (g_recorder.overlayAreas.empty() || g_recorder.overlayAreas.back() != area) {
+      g_recorder.overlayAreas.push_back(area);
+    }
+    show_layer(true);
+    break;
+  case DrawLayer::Unknown:
+    join_layers();
+    break;
+  }
+}
+
+void select_copy_layer(const ClipRect& area) noexcept {
+  if (!g_recorder.layered || g_recorder.inOffscreen) {
+    return;
+  }
+  if (std::ranges::any_of(g_recorder.overlayAreas, [&](const ClipRect& covered) { return overlap(covered, area); })) {
+    join_layers();
+  } else {
+    show_layer(false);
+  }
+}
+
+void join_layers() noexcept {
+  if (!g_recorder.layered || g_recorder.inOffscreen) {
+    return;
+  }
+  show_layer(false);
+  auto& frame = current_frame_packet();
+  auto& scenePass = current_render_passes()[g_recorder.currentRenderPass];
+  scenePass.discardable = !scenePass.has_consumer() && !scenePass.has_content();
+  enqueue_pass(frame, g_recorder.currentRenderPass);
+
+  frame.temporalFrame.layered = true;
+  frame.temporalFrame.scene = g_recorder.sceneDrawCount != 0;
+  const auto opIndex = static_cast<uint32_t>(frame.ops.size());
+  frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::JoinLayers, 0));
+  enqueue_op(frame, opIndex);
+
+  if (g_recorder.parkedLayer) {
+    current_render_passes().emplace_back(std::move(g_recorder.parkedLayer->pass));
+    g_recorder.cachedViewport = g_recorder.parkedLayer->viewport;
+    g_recorder.cachedScissor = g_recorder.parkedLayer->scissor;
+  } else {
+    current_render_passes().emplace_back(make_overlay_pass());
+    g_recorder.cachedViewport = NoViewport;
+    g_recorder.cachedScissor = NoScissor;
+  }
+  ++g_recorder.currentRenderPass;
+  g_recorder.parkedLayer.reset();
+  g_recorder.layered = false;
+  g_recorder.overlaySelected = false;
+  gx::refresh_render_area();
+}
+
+MotionTarget motion_target() noexcept {
+  if (!temporal::active() || g_recorder.currentRenderPass == UINT32_MAX) {
+    return MotionTarget::None;
+  }
+  const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  if (pass.colorAttachmentCount < 2 || pass.colorAttachments[1].semantic != ColorAttachmentSemantic::Motion) {
+    return MotionTarget::None;
+  }
+  return pass.layer == temporal::EfbLayer::Scene ? MotionTarget::Scene : MotionTarget::Coverage;
+}
+
+float scene_mip_bias() noexcept {
+  return motion_target() == MotionTarget::Scene && gx::g_gxState.projType == GX_PERSPECTIVE ? temporal::state().mipBias
+                                                                                            : 0.f;
+}
 
 namespace detail {
 
@@ -582,11 +758,18 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.drawCallCount = 0;
   g_recorder.mergedDrawCallCount = 0;
   g_recorder.suspendedEfbPass.reset();
+  // Whether a frame has a scene shows only while it is drawn, but the last one tells: a wrong guess costs one frame
+  // drawn the other way.
+  g_recorder.layered = temporal::active() && g_recorder.sceneInLastFrame;
+  g_recorder.overlaySelected = false;
+  g_recorder.parkedLayer.reset();
+  g_recorder.overlayAreas.clear();
+  g_recorder.sceneDrawCount = 0;
 
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
   pass.label = pass_label("EFB");
-  set_efb_targets(pass);
+  set_efb_targets(pass, g_recorder.layered ? temporal::EfbLayer::Scene : temporal::EfbLayer::Output);
   pass.colorAttachments[SceneColorAttachmentIndex].clearValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
   g_recorder.currentRenderPass = 0;
@@ -594,6 +777,10 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.cachedScissor = gx::mapped_render_scissor();
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+  if (temporal::active()) {
+    // The last frame may have ended in the framebuffer of the other size.
+    gx::refresh_render_area();
+  }
 }
 
 std::optional<uint32_t> StagedRegion::reserve(size_t size, size_t alignment, size_t spare) {
@@ -620,6 +807,7 @@ RecordedFrame end_recording() {
   AURORA_ASSERT(g_recorder.currentRenderPass == UINT32_MAX,
                 "end_frame called before finish finalized the current render pass");
   auto& frame = g_recorder.frame();
+  g_recorder.sceneInLastFrame = g_recorder.sceneDrawCount != 0;
   frame.stats.drawCallCount = g_recorder.drawCallCount;
   frame.stats.mergedDrawCallCount = g_recorder.mergedDrawCallCount;
   frame.stats.lastVertSize = frame.verts.size;
@@ -661,6 +849,10 @@ void shutdown_recording() {
   g_recorder.frameSlot = 0;
   g_recorder.suppressRenderWorker = false;
   g_recorder.normalRequested = false;
+  g_recorder.layered = false;
+  g_recorder.overlaySelected = false;
+  g_recorder.parkedLayer.reset();
+  g_recorder.sceneInLastFrame = false;
 }
 
 namespace testing {
@@ -831,6 +1023,18 @@ Vec2<uint32_t> get_render_target_size() noexcept {
   return {windowSize.fb_width, windowSize.fb_height};
 }
 
+Vec2<float> get_efb_scale(Vec2<uint32_t> efbSize) noexcept {
+  if (g_recorder.currentRenderPass < current_render_passes().size()) {
+    const auto& scale = current_render_passes()[g_recorder.currentRenderPass].efbScale;
+    if (scale.x != 0.f) {
+      return scale;
+    }
+  }
+  const auto [targetWidth, targetHeight] = get_render_target_size();
+  return {static_cast<float>(targetWidth) / static_cast<float>(efbSize.x),
+          static_cast<float>(targetHeight) / static_cast<float>(efbSize.y)};
+}
+
 void set_viewport(const Viewport& cmd) noexcept {
   if (cmd != g_recorder.cachedViewport) {
     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
@@ -862,6 +1066,11 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.requireReadyPipelines |= options.persistent;
   prevPass.resolveTarget = std::move(texture);
+  prevPass.resolveTargetWithoutOverlay = options.withoutOverlay;
+  if (options.withoutOverlay) {
+    current_frame_packet().temporalFrame.pictureWithoutOverlay = options.withoutOverlay;
+  }
+  prevPass.copyMotion = options.copyMotion && prevPass.layer == temporal::EfbLayer::Scene;
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;
   prevPass.resolveSourceFormat = sourceFormat;
@@ -904,6 +1113,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       .copySourceDepthView = prevPass.copySourceDepthView,
       .copySourceNormalTexture = prevPass.copySourceNormalTexture,
       .msaaSamples = msaaSamples,
+      .layer = prevPass.layer,
+      .efbScale = prevPass.efbScale,
       .clearDepthValue = clearDepthValue,
       .clearDepth = clearDepth && fullTarget,
       .hasDepth = prevPass.hasDepth,
@@ -914,7 +1125,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
     auto& color = newPass.colorAttachments[i];
     color.loadOp = wgpu::LoadOp::Undefined;
-    if (color.semantic == ColorAttachmentSemantic::Normal && clearDepth && fullTarget) {
+    if ((color.semantic == ColorAttachmentSemantic::Normal || color.semantic == ColorAttachmentSemantic::Motion) &&
+        clearDepth && fullTarget) {
       color.clear = true;
     } else {
       color.clear = false;
@@ -956,7 +1168,9 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
 }
 
 void queue_palette_conv(tex_palette_conv::ConvRequest req) {
-  auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
+  // Conversions run before their pass. A later draw of the scene may use this one again, and the scene comes first.
+  auto& renderPass =
+      g_recorder.overlaySelected ? g_recorder.parkedLayer->pass : current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!renderPass.sealed, "Attempted to append palette conversion to sealed render pass {}",
                 g_recorder.currentRenderPass);
   renderPass.paletteConvs.push_back(std::move(req));
@@ -1027,6 +1241,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
   AURORA_ASSERT(width != 0 && height != 0, "begin_offscreen requires nonzero dimensions ({}x{})", width, height);
   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
                 "begin_offscreen called outside of an active recording frame");
+  join_layers();
 
   if (g_recorder.inOffscreen) {
     finish_current_offscreen();
@@ -1071,6 +1286,7 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
     Log.warn("resolve_pass: called outside an active render pass");
     return false;
   }
+  join_layers();
 
   bool wantDepth = desc.depth;
   if (wantDepth && !tex_copy_conv::snapshot_depth_supported()) {
@@ -1147,6 +1363,7 @@ bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource) {
     if (g_recorder.inOffscreen) {
       return false;
     }
+    join_layers();
     auto& pass = current_render_passes()[g_recorder.currentRenderPass];
     job->depthView = pass.copySourceDepthView;
     job->colorView = pass.copySourceView;
@@ -1204,6 +1421,7 @@ bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t
     Log.warn("push_encoder_task: unsupported while an offscreen pass is active");
     return false;
   }
+  join_layers();
 
   // Seal the current EFB pass, record the task between it and a continuation
   // pass that loads the existing contents. EFB writes persist into the continuation, so
@@ -1258,6 +1476,7 @@ void finish() {
   }
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
+    join_layers();
     auto& frame = current_frame_packet();
     std::ranges::fill(map_uniform(gx::MaxUniformSize).first, uint8_t{0});
     frame.renderPasses[g_recorder.currentRenderPass].captureDepthSnapshot = true;
@@ -1335,6 +1554,19 @@ Range push_storage(const uint8_t* data, size_t length) {
   auto range = push(frame.storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
   range.offset += frame.storageBase;
   return range;
+}
+
+std::pair<std::span<uint8_t>, Range> map_storage(size_t length) {
+  auto& frame = current_frame_packet();
+  auto& storage = frame.storage;
+  const size_t begin = contiguous_begin(storage, length, resources().limits.minStorageBufferOffsetAlignment);
+  if (length > StagingChunkSize || begin + length > storage.capacity) {
+    return {};
+  }
+  storage.size = begin + length;
+  // As from push_storage: its place on the device.
+  return {std::span{region_data(storage, begin), length},
+          Range{static_cast<uint32_t>(begin) + frame.storageBase, static_cast<uint32_t>(length)}};
 }
 
 uint32_t align_uniform(uint32_t value) {

@@ -7,8 +7,13 @@
 #include "aurora/gfx.h"
 
 #include <atomic>
+#include <optional>
 #include <span>
 #include <vector>
+
+namespace aurora::gfx::temporal {
+struct Frame;
+}
 
 // Frame interpolation: shows pictures between two consecutive 60 Hz guest frames, at the display's own rate or any
 // other, by drawing the frame again with everything that changes smoothly blended. gfx/picture_clock.hpp decides
@@ -81,15 +86,20 @@ namespace detail {
 extern std::atomic_uint32_t g_frameInterpolationFps;
 // Latched per frame by begin_frame_interpolation.
 extern std::atomic_bool g_frameInterpolationRecording;
+extern std::atomic_bool g_frameInterpolationBlending;
 } // namespace detail
 
 // 0 when interpolation is disabled, DisplayRate, or the wanted pictures per second.
 inline uint32_t frame_interpolation_fps() noexcept {
   return detail::g_frameInterpolationFps.load(std::memory_order_acquire);
 }
-// Whether pictures in between may be wanted of the frame being recorded, so that it keeps its transforms.
+// Whether the frame being recorded keeps its transforms: for pictures in between, or for DLSS.
 inline bool frame_interpolation_active() noexcept {
   return detail::g_frameInterpolationRecording.load(std::memory_order_acquire);
+}
+// Whether pictures in between may be wanted of the frame being recorded.
+inline bool frame_interpolation_blends() noexcept {
+  return detail::g_frameInterpolationBlending.load(std::memory_order_acquire);
 }
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept;
@@ -111,8 +121,8 @@ void report_producer_paced(bool paced) noexcept;
 // frames that are finalized from now on.
 void set_step_retraces(uint32_t retraces) noexcept;
 
-// `recording`: pictures in between may be wanted of the frame that starts.
-void begin_frame_interpolation(bool recording) noexcept;
+// `blending`: pictures in between may be wanted of the frame that starts.
+void begin_frame_interpolation(bool blending) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
 // order; beyond 1 everything goes on as it did. Appends the blocks of all but the last to `uniforms`, the frame's
 // staging, and puts their places into `blockCopies`: those of the first picture, then those of the next. The last
@@ -138,6 +148,12 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
 // these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
 // them.
 void note_interpolation_copy(bool kept) noexcept;
+
+// For DLSS: reserves the rows that lead the vertices of the draw recorded last into the previous picture, which are
+// written when the frame is complete. Returns their place in the storage buffer in words.
+std::optional<uint32_t> stage_motion_rows() noexcept;
+// Says what is known about the scene's movement once the frame is complete.
+void describe_scene_motion(gfx::temporal::Frame& frame) noexcept;
 
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.

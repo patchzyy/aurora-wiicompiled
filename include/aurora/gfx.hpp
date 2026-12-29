@@ -16,6 +16,8 @@ enum class ColorAttachmentSemantic : uint8_t {
   SceneColor,
   Normal,
   Auxiliary,
+  // How far each pixel's surface moved since the previous frame. Only while DLSS runs, in the 3D scene's passes.
+  Motion,
 };
 
 struct ColorAttachmentLayout {

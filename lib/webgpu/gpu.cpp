@@ -25,6 +25,7 @@
 #include "../gfx/render_worker.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
+#include "dlss.hpp"
 #include "gpu_prof.hpp"
 
 #ifdef WEBGPU_DAWN
@@ -46,6 +47,10 @@ TextureWithSampler g_frameBuffer;
 TextureWithSampler g_frameBufferResolved;
 TextureWithSampler g_depthBuffer;
 TextureWithSampler g_normalBuffer;
+SceneBuffers g_sceneBuffers;
+TextureWithSampler g_overlayCoverage;
+static Vec2<uint32_t> g_framebufferSize;
+static uint32_t g_framebufferGeneration = 0;
 
 // EFB -> XFB copy pipeline
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;
@@ -432,6 +437,20 @@ static TextureWithSampler create_normal_texture(uint32_t width, uint32_t height)
   auto texture = g_device.CreateTexture(&desc);
   auto view = texture.CreateView();
   return {.texture = std::move(texture), .view = std::move(view), .size = size, .format = NormalBufferFormat};
+}
+
+static TextureWithSampler create_motion_texture(Vec2<uint32_t> extent, const char* label) {
+  const wgpu::Extent3D size{extent.x, extent.y, 1};
+  const wgpu::TextureDescriptor desc{
+      .label = label,
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
+               wgpu::TextureUsage::CopyDst,
+      .size = size,
+      .format = MotionBufferFormat,
+  };
+  auto texture = g_device.CreateTexture(&desc);
+  auto view = texture.CreateView();
+  return {.texture = std::move(texture), .view = std::move(view), .size = size, .format = MotionBufferFormat};
 }
 
 bool enable_normal_buffer() {
@@ -1002,6 +1021,10 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
       requiredFeatures.push_back(wgpu::FeatureName::SharedTextureMemoryIOSurface);
       requiredFeatures.push_back(wgpu::FeatureName::SharedFenceMTLSharedEvent);
     }
+    if (dlss::installed(g_backendType, g_adapterInfo.vendorID) &&
+        g_adapter.HasFeature(wgpu::FeatureName::SharedTextureMemoryD3D12Resource)) {
+      requiredFeatures.push_back(wgpu::FeatureName::SharedTextureMemoryD3D12Resource);
+    }
 
     g_hasCoreFeatures = false;
     g_bcTexturesSupported = false;
@@ -1190,6 +1213,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_frameBufferResolved = {};
     g_depthBuffer = {};
     g_normalBuffer = {};
+    g_sceneBuffers = {};
+    g_overlayCoverage = {};
     g_CopyBindGroup = {};
     g_queue = {};
     g_device = {};
@@ -1222,6 +1247,8 @@ void shutdown() {
   g_frameBufferResolved = {};
   g_depthBuffer = {};
   g_normalBuffer = {};
+  g_sceneBuffers = {};
+  g_overlayCoverage = {};
   g_graphicsConfig.normalBuffer = false;
   g_queue = {};
   g_surface = {};
@@ -1251,6 +1278,76 @@ void drop_surface() noexcept {
   }
 }
 
+static void create_framebuffer(uint32_t width, uint32_t height) {
+  g_frameBuffer = create_render_texture(width, height, true);
+  g_frameBufferResolved = create_render_texture(width, height, false);
+  g_depthBuffer = create_depth_texture(width, height);
+  if (g_graphicsConfig.normalBuffer) {
+    g_normalBuffer = create_normal_texture(width, height);
+  }
+  g_CopyBindGroup = create_copy_bind_group(present_source());
+  ++g_framebufferGeneration;
+}
+
+Vec2<uint32_t> framebuffer_size() noexcept { return g_framebufferSize; }
+
+uint32_t framebuffer_generation() noexcept { return g_framebufferGeneration; }
+
+void set_framebuffer_layers(Vec2<uint32_t> output, Vec2<uint32_t> scene, bool overlayCoverage) {
+  if (g_frameBuffer.size.width != output.x || g_frameBuffer.size.height != output.y) {
+    create_framebuffer(output.x, output.y);
+  }
+  if (!g_sceneBuffers.color.texture || g_sceneBuffers.color.size.width != scene.x ||
+      g_sceneBuffers.color.size.height != scene.y) {
+    g_sceneBuffers = {
+        .color = create_render_texture(scene.x, scene.y, false),
+        .depth = create_depth_texture(scene.x, scene.y),
+        .motion = create_motion_texture(scene, "Scene motion"),
+        .copiedMotion = create_motion_texture(scene, "Copied scene motion"),
+    };
+  }
+  if (!overlayCoverage) {
+    g_overlayCoverage = {};
+  } else if (!g_overlayCoverage.texture || g_overlayCoverage.size.width != output.x ||
+             g_overlayCoverage.size.height != output.y) {
+    g_overlayCoverage = create_motion_texture(output, "Overlay coverage");
+  }
+}
+
+void remove_framebuffer_layers() {
+  g_sceneBuffers = {};
+  g_overlayCoverage = {};
+  if (g_framebufferSize.x != 0 && g_framebufferSize.y != 0 &&
+      (g_frameBuffer.size.width != g_framebufferSize.x || g_frameBuffer.size.height != g_framebufferSize.y)) {
+    create_framebuffer(g_framebufferSize.x, g_framebufferSize.y);
+  }
+}
+
+static constexpr std::array ErrorFilters{wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory,
+                                         wgpu::ErrorFilter::Internal};
+
+void push_error_scopes() {
+  for (const auto filter : ErrorFilters) {
+    g_device.PushErrorScope(filter);
+  }
+}
+
+bool pop_error_scopes(const char* what) {
+  bool good = true;
+  for (size_t i = 0; i < ErrorFilters.size(); ++i) {
+    const auto future = g_device.PopErrorScope(
+        wgpu::CallbackMode::WaitAnyOnly,
+        [&good, what](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView message) {
+          if (status == wgpu::PopErrorScopeStatus::Success && type != wgpu::ErrorType::NoError) {
+            Log.warn("{} failed: {}", what, message);
+            good = false;
+          }
+        });
+    good = g_instance.WaitAny(future, UINT64_MAX) == wgpu::WaitStatus::Success && good;
+  }
+  return good;
+}
+
 static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight,
                                       bool force) {
   if (!g_surface || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
@@ -1265,7 +1362,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   }
   const bool sizeChanged = g_graphicsConfig.surfaceConfiguration.width != nativeWidth ||
                            g_graphicsConfig.surfaceConfiguration.height != nativeHeight ||
-                           g_frameBuffer.size.width != width || g_frameBuffer.size.height != height;
+                           g_framebufferSize.x != width || g_framebufferSize.y != height;
   if (!force && !sizeChanged) {
     return;
   }
@@ -1283,13 +1380,8 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
     g_surface.Configure(&surfaceConfiguration);
   }
   gfx::presentation::reset_vblank_pacing();
-  g_frameBuffer = create_render_texture(width, height, true);
-  g_frameBufferResolved = create_render_texture(width, height, false);
-  g_depthBuffer = create_depth_texture(width, height);
-  if (g_graphicsConfig.normalBuffer) {
-    g_normalBuffer = create_normal_texture(width, height);
-  }
-  g_CopyBindGroup = create_copy_bind_group(present_source());
+  g_framebufferSize = {width, height};
+  create_framebuffer(width, height);
 }
 
 bool refresh_surface(bool recreate) {

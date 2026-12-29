@@ -9,6 +9,7 @@
 #include "../gfx/resources.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resource_cache.hpp"
+#include "../gfx/temporal.hpp"
 #include "../gfx/texture.hpp"
 #include "gx_fmt.hpp"
 
@@ -40,6 +41,17 @@ wgpu::Texture sEmptyTexture;
 wgpu::TextureView sEmptyTextureView;
 wgpu::BindGroupLayout sTextureBindGroupLayout;
 wgpu::PipelineLayout sPipelineLayout;
+// The same for passes with a motion target. Created once DLSS needs them.
+wgpu::BindGroupLayout sMotionBindGroupLayout;
+wgpu::PipelineLayout sMotionPipelineLayout;
+wgpu::BindGroup sMotionBindGroup;
+WGPUTextureView sCopiedMotionView = nullptr;
+std::mutex sMotionLayoutMutex;
+// One jitter for each of the last pictures, as their commands may still be waiting for submission.
+constexpr u32 JitterSlots = 64;
+constexpr u32 JitterStride = 256;
+wgpu::Buffer sJitterBuffer;
+u32 sJitterSlot = 0;
 
 std::atomic<int> sPendingViewportPolicy{-1};
 
@@ -266,6 +278,47 @@ Vec2<uint32_t> logical_fb_size() noexcept {
   return gfx::is_offscreen() ? gfx::get_render_target_size() : vi::configured_fb_size();
 }
 
+namespace {
+// The same mapping for the framebuffers DLSS uses. Functions of their own, and never inlined: next to the scale of
+// gfx::get_efb_scale a compiler that may approximate divisions does so in the original calculation as well, and copies
+// come out a pixel smaller, with DLSS or without.
+[[gnu::noinline]] gfx::Viewport map_layer_viewport(const gfx::Viewport& logicalViewport,
+                                                   Vec2<uint32_t> logicalSize) noexcept {
+  const auto [scaleX, scaleY] = gfx::get_efb_scale(logicalSize);
+  const gfx::Viewport viewport{
+      .left = logicalViewport.left * scaleX,
+      .top = logicalViewport.top * scaleY,
+      .width = logicalViewport.width * scaleX,
+      .height = logicalViewport.height * scaleY,
+      .znear = logicalViewport.znear,
+      .zfar = logicalViewport.zfar,
+  };
+  if (gfx::is_offscreen()) {
+    return viewport;
+  }
+  // What is drawn in framebuffer pixels stays exact all the same (see DrawPlacement). The 2D layers over a scene end
+  // where the scene does.
+  return gfx::temporal::on_whole_pixels(viewport, gfx::motion_target() != gfx::MotionTarget::None
+                                                      ? gfx::temporal::EfbLayer::Scene
+                                                      : gfx::temporal::EfbLayer::Output);
+}
+
+[[gnu::noinline]] gfx::ClipRect map_layer_scissor(const gfx::ClipRect& logicalScissor, Vec2<uint32_t> logicalSize,
+                                                  Vec2<uint32_t> targetSize) noexcept {
+  const auto [scaleX, scaleY] = gfx::get_efb_scale(logicalSize);
+  const auto edge = [](int32_t position, float scale, int32_t first, uint32_t last) {
+    const float mapped = static_cast<float>(position) * scale;
+    return std::clamp(static_cast<int32_t>(std::ceil(mapped - gfx::temporal::PixelMiddle)), first,
+                      static_cast<int32_t>(last));
+  };
+  const int32_t left = edge(logicalScissor.x, scaleX, 0, targetSize.x);
+  const int32_t top = edge(logicalScissor.y, scaleY, 0, targetSize.y);
+  const int32_t right = edge(logicalScissor.x + logicalScissor.width, scaleX, left, targetSize.x);
+  const int32_t bottom = edge(logicalScissor.y + logicalScissor.height, scaleY, top, targetSize.y);
+  return {.x = left, .y = top, .width = right - left, .height = bottom - top};
+}
+} // namespace
+
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
     return logicalViewport;
@@ -275,6 +328,10 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
   const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return logicalViewport;
+  }
+
+  if (gfx::temporal::active()) {
+    return map_layer_viewport(logicalViewport, {logicalFbWidth, logicalFbHeight});
   }
 
   const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
@@ -298,6 +355,10 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return logicalScissor;
+  }
+
+  if (gfx::temporal::active()) {
+    return map_layer_scissor(logicalScissor, {logicalFbWidth, logicalFbHeight}, {targetWidth, targetHeight});
   }
 
   const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
@@ -421,11 +482,37 @@ gfx::Viewport mapped_render_viewport() noexcept {
   return map_logical_viewport(shifted);
 }
 
+DrawPlacement draw_placement() noexcept {
+  const auto& viewport = g_gxState.logicalViewport;
+  DrawPlacement placement{
+      .guestOrigin = {viewport.left, viewport.top},
+      .origin = {g_gxState.renderViewport.left, g_gxState.renderViewport.top},
+      .scale = {1.f, 1.f},
+  };
+  if (has_scissor_offset()) {
+    const auto offset = offset_scissor();
+    placement.guestOrigin.x -= static_cast<f32>(offset.xOff);
+    placement.guestOrigin.y -= static_cast<f32>(offset.yOff);
+  }
+  if (g_gxState.viewportPolicy != AURORA_VIEWPORT_NATIVE) {
+    placement.scale = gfx::get_efb_scale(logical_fb_size());
+  }
+  return placement;
+}
+
 gfx::ClipRect mapped_render_scissor() noexcept {
   if (!has_scissor_offset()) {
     return map_logical_scissor(g_gxState.logicalScissor);
   }
   return map_logical_scissor(offset_scissor().rect);
+}
+
+void refresh_render_area() noexcept {
+  g_gxState.renderViewport = mapped_render_viewport();
+  g_gxState.renderScissor = mapped_render_scissor();
+  g_gxState.dirty |= DirtyUniform;
+  gfx::set_viewport(g_gxState.renderViewport);
+  gfx::set_scissor(g_gxState.renderScissor);
 }
 
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
@@ -462,6 +549,96 @@ void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
   gfx::set_scissor(scissor);
 }
 
+namespace {
+// Pipelines are built on several threads.
+void create_motion_layouts() {
+  std::lock_guard lock{sMotionLayoutMutex};
+  if (sMotionPipelineLayout) {
+    return;
+  }
+  const std::array entries{
+      wgpu::BindGroupLayoutEntry{
+          .binding = 0,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .texture = {.sampleType = wgpu::TextureSampleType::UnfilterableFloat,
+                      .viewDimension = wgpu::TextureViewDimension::e2D},
+      },
+      wgpu::BindGroupLayoutEntry{
+          .binding = 1,
+          .visibility = wgpu::ShaderStage::Vertex,
+          .buffer = {.type = wgpu::BufferBindingType::Uniform,
+                     .hasDynamicOffset = true,
+                     .minBindingSize = sizeof(Vec4<float>)},
+      },
+  };
+  const wgpu::BindGroupLayoutDescriptor groupDescriptor{
+      .label = "Motion bind group layout",
+      .entryCount = entries.size(),
+      .entries = entries.data(),
+  };
+  sMotionBindGroupLayout = g_device.CreateBindGroupLayout(&groupDescriptor);
+  const std::array layouts{
+      gfx::detail::resources().staticBindGroupLayout,
+      gfx::detail::resources().uniformBindGroupLayout,
+      sTextureBindGroupLayout,
+      sMotionBindGroupLayout,
+  };
+  const wgpu::PipelineLayoutDescriptor descriptor{
+      .label = "GX pipeline layout with motion",
+      .bindGroupLayoutCount = layouts.size(),
+      .bindGroupLayouts = layouts.data(),
+      .immediateSize = sizeof(DrawImmediateData),
+  };
+  sMotionPipelineLayout = g_device.CreatePipelineLayout(&descriptor);
+}
+} // namespace
+
+void change_scene_jitter(u32 slot, Vec2<float> pixels, float wayMade) noexcept {
+  // The shift in clip space, once divided by the viewport's size.
+  const Vec4<float> value{2.f * pixels.x, -2.f * pixels.y, wayMade, 0.f};
+  webgpu::g_queue.WriteBuffer(sJitterBuffer, uint64_t{slot} * JitterStride, &value, sizeof(value));
+}
+
+u32 set_scene_jitter(Vec2<float> pixels, float wayMade) noexcept {
+  if (!sJitterBuffer) {
+    const wgpu::BufferDescriptor descriptor{
+        .label = "Scene jitter",
+        .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+        .size = uint64_t{JitterSlots} * JitterStride,
+    };
+    sJitterBuffer = g_device.CreateBuffer(&descriptor);
+  }
+  sJitterSlot = (sJitterSlot + 1) % JitterSlots;
+  change_scene_jitter(sJitterSlot, pixels, wayMade);
+  return sJitterSlot;
+}
+
+MotionBindGroup motion_bind_group() {
+  const auto& view = webgpu::g_sceneBuffers.copiedMotion.view;
+  if (view.Get() != sCopiedMotionView) {
+    create_motion_layouts();
+    const std::array entries{
+        wgpu::BindGroupEntry{.binding = 0, .textureView = view},
+        wgpu::BindGroupEntry{.binding = 1, .buffer = sJitterBuffer, .size = sizeof(Vec4<float>)},
+    };
+    const wgpu::BindGroupDescriptor descriptor{
+        .label = "Motion bind group",
+        .layout = sMotionBindGroupLayout,
+        .entryCount = entries.size(),
+        .entries = entries.data(),
+    };
+    sMotionBindGroup = view ? g_device.CreateBindGroup(&descriptor) : wgpu::BindGroup{};
+    sCopiedMotionView = view.Get();
+  }
+  return {.group = sMotionBindGroup, .offset = sJitterSlot * JitterStride};
+}
+
+void release_motion_bind_group() noexcept {
+  sMotionBindGroup = {};
+  // Together with the group that kept it alive: a new view can get the address of the old one.
+  sCopiedMotionView = nullptr;
+}
+
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[static_cast<size_t>(id)]; }
 
 wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
@@ -491,6 +668,27 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
                          : wgpu::ColorWriteMask::None,
     };
   }
+  // The shader decides per pixel whether its motion replaces what is there, and says so in alpha.
+  constexpr wgpu::BlendComponent replaceByAlpha{
+      .operation = wgpu::BlendOperation::Add,
+      .srcFactor = wgpu::BlendFactor::SrcAlpha,
+      .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha,
+  };
+  constexpr wgpu::BlendState motionBlend{.color = replaceByAlpha, .alpha = replaceByAlpha};
+  bool motion = false;
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    if (layout.colorAttachments[i].semantic != gfx::ColorAttachmentSemantic::Motion) {
+      continue;
+    }
+    motion = true;
+    if (options.colorUpdate) {
+      colorTargets[i].blend = &motionBlend;
+      colorTargets[i].writeMask = wgpu::ColorWriteMask::Red | wgpu::ColorWriteMask::Green;
+    }
+  }
+  if (motion) {
+    create_motion_layouts();
+  }
   colorTargets[gfx::SceneColorAttachmentIndex].blend = &blendState;
   colorTargets[gfx::SceneColorAttachmentIndex].writeMask = to_write_mask(options.colorUpdate, options.alphaUpdate);
   const wgpu::FragmentState fragmentState{
@@ -501,7 +699,7 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
   };
   const wgpu::RenderPipelineDescriptor descriptor{
       .label = label,
-      .layout = sPipelineLayout,
+      .layout = motion ? sMotionPipelineLayout : sPipelineLayout,
       .vertex =
           {
               .module = shader,
@@ -787,6 +985,11 @@ void initialize() noexcept {
 void shutdown() noexcept {
   // TODO we should probably store this all in g_state.gx instead
   sTextureBindGroupLayout = {};
+  sMotionBindGroupLayout = {};
+  sMotionPipelineLayout = {};
+  sMotionBindGroup = {};
+  sCopiedMotionView = nullptr;
+  sJitterBuffer = {};
   for (auto& item : g_gxState.textures) {
     item.ref.reset();
   }

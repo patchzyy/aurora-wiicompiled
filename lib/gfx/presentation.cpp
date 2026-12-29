@@ -4,6 +4,7 @@
 #include "picture_clock.hpp"
 #include "render_worker.hpp"
 #include "resources.hpp"
+#include "temporal.hpp"
 #include "window_watch.hpp"
 #include "../dawn/BackendBinding.hpp"
 #include "../gx/frame_interpolation.hpp"
@@ -310,6 +311,11 @@ void report_picture_wait(uint64_t waitNanos, uint64_t latestNanos) noexcept {
 bool take_display_full() noexcept {
   const bool windowFull = std::exchange(g_windowFull, false);
   return std::exchange(g_displayFull, false) || windowFull;
+}
+
+bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
+  const uint64_t period = window::refresh_period_nanos();
+  return period == 0 || intervalNanos == 0 || period * 20 < intervalNanos * 19;
 }
 
 std::optional<VBlankGrid> display_vblank_grid() noexcept {
@@ -690,7 +696,7 @@ PictureTimes picture_times(uint64_t spacingNanos) noexcept {
 bool blends_pictures() noexcept {
   const uint64_t step = step_nanos();
   const uint64_t spacing = wanted_spacing(step);
-  if (spacing == 0 || g_pictureBudget.stride() == 0) {
+  if (spacing == 0 || temporal::state().generatedFrames != 0 || g_pictureBudget.stride() == 0) {
     return false;
   }
   const uint64_t refresh = window::refresh_period_nanos();
@@ -698,9 +704,15 @@ bool blends_pictures() noexcept {
   return !is_frame_rate(refresh != 0 ? std::max(spacing, refresh) : spacing, step);
 }
 
+bool usually_several_pictures() noexcept {
+  const uint64_t step = step_nanos();
+  const uint64_t spacing = std::max(wanted_spacing(step), window::refresh_period_nanos()) * g_pictureBudget.stride();
+  return blends_pictures() && spacing * 3 < step * 2;
+}
+
 uint32_t step_retraces() noexcept {
-  // Between one and two of them, at 60 Hz as at 50. More than two would be a game that
-  // nearly stands still.
+  // Between one and two of them, at 60 Hz as at 50. The schedule's interval may itself be two. More than two would be a
+  // game that nearly stands still.
   constexpr uint64_t LongestSingle = 29'000'000;
   return step_nanos() > LongestSingle ? 2 : 1;
 }
@@ -943,6 +955,10 @@ void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos) {
 
 bool aurora_display_shows_interpolation() {
   using namespace aurora::gfx::presentation;
+  if (aurora_get_dlss_expected_generated_frames() != 0) {
+    // Those only come between two frames.
+    return display_shows_interpolation(g_nativeIntervalNanos.load(std::memory_order_relaxed));
+  }
   const uint64_t refresh = aurora::window::refresh_period_nanos();
   const uint64_t step = step_nanos();
   return refresh == 0 || step == 0 || !is_frame_rate(refresh, step);

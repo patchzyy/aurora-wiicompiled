@@ -52,7 +52,9 @@ bool is_alpha_bump_channel(GXChannelID id) { return id == GX_ALPHA_BUMP || id ==
 Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
   auto width = static_cast<float>(tex.texObj.width());
   auto height = static_cast<float>(tex.texObj.height());
-  float vpBias = 0.f;
+  // Rendered smaller and rebuilt at full size, the scene needs the detail of the full size. Mip levels made by hand are
+  // chosen by distance and stay where they are.
+  float vpBias = gfx::scene_mip_bias();
   if (tex.ref && tex.ref->hasArbitraryMips) {
     const float viewportScale =
         std::min(g_gxState.renderViewport.width / std::max(g_gxState.logicalViewport.width, 1.f),

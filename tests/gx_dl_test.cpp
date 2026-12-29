@@ -2,6 +2,9 @@
 
 #include "aurora/dl.hpp"
 #include "dolphin/gx/GXAurora.h"
+#include "gfx/recording.hpp"
+#include "gfx/temporal.hpp"
+#include "gx/frame_interpolation.hpp"
 #include "gx/pipeline.hpp"
 #include "gfx/resources.hpp"
 #include <aurora/gfx.h>
@@ -20,6 +23,8 @@ extern bool mergeDraws;
 extern uint64_t guestGeneration;
 extern size_t generationSpan;
 } // namespace testing
+extern MotionTarget g_testMotionTarget;
+extern DrawLayer g_testDrawLayer;
 } // namespace aurora::gfx
 
 namespace {
@@ -439,4 +444,105 @@ TEST_F(GXFifoTest, BeginIndexed_RecordsDisplayList) {
   EXPECT_EQ(aurora::gfx::g_testDrawCount, 1u);
   EXPECT_EQ(aurora::gfx::g_testLastDraw.vtxCount, 3u);
   EXPECT_EQ(aurora::gfx::g_testLastDraw.indexCount, 3u);
+}
+
+// A frame drawn for DLSS, in the scene's pass until a test says otherwise.
+class GXDlssTest : public GXFifoTest {
+protected:
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    aurora::gfx::temporal::detail::g_state = {.active = true, .scene = {.visible = {608, 456}}};
+    aurora::gfx::temporal::detail::g_sceneDepthStart = 0.16f;
+    aurora::gx::detail::g_frameInterpolationRecording = true;
+    aurora::gfx::g_testMotionTarget = aurora::gfx::MotionTarget::Scene;
+  }
+
+  void TearDown() override {
+    aurora::gfx::temporal::detail::g_state = {};
+    aurora::gfx::temporal::detail::g_sceneDepthStart = 2.f;
+    aurora::gx::detail::g_frameInterpolationRecording = false;
+    aurora::gfx::g_testMotionTarget = aurora::gfx::MotionTarget::None;
+    GXFifoTest::TearDown();
+  }
+
+  // What the shader is told about a triangle drawn like this.
+  u32 motion_of(GXProjectionType projection, float nearDepth, float farDepth, float height = 456.f) {
+    const float matrix[4][4] = {{1.8f, 0, 0, 0}, {0, 2.4f, 0, 0}, {0, 0, -0.001f, -1.f}, {0, 0, -1.f, 0}};
+    GXSetProjection(matrix, projection);
+    GXSetViewport(0, 0, 608, height, nearDepth, farDepth);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+    for (int i = 0; i < 3; ++i) {
+      GXPosition3f32(static_cast<f32>(i), 0.f, 0.f);
+    }
+    GXEnd();
+    aurora::gfx::g_testLastDraw = {};
+    decode_fifo(capture_fifo());
+    return aurora::gfx::g_testLastDraw.immediateData.motion;
+  }
+
+  static aurora::gx::MotionMode mode(u32 word) {
+    return static_cast<aurora::gx::MotionMode>(word >> aurora::gx::MotionModeShift);
+  }
+};
+
+TEST_F(GXDlssTest, SortsDrawsByTheirDepthRange) {
+  using aurora::gfx::DrawLayer;
+  motion_of(GX_PERSPECTIVE, 0.16f, 1.f);
+  EXPECT_EQ(aurora::gfx::g_testDrawLayer, DrawLayer::Scene);
+  motion_of(GX_ORTHOGRAPHIC, 0.01f, 0.11f);
+  EXPECT_EQ(aurora::gfx::g_testDrawLayer, DrawLayer::Overlay);
+  // Reaches from in front of the scene into it, like the characters in menus.
+  motion_of(GX_PERSPECTIVE, 0.11f, 0.91f);
+  EXPECT_EQ(aurora::gfx::g_testDrawLayer, DrawLayer::Unknown);
+}
+
+TEST_F(GXDlssTest, TellsTheShaderHowADrawMoves) {
+  using namespace aurora::gx;
+  GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+  GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_COPY);
+  const u32 solid = motion_of(GX_PERSPECTIVE, 0.16f, 1.f);
+  EXPECT_EQ(mode(solid), MotionMode::Moved);
+  EXPECT_TRUE(solid & MotionJittered);
+  EXPECT_FALSE(solid & (MotionPlaced | MotionPartialView));
+  EXPECT_EQ(solid & MotionRowsMask, 48u);
+  EXPECT_TRUE(motion_of(GX_PERSPECTIVE, 0.16f, 1.f, 228.f) & MotionPartialView);
+
+  GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_COPY);
+  const u32 veil = motion_of(GX_PERSPECTIVE, 0.16f, 1.f);
+  EXPECT_EQ(mode(veil), MotionMode::MovedWhereOpaque);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_COPY);
+  const u32 glow = motion_of(GX_PERSPECTIVE, 0.16f, 1.f);
+  EXPECT_EQ(mode(glow), MotionMode::MovedWhereBright);
+  EXPECT_TRUE(glow & MotionScaledByAlpha);
+
+  // Once they are where they end up, the same pixels stand still, and no others.
+  EXPECT_EQ(mode(still_motion(solid)), MotionMode::Still);
+  EXPECT_EQ(mode(still_motion(veil)), MotionMode::StillWhereOpaque);
+  EXPECT_EQ(mode(still_motion(glow)), MotionMode::StillWhereBright);
+  EXPECT_TRUE(still_motion(solid) & MotionJittered);
+  EXPECT_TRUE(still_motion(glow) & MotionScaledByAlpha);
+  EXPECT_EQ(still_motion(solid) & MotionRowsMask, 0u);
+
+  // Pixels put back in place do not follow the camera, and have no movement of their own.
+  const u32 flat = motion_of(GX_ORTHOGRAPHIC, 0.16f, 1.f);
+  EXPECT_EQ(mode(flat), MotionMode::None);
+  EXPECT_TRUE(flat & MotionPlaced);
+  EXPECT_EQ(still_motion(flat), flat);
+  EXPECT_FALSE(flat & MotionJittered);
+
+  // Depth alone still has to land on the same pixels.
+  GXSetColorUpdate(GX_FALSE);
+  const u32 depthOnly = motion_of(GX_PERSPECTIVE, 0.16f, 1.f);
+  EXPECT_EQ(mode(depthOnly), MotionMode::None);
+  EXPECT_TRUE(depthOnly & MotionJittered);
+  GXSetColorUpdate(GX_TRUE);
+
+  aurora::gfx::g_testMotionTarget = aurora::gfx::MotionTarget::Coverage;
+  EXPECT_EQ(mode(motion_of(GX_ORTHOGRAPHIC, 0.01f, 0.11f)), MotionMode::CoversAdded);
+  aurora::gfx::g_testMotionTarget = aurora::gfx::MotionTarget::None;
+  EXPECT_EQ(motion_of(GX_PERSPECTIVE, 0.16f, 1.f), 0u);
 }

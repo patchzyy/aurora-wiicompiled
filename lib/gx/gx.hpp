@@ -76,17 +76,86 @@ enum DirtyFlag : u8 {
   DirtyAll = DirtyPipeline | DirtyTextures | DirtyUniform | DirtyImmediates,
 };
 
+// What a draw writes into the target with ColorAttachmentSemantic::Motion.
+enum class MotionMode : u32 {
+  None,
+  // The way from the previous frame, by the rows staged in the storage buffer: of every pixel, of those where a blended
+  // draw hides most of what is behind it, or of those an additive one makes bright.
+  Moved,
+  MovedWhereOpaque,
+  MovedWhereBright,
+  // No movement, of the same pixels.
+  Still,
+  StillWhereOpaque,
+  StillWhereBright,
+  // A picture copied from the framebuffer and drawn back in place: what its pixels had when it was copied.
+  Copied,
+  // For the 2D layers: how much they cover.
+  Covers,
+  CoversBlended,
+  CoversAdded,
+};
+// DrawImmediateData::motion: the mode, four flags, and the place of the staged rows or DrawPlacement in words.
+constexpr u32 MotionModeShift = 28;
+// The view is only a part of the picture, and what comes from outside of it has no past.
+constexpr u32 MotionPartialView = 1u << 27;
+// The brightness of an additive draw is scaled by its alpha.
+constexpr u32 MotionScaledByAlpha = 1u << 26;
+// Seen through the scene's camera, and so shifted by the picture's jitter.
+constexpr u32 MotionJittered = 1u << 25;
+// Drawn in framebuffer pixels: placed by a staged DrawPlacement.
+constexpr u32 MotionPlaced = 1u << 24;
+constexpr u32 MotionRowsMask = MotionPlaced - 1;
+
+// DrawImmediateData::motion of a draw that is already where it ends up: a mode that moves becomes the one that does
+// not.
+constexpr u32 still_motion(u32 motion) noexcept {
+  const u32 mode = motion >> MotionModeShift;
+  if (mode < static_cast<u32>(MotionMode::Moved) || mode > static_cast<u32>(MotionMode::MovedWhereBright)) {
+    return motion;
+  }
+  const u32 still = mode - static_cast<u32>(MotionMode::Moved) + static_cast<u32>(MotionMode::Still);
+  return (motion & (MotionJittered | MotionScaledByAlpha)) | still << MotionModeShift;
+}
+
+// Where a draw in framebuffer pixels goes. Mostly these put copied pixels back where they came from, so an edge between
+// two of the guest's pixels has to lie where it lies for a copy (map_logical_scissor). A viewport on whole pixels alone
+// leaves smaller rectangles in it off by up to one, and one that is not is cut off by the hardware.
+struct DrawPlacement {
+  // The viewport's upper left corner in the guest's pixels and in the target's.
+  Vec2<f32> guestOrigin;
+  Vec2<f32> origin;
+  // Target pixels per guest pixel.
+  Vec2<f32> scale;
+};
+static_assert(sizeof(DrawPlacement) == 24);
+
 struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  // Zero while no motion target is attached.
+  u32 motion = 0;
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
 static_assert(sizeof(DrawImmediateData) == 64);
 
 extern wgpu::BindGroup g_emptyTextureBindGroup;
+// Group 3 of pipelines with a motion target, with its one dynamic offset: the motion of a copied picture, and the shift
+// of the scene in the picture being encoded. Render worker only.
+struct MotionBindGroup {
+  wgpu::BindGroup group;
+  u32 offset = 0;
+};
+MotionBindGroup motion_bind_group();
+// Lets go of the copied motion, with the render worker idle.
+void release_motion_bind_group() noexcept;
+// For the pictures encoded from now on: the shift of the scene in pixels to the right and down, and how much of the way
+// since the previous frame had already been made in the last picture shown. Returns where they are kept, to change them
+// until a picture's commands are submitted. Render worker only.
+u32 set_scene_jitter(Vec2<float> pixels, float wayMade) noexcept;
+void change_scene_jitter(u32 slot, Vec2<float> pixels, float wayMade) noexcept;
 
 template <typename Arg, Arg Default>
 struct TevPass {
@@ -443,6 +512,8 @@ struct GXState {
   absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
   // Display copy target, presented instead of the EFB when the frame produced one.
   gfx::TextureHandle displayCopyTexture;
+  // DLSS Frame Generation: the same without the 2D layers.
+  gfx::TextureHandle displayCopyWithoutOverlay;
   bool displayCopyProduced = false;
 
   // Cache state
@@ -482,8 +553,11 @@ void evict_tlut_object(u32 tlutObjId) noexcept;
 Vec2<uint32_t> logical_fb_size() noexcept;
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept;
 gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept;
+DrawPlacement draw_placement() noexcept;
 // Render-target viewport and scissor for the current logical state, including the scissor box offset.
 gfx::Viewport mapped_render_viewport() noexcept;
+// Maps the guest's viewport and scissor again, after the render target has changed.
+void refresh_render_area() noexcept;
 gfx::ClipRect mapped_render_scissor() noexcept;
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
 void set_render_viewport(const gfx::Viewport& viewport) noexcept;
@@ -601,7 +675,8 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
                                     wgpu::ShaderModule shader, const char* label) noexcept;
 std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment = UINT32_MAX) noexcept;
+                                uint32_t normalAttachment = UINT32_MAX,
+                                uint32_t motionAttachment = UINT32_MAX) noexcept;
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
                                 DstAlphaMode dstAlphaMode) noexcept;
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept;
