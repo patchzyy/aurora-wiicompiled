@@ -500,7 +500,24 @@ bool TevNormalized::test(GXTevAlphaArg arg) const noexcept {
   }
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+namespace {
+// only ever writes front to back: the block usually goes straight into write-combined memory.
+struct UniformWriter {
+  u8* begin;
+  u8* out = begin;
+
+  template <typename T>
+  void append(const T& value) noexcept {
+    std::memcpy(out, &value, sizeof(T));
+    out += sizeof(T);
+  }
+  [[nodiscard]] size_t size() const noexcept { return out - begin; }
+};
+} // namespace
+
+// returns the bytes written, at most uniformSize.
+static size_t fill_uniform(u8* block, const ShaderInfo& info) noexcept {
+  UniformWriter buf{block};
   buf.append<f32>(g_gxState.renderViewport.width);
   buf.append<f32>(g_gxState.renderViewport.height);
   buf.append<f32>(g_gxState.logicalViewport.width);
@@ -629,6 +646,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
   CHECK(gfx::align_uniform(buf.size()) == info.uniformSize, "uniform block is {} bytes, layout says {}", buf.size(),
         info.uniformSize);
+  return buf.size();
 }
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
@@ -638,11 +656,10 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   if (mapped.empty()) {
     return {};
   }
-  ByteBuffer buf{mapped.data(), mapped.size()};
-  fill_uniform(buf, info);
+  const size_t size = fill_uniform(mapped.data(), info);
   // The mapping is not cleared and uniformSize is an aligned upper bound, so clear what fill_uniform left.
-  std::memset(mapped.data() + buf.size(), 0, mapped.size() - buf.size());
-  range.size = static_cast<uint32_t>(buf.size());
+  std::memset(mapped.data() + size, 0, mapped.size() - size);
+  range.size = static_cast<uint32_t>(size);
   return range;
 }
 
@@ -650,7 +667,7 @@ gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
   ZoneScoped;
   scratch.clear();
   scratch.reserve_extra(info.uniformSize);
-  fill_uniform(scratch, info);
+  scratch.append_uninitialized(fill_uniform(scratch.data(), info));
   return gfx::push_uniform(scratch.data(), scratch.size());
 }
 } // namespace aurora::gx

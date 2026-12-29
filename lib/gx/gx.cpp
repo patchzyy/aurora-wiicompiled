@@ -527,14 +527,11 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   ZoneScoped;
 
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
-  config.shaderConfig = {};
 	config.shaderConfig.forceAlphaOne = !g_gxState.colorUpdate && g_gxState.alphaUpdate &&
 		g_gxState.dstAlpha != UINT32_MAX && g_gxState.dstAlpha != 0;
   config.shaderConfig.fogType = g_gxState.fog.type;
 	config.shaderConfig.zTextureOp = g_gxState.zTextureOp;
-	if (g_gxState.zTextureOp != GX_ZT_DISABLE) {
-		config.shaderConfig.zTextureFormat = g_gxState.zTextureFormat;
-	}
+	config.shaderConfig.zTextureFormat = g_gxState.zTextureOp != GX_ZT_DISABLE ? g_gxState.zTextureFormat : 0;
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
@@ -611,9 +608,16 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       stage.kaSel = GX_TEV_KASEL_1;
     }
   }
+  for (u32 i = g_gxState.numTevStages; i < config.shaderConfig.tevStageCount; ++i) {
+    config.shaderConfig.tevStages[i] = {};
+  }
   config.shaderConfig.tevStageCount = g_gxState.numTevStages;
-  for (u8 i = 0; i < g_gxState.numIndStages; ++i) {
+  for (u8 i = 0; i < MaxIndStages; ++i) {
     auto& indStage = config.shaderConfig.indStages[i];
+    if (i >= g_gxState.numIndStages) {
+      indStage = {};
+      continue;
+    }
     indStage = g_gxState.indStages[i];
     if (underlying(indStage.texCoordId) >= g_gxState.numTexGens) {
       indStage.texCoordId = GX_TEXCOORD0;
@@ -631,8 +635,12 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       };
     }
   }
-  for (u8 i = 0; i < g_gxState.numTexGens; ++i) {
+  for (u8 i = 0; i < MaxTexCoord; ++i) {
     auto& tcg = config.shaderConfig.tcgs[i];
+    if (i >= g_gxState.numTexGens) {
+      tcg = {};
+      continue;
+    }
     tcg = g_gxState.tcgs[i];
     if (tcg.type < GX_TG_BUMP0 || tcg.type > GX_TG_BUMP7 || tcg.embossSrc >= g_gxState.numTexGens) {
       tcg.embossSrc = 0;
@@ -642,9 +650,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       tcg.normalize = false;
     }
   }
-  if (g_gxState.alphaCompare) {
-    config.shaderConfig.alphaCompare = g_gxState.alphaCompare;
-  }
+  config.shaderConfig.alphaCompare = g_gxState.alphaCompare ? g_gxState.alphaCompare : AlphaCompare{};
   const auto cullMode = config.shaderConfig.lineMode == 0 ? g_gxState.cullMode : GX_CULL_NONE;
   const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(cullMode);
   const bool hasAlpha = efb_has_alpha(g_gxState.pixelFmt);
@@ -660,23 +666,20 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config = {
-      .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
-      .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
-      .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
-      .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
-      .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
-  };
+  config.depthFunc = g_gxState.depthFunc;
+  config.cullMode = cullMode;
+  config.blendMode = g_gxState.blendMode;
+  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
+  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendOp = g_gxState.blendOp;
+  config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
+  config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
+  config.depthCompare = g_gxState.depthCompare;
+  config.depthUpdate = g_gxState.depthUpdate;
+  config.alphaUpdate = alphaUpdate;
+  config.colorUpdate = g_gxState.colorUpdate;
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {

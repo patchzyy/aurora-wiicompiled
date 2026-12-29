@@ -587,6 +587,7 @@ struct BlendFunc {
 };
 // clears what the mode ignores and turns logic ops into plain blends, all but GX_LO_OR.
 BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op) noexcept;
+// `config` must be default or hold the result of an earlier call: only what that one set is reset.
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
 // UINT32_MAX without one
 uint32_t normal_attachment(const gfx::RenderTargetLayout& layout) noexcept;

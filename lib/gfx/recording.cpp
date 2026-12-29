@@ -572,6 +572,7 @@ void restore_efb() {
       pass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
     }
     pass.clearDepth = false;
+    pass.commands.reserve(2048);
   }
   ++g_recorder.currentRenderPass;
   set_efb_targets(current_render_passes()[g_recorder.currentRenderPass]);
@@ -622,6 +623,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   set_efb_targets(pass);
   pass.colorAttachments[SceneColorAttachmentIndex].clearValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
+  pass.commands.reserve(2048);
   if (g_recorder.efbView.Get() != webgpu::g_frameBuffer.view.Get()) {
     g_recorder.efbView = webgpu::g_frameBuffer.view;
     g_recorder.efbDrawn = {};

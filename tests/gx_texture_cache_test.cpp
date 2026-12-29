@@ -5,6 +5,10 @@
 #include <aurora/gfx.h>
 #include <gtest/gtest.h>
 #include <xxhash.h>
+#ifdef AURORA_XXHASH_DISPATCH
+#define XXH_DISPATCH_DISABLE_REPLACE
+#include <xxh_x86dispatch.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1056,5 +1060,30 @@ TEST_F(GxTextureCacheTest, CopyDestinationNeverReceivesStaleStreamingPixels) {
   EXPECT_EQ(g_gxState.textures[0].ref, streaming);
   EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
 }
+
+#ifdef AURORA_XXHASH_DISPATCH
+TEST(TextureHashTest, DispatchedDigestsMatchThePlainOnes) {
+  std::vector<uint8_t> bytes(64 * 1024 + 64);
+  uint32_t value = 1;
+  for (auto& byte : bytes) {
+    value = value * 1664525 + 1013904223;
+    byte = static_cast<uint8_t>(value >> 24);
+  }
+  const auto expect_same = [&](size_t offset, size_t size) {
+    const auto* data = bytes.data() + offset;
+    EXPECT_TRUE(XXH128_isEqual(XXH3_128bits_dispatch(data, size), XXH3_128bits(data, size)))
+        << "offset " << offset << " size " << size;
+  };
+  // every short length and tail, over the first few 1024 byte blocks
+  for (size_t size = 0; size <= 4200; ++size) {
+    expect_same(size % 64, size);
+  }
+  for (const size_t size : {8192, 32768, 65535, 65536}) {
+    for (const size_t offset : {0, 1, 32, 63}) {
+      expect_same(offset, size);
+    }
+  }
+}
+#endif
 } // namespace
 } // namespace aurora::gx

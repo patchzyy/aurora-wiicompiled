@@ -23,6 +23,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -79,18 +80,27 @@ const IndexPatterns& index_patterns() {
   return patterns;
 }
 
-u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
-  const size_t offset = buf.size();
+constexpr size_t IndexBlock = 8;
+
+// Appends a merged draw's indices at `out`, which needs room for a block past them.
+u32 prepare_idx_buffer(u16*& out, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
   if (prim == GX_TRIANGLES) {
-    buf.append_uninitialized(vtxCount * sizeof(u16));
-    auto* out = reinterpret_cast<u16*>(buf.data() + offset);
     std::iota(out, out + vtxCount, vtxStart);
+    out += vtxCount;
     return vtxCount;
   }
+  // whole blocks keep short strips free of loop overhead. a merged draw has too few vertices to use up its
+  // pattern, so the last block still reads inside the table.
   const auto pattern = index_patterns().pattern(prim, vtxCount);
-  buf.append_uninitialized(pattern.size_bytes());
-  auto* out = reinterpret_cast<u16*>(buf.data() + offset);
-  std::transform(pattern.begin(), pattern.end(), out, [vtxStart](u16 i) { return u16(i + vtxStart); });
+  for (size_t i = 0; i < pattern.size(); i += IndexBlock) {
+    std::array<u16, IndexBlock> block;
+    std::memcpy(block.data(), pattern.data() + i, sizeof(block));
+    for (u16& index : block) {
+      index += vtxStart;
+    }
+    std::memcpy(out + i, block.data(), sizeof(block));
+  }
+  out += pattern.size();
   return static_cast<u32>(pattern.size());
 }
 
@@ -127,18 +137,25 @@ struct FogRangeLutEntry {
 constexpr size_t MaxFogRangeLuts = 32;
 std::vector<FogRangeLutEntry> sFogRangeLuts;
 
+// what a pipeline config resolves to on one render target layout.
+struct DrawPipeline {
+  ShaderInfo shaderInfo{};
+  gfx::PipelineRef ref{};
+  gfx::PipelineRef uberRef = 0; // looked up once a draw needs it
+  bool ready = false;
+};
+
 struct DrawCache {
   uint64_t targetLayoutKey = 0;
   PipelineConfig config{};
-  ShaderInfo shaderInfo{};
-  gfx::PipelineRef pipelineRef{};
-  gfx::PipelineRef uberPipelineRef = 0; // looked up once a draw needs it
-  bool pipelineReady = false;
+  // the pipeline cache never drops a pipeline while it runs, so these stay valid until it shuts down.
+  absl::flat_hash_map<HashType, std::unique_ptr<DrawPipeline>> pipelines;
+  DrawPipeline* pipeline = nullptr;
   GXBindGroups bindGroups{};
   uint64_t bindGeneration = 0;
+  bool texturesResolved = false; // since the uniform block was built
   GXVtxFmt fmt = GX_MAX_VTXFMT;
   u8 lineMode = 0;
-  bool hasPipeline = false;
   gfx::Range uniformRange{};
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
@@ -309,10 +326,23 @@ gfx::Range push_fog_range_lut(const FogRangeLutKey& key) {
   return gfx::push_storage(reinterpret_cast<const u8*>(lut.data()), lut.size() * sizeof(f32));
 }
 
+// TEV stages past the count always hold their defaults, so the key skips them.
+HashType draw_pipeline_key(const PipelineConfig& config, uint64_t targetLayoutKey) noexcept {
+  const auto& shader = config.shaderConfig;
+  const auto* begin = reinterpret_cast<const u8*>(&config);
+  const auto* stagesEnd = reinterpret_cast<const u8*>(shader.tevStages.data() + shader.tevStageCount);
+  const auto* rest = reinterpret_cast<const u8*>(&shader.tevStageCount);
+  // seeding a hash of more than 240 bytes is slow, so the parts are hashed on their own.
+  const std::array<HashType, 2> parts{xxh3_hash_s(begin, stagesEnd - begin),
+                                      xxh3_hash_s(rest, begin + sizeof(config) - rest)};
+  return xxh3_hash(targetLayoutKey, xxh3_hash(parts));
+}
+
 u32 resolve_uber_config(DrawCache& cache) {
-  const auto [it, inserted] = cache.uberConfigs.try_emplace(cache.pipelineRef, NoUberConfig);
+  const auto [it, inserted] = cache.uberConfigs.try_emplace(cache.pipeline->ref, NoUberConfig);
   if (inserted) {
-    it->second = gfx::push_storage(build_uber_config(cache.config.shaderConfig, cache.shaderInfo)).offset / sizeof(u32);
+    it->second = gfx::push_storage(build_uber_config(cache.config.shaderConfig, cache.pipeline->shaderInfo)).offset /
+                 sizeof(u32);
   }
   return it->second;
 }
@@ -386,8 +416,9 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
 }
 } // namespace
 
-static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
-static void handle_aurora(ByteReader& reader) noexcept;
+// these return the reader past the command, so the decode loop can keep its own in registers.
+static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept;
+static ByteReader handle_aurora(ByteReader reader) noexcept;
 
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
@@ -474,7 +505,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case GX_AURORA: {
-      handle_aurora(reader);
+      reader = handle_aurora(reader);
       break;
     }
 
@@ -486,14 +517,14 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case GX_DRAW_LINES:
     case GX_DRAW_LINE_STRIP:
     case GX_DRAW_POINTS: {
-      handle_draw(cmd, reader);
+      reader = handle_draw(cmd, reader);
       break;
     }
 
     default:
       // Check if it's a draw command (0x80-0xBF range)
       if (cmd >= 0x80) {
-        handle_draw(cmd, reader);
+        reader = handle_draw(cmd, reader);
       } else {
         // Hex dump surrounding bytes for debugging
         {
@@ -612,36 +643,40 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
+  const auto* previous = cache.pipeline;
   const auto targetLayoutKey = gfx::get_render_target_layout().key;
-  const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
+  const bool pipelineValid = cache.pipeline != nullptr && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   if (!pipelineValid) {
-    const bool hadPipeline = cache.hasPipeline;
-    const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
-    const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     populate_pipeline_config(cache.config, prim, fmt);
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
-    cache.pipelineRef = gfx::pipeline_ref(cache.config);
-    cache.uberPipelineRef = 0;
-    cache.pipelineReady = false;
+    auto& pipeline = cache.pipelines[draw_pipeline_key(cache.config, targetLayoutKey)];
+    if (!pipeline) {
+      pipeline = std::make_unique<DrawPipeline>(DrawPipeline{
+          .shaderInfo = build_shader_info(cache.config.shaderConfig),
+          .ref = gfx::pipeline_ref(cache.config),
+      });
+    }
+    cache.pipeline = pipeline.get();
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
-    cache.hasPipeline = true;
-    state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
-    if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
-        prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
+    state.dirty &= ~DirtyPipeline;
+    if (previous == nullptr || previous->shaderInfo.sampledTextures != pipeline->shaderInfo.sampledTextures ||
+        previous->shaderInfo.sampledIndTextures != pipeline->shaderInfo.sampledIndTextures) {
       cache.bindGeneration = 0;
     }
   }
+  auto& pipeline = *cache.pipeline;
+  const auto& shaderInfo = pipeline.shaderInfo;
 
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
-    resolve_sampled_textures(cache.shaderInfo);
-    cache.bindGroups = build_bind_groups(cache.shaderInfo);
+    resolve_sampled_textures(shaderInfo);
+    cache.bindGroups = build_bind_groups(shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
+    cache.texturesResolved = true;
     state.dirty &= ~DirtyTextures;
     // For texture_size_bias uniform
     if (cache.bindGroups.textureBindGroup != prevBindGroup) {
@@ -650,6 +685,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
 
   const bool interpolate = frame_interpolation_active() && state.projType == GX_PERSPECTIVE;
+  // a new pipeline can keep the block if it reads the same state. texture sizes and LOD biases also change
+  // without a new bind group, and an interpolated block belongs to the pipeline it was recorded with.
+  if (!pipelineValid && (previous == nullptr || cache.texturesResolved || interpolate || cache.interpRecorded ||
+                         !same_uniform_block(previous->shaderInfo, shaderInfo))) {
+    state.dirty |= DirtyUniform;
+  }
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
   bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
@@ -667,13 +708,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
-    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
-                                             : build_uniform(cache.shaderInfo);
+    cache.uniformRange =
+        recordInterpolation ? build_uniform(shaderInfo, sInterpolationUniform) : build_uniform(shaderInfo);
     state.dirty &= ~DirtyUniform;
+    cache.texturesResolved = false;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
     if (recordInterpolation) {
-      const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
+      const size_t projectionOffset = 16 + (shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
       const uint8_t* uniformData = sInterpolationUniform.data();
@@ -684,7 +726,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                                  (static_cast<HashType>(fmt) << 24);
       const auto ranges = record_interpolation_draw(
           make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
-                                           xxh3_hash(cache.pipelineRef, drawShape),
+                                           xxh3_hash(pipeline.ref, drawShape),
                                            xxh3_hash(cache.bindGroups.textureBindGroup),
                                            usage.topologySignature),
           projection, usage.mask,
@@ -717,14 +759,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
 
   const auto shaderMode = aurora_get_shader_mode();
-  if (shaderMode == AURORA_SHADER_MODE_AUTO && !cache.pipelineReady) {
-    cache.pipelineReady = gfx::is_pipeline_ready(cache.pipelineRef);
+  if (shaderMode == AURORA_SHADER_MODE_AUTO && !pipeline.ready) {
+    pipeline.ready = gfx::is_pipeline_ready(pipeline.ref);
   }
   const bool usesUber =
-      shaderMode == AURORA_SHADER_MODE_UBER || (shaderMode == AURORA_SHADER_MODE_AUTO && !cache.pipelineReady);
+      shaderMode == AURORA_SHADER_MODE_UBER || (shaderMode == AURORA_SHADER_MODE_AUTO && !pipeline.ready);
   if (usesUber) {
-    if (cache.uberPipelineRef == 0) {
-      cache.uberPipelineRef = gfx::find_uber_pipeline(cache.config, gfx::get_render_target_layout());
+    if (pipeline.uberRef == 0) {
+      pipeline.uberRef = gfx::find_uber_pipeline(cache.config, gfx::get_render_target_layout());
     }
     immediates.uberConfig = resolve_uber_config(cache);
   }
@@ -741,8 +783,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   cache.lastDrawFmt = fmt;
   gfx::push_draw_command(DrawData{
-      .pipeline = shaderMode == AURORA_SHADER_MODE_UBER ? cache.uberPipelineRef : cache.pipelineRef,
-      .uberPipeline = usesUber ? cache.uberPipelineRef : 0,
+      .pipeline = shaderMode == AURORA_SHADER_MODE_UBER ? pipeline.uberRef : pipeline.ref,
+      .uberPipeline = usesUber ? pipeline.uberRef : 0,
       .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
       .vertRange = vertRange,
       .idxRange = idxRange,
@@ -834,19 +876,22 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   if (canMerge) {
     u32 numIndices = 0;
     gfx::Range idxRange;
-    static ByteBuffer idxBuf;
+    // a merged draw has at most UINT16_MAX vertices, and no primitive takes over three indices for each.
+    static std::array<u16, size_t{3} * UINT16_MAX + IndexBlock> idxBuf;
+    u16* idxEnd = idxBuf.data();
     if (staticIndices) {
       const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
-      idxBuf.append(index_patterns().indices.data() + first, lastDraw->idxRange.size);
+      std::memcpy(idxEnd, index_patterns().indices.data() + first, lastDraw->idxRange.size);
+      idxEnd += lastDraw->idxRange.size / sizeof(u16);
       lastDraw->idxRange = {};
     }
     const bool hadIndexRange = lastDraw->idxRange.size != 0;
     if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
       // Generate triangle index buffer for previous draw
-      lastDraw->indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, lastDraw->vtxCount);
+      lastDraw->indexCount = prepare_idx_buffer(idxEnd, GX_TRIANGLES, 0, lastDraw->vtxCount);
     }
     if (lastDraw->indexCount != 0) {
-      numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
+      numIndices += prepare_idx_buffer(idxEnd, prim, lastDraw->vtxCount, vtxCount);
     }
 
     // collect adjacent short strips before writing to the staging buffers. each strip
@@ -870,7 +915,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         }
         std::memcpy(batch.data() + totalVtxBytes, next.take(bytes).data(), bytes);
         if (lastDraw->indexCount != 0) {
-          numIndices += prepare_idx_buffer(idxBuf, prim, static_cast<u16>(lastDraw->vtxCount + vtxCount), count);
+          numIndices += prepare_idx_buffer(idxEnd, prim, static_cast<u16>(lastDraw->vtxCount + vtxCount), count);
         }
         vtxCount += count;
         totalVtxBytes += bytes;
@@ -881,8 +926,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     }
     const auto vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 0);
     if (lastDraw->indexCount != 0) {
-      idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
-      idxBuf.clear();
+      idxRange = gfx::push_indices(reinterpret_cast<const u8*>(idxBuf.data()), (idxEnd - idxBuf.data()) * sizeof(u16),
+                                   hadIndexRange ? 0 : 4);
     }
     CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
           "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
@@ -911,7 +956,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
-static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept {
   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
   auto prim = static_cast<GXPrimitive>(cmd & CP_OPCODE_MASK);
   // 0x88 is the hardware alias of the quad opcode.
@@ -919,9 +964,10 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
     prim = GX_QUADS;
   }
   draw_prim(prim, fmt, reader.read<u16>(), reader);
+  return reader;
 }
 
-void handle_aurora(ByteReader& reader) noexcept {
+ByteReader handle_aurora(ByteReader reader) noexcept {
   ZoneScoped;
   const u16 subCmd = reader.read<u16>();
 
@@ -1141,7 +1187,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     if (!prepare_draw_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);
-      return;
+      return reader;
     }
     // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
@@ -1164,6 +1210,7 @@ void handle_aurora(ByteReader& reader) noexcept {
   else {
     Log.error("Unknown Aurora subcommand: {:04X}", subCmd);
   }
+  return reader;
 }
 
 std::span<const u16> static_indices() noexcept { return index_patterns().indices; }
@@ -1174,6 +1221,11 @@ void clear_draw_cache() noexcept {
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
   sDrawCache.uberConfigs.clear();
+}
+
+void clear_draw_pipelines() noexcept {
+  sDrawCache.pipeline = nullptr;
+  sDrawCache.pipelines.clear();
 }
 
 void clear_staged_arrays() noexcept {

@@ -155,16 +155,30 @@ InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
+namespace aurora::gfx::testing {
+unsigned uniformBuilds = 0;
+} // namespace aurora::gfx::testing
 namespace aurora::gx {
 uint32_t g_testPipelineBuildCount = 0;
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ++g_testPipelineBuildCount;
+  config.cullMode = g_gxState.cullMode;
+  config.shaderConfig.fogType = g_gxState.fog.type;
 }
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
-ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
+ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
+  return {.usesFog = config.fogType != GX_FOG_NONE};
+}
 UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info) noexcept { return {}; }
-gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept { return {.size = 1}; }
+gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+  ++gfx::testing::uniformBuilds;
+  return {.size = 1};
+}
+gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
+  scratch.clear();
+  scratch.append_zeroes(MaxUniformSize);
+  return build_uniform(info);
+}
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -243,9 +257,13 @@ template <>
 void push_draw_command<clear::DrawData>(clear::DrawData data) {
   // No-op
 }
+namespace testing {
+unsigned pipelineLookups = 0;
+} // namespace testing
 template <>
 PipelineRef pipeline_ref<gx::PipelineConfig>(const gx::PipelineConfig& config) {
-  return 0;
+  ++testing::pipelineLookups;
+  return 0x100 + config.cullMode;
 }
 namespace testing {
 AuroraShaderMode shaderMode = AURORA_SHADER_MODE_AUTO;

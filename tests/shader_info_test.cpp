@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+
 namespace aurora::gx {
 TEST(ShaderInfoTest, TexgenUsesColorEvenWithoutRasterInput) {
   ShaderConfig config{};
@@ -17,6 +19,50 @@ TEST(ShaderInfoTest, TexgenUsesColorEvenWithoutRasterInput) {
   EXPECT_EQ(build_shader_info(config).sampledColorChannels.to_ulong(), 1u);
   config.tcgs[0].src = GX_TG_COLOR1;
   EXPECT_EQ(build_shader_info(config).sampledColorChannels.to_ulong(), 2u);
+}
+
+TEST(PipelineConfigTest, ReusedConfigMatchesAFreshOne) {
+  auto& state = g_gxState;
+  state = GXState{};
+  state.vtxDesc[GX_VA_POS] = GX_DIRECT;
+  state.vtxDesc[GX_VA_TEX0] = GX_INDEX8;
+  state.numTevStages = MaxTevStages;
+  state.numIndStages = MaxIndStages;
+  state.numTexGens = MaxTexCoord;
+  state.dualTex = true;
+  state.zTextureOp = GX_ZT_ADD;
+  state.zTextureFormat = 2;
+  state.fog.type = GX_FOG_PERSP_LIN;
+  state.fog.rangeEnabled = true;
+  state.alphaCompare = {GX_GREATER, 10, GX_AOP_OR, GX_LESS, 20};
+  for (auto& stage : state.tevStages) {
+    stage.colorPass.a = GX_CC_KONST;
+    stage.kcSel = GX_TEV_KCSEL_K0;
+    stage.texCoordId = GX_TEXCOORD3;
+    stage.texMapId = GX_TEXMAP2;
+    stage.indTexMtxId = GX_ITM_0;
+  }
+  state.indStages.fill({GX_TEXCOORD1, GX_TEXMAP2, GX_ITS_2, GX_ITS_2});
+  for (auto& channel : state.colorChannelConfig) {
+    channel.lightingEnabled = true;
+    channel.attnFn = GX_AF_SPOT;
+  }
+  for (auto& tcg : state.tcgs) {
+    tcg = {.type = GX_TG_MTX3x4, .src = GX_TG_POS, .postMtx = GX_PTTEXMTX1, .normalize = true};
+  }
+  PipelineConfig reused{};
+  populate_pipeline_config(reused, GX_LINES, GX_VTXFMT0);
+  EXPECT_EQ(reused.shaderConfig.tevStages.back().kcSel, GX_TEV_KCSEL_K0);
+
+  for (const u8 stages : {3, 1, 2}) {
+    state = GXState{};
+    state.numTevStages = stages;
+    populate_pipeline_config(reused, GX_TRIANGLES, GX_VTXFMT0);
+    PipelineConfig fresh{};
+    populate_pipeline_config(fresh, GX_TRIANGLES, GX_VTXFMT0);
+    EXPECT_EQ(std::memcmp(&reused, &fresh, sizeof(fresh)), 0) << int{stages} << " stages";
+  }
+  state = GXState{};
 }
 
 PipelineConfig pipeline_state(const UberPipelineConfig& state) {

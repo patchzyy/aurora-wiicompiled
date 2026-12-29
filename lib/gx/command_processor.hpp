@@ -18,6 +18,8 @@ struct ProcessResult {
 ProcessResult process(const uint8_t* data, uint32_t size) noexcept;
 std::span<const uint16_t> static_indices() noexcept;
 void clear_draw_cache() noexcept;
+// forgets every pipeline draws have used. call when the pipeline cache drops them.
+void clear_draw_pipelines() noexcept;
 void clear_staged_arrays() noexcept;
 
 } // namespace aurora::gx::fifo

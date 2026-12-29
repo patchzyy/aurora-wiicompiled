@@ -4,6 +4,7 @@
 #include "frame_packet.hpp"
 #include "resources.hpp"
 #include "hash.hpp"
+#include "../gx/command_processor.hpp"
 #include "../gx/pipeline.hpp"
 #include "../gx/shader_info.hpp"
 #include "../gx/uber_pipeline_states.hpp"
@@ -1287,6 +1288,7 @@ void shutdown_pipeline_cache() {
   }
   gx::clear_shader_module_cache();
   gx::clear_uber_shader_cache();
+  gx::fifo::clear_draw_pipelines();
   g_hasPipelineThread = false;
 
   stop_pipeline_cache_writer();

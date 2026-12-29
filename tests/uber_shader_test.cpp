@@ -5,6 +5,7 @@
 #include "gfx/frame_packet.hpp"
 #include "gfx/hash.hpp"
 #include "gfx/pipeline_cache.hpp"
+#include "gfx/recording.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
 #include "gx/gx.hpp"
@@ -2622,6 +2623,39 @@ TEST_F(UberShaderTest, MatchesExactShadersOfPipelineCaches) {
 // the ubershader finds everything in a draw's uniform block through this layout
 TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
   ByteBuffer block;
+  ByteBuffer otherBlock;
+  struct Change {
+    std::string_view name;
+    void (*apply)(ShaderInfo&);
+    bool compared = true;
+    u32 count = 0; // blocks shared, or for compared fields the different blocks that only they keep apart
+  };
+  // lights and post matrices are missing, as they always change the size too
+  std::array changes{
+      Change{"ignored fields",
+             [](ShaderInfo& info) {
+               info.sampledTexCoords.flip();
+               info.writesTevReg.flip();
+               info.indexAttr.flip();
+               info.usedIndStages.flip();
+               info.sampledIndTextures.flip();
+               if (info.usesPTTexMtx.any()) {
+                 info.usesPTTexMtx.set();
+               }
+               if (info.usedIndTexMtxs.any()) {
+                 info.usedIndTexMtxs.set();
+               }
+             },
+             false},
+      Change{"lineMode", [](ShaderInfo& info) { info.lineMode = info.lineMode == 3 ? 1 : 3; }},
+      Change{"loadsTevReg", [](ShaderInfo& info) { info.loadsTevReg.flip(0); }},
+      Change{"sampledColorChannels", [](ShaderInfo& info) { info.sampledColorChannels.flip(0); }},
+      Change{"sampledKColors", [](ShaderInfo& info) { info.sampledKColors.flip(0); }},
+      Change{"usesFog", [](ShaderInfo& info) { info.usesFog = !info.usesFog; }},
+      Change{"usesZTexture", [](ShaderInfo& info) { info.usesZTexture = !info.usesZTexture; }},
+      Change{"usedIndTexMtxs", [](ShaderInfo& info) { info.usedIndTexMtxs = info.usedIndTexMtxs.any() ? 0 : 1; }},
+      Change{"sampledTextures", [](ShaderInfo& info) { info.sampledTextures.flip(0); }},
+  };
   for (u32 index = 0; index < RandomConfigs; ++index) {
     const auto test = random_case(index, false);
     const auto& config = test.config;
@@ -2634,6 +2668,22 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
     const auto layout = build_uniform_layout(config, info);
     build_uniform(info, block);
     ASSERT_EQ(block.size(), layout.size * sizeof(Vec4<float>));
+
+    // whatever same_uniform_block lets share a block has to write the same one
+    for (auto& change : changes) {
+      auto other = info;
+      change.apply(other);
+      other.uniformSize = gfx::align_uniform(build_uniform_layout(config, other).size * sizeof(Vec4<float>));
+      build_uniform(other, otherBlock);
+      const bool identical =
+          otherBlock.size() == block.size() && std::memcmp(otherBlock.data(), block.data(), block.size()) == 0;
+      const bool shared = same_uniform_block(info, other);
+      EXPECT_TRUE(identical || !shared) << change.name;
+      EXPECT_TRUE(shared || change.compared) << change.name;
+      if (change.compared ? !identical && other.uniformSize == info.uniformSize : shared) {
+        ++change.count;
+      }
+    }
 
     const auto expect_at = [&](std::string_view name, u32 offset, bool present, const auto& value) {
       ASSERT_EQ(offset != 0, present) << name;
@@ -2687,6 +2737,9 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
       expect_at("texture size", layout.textures[i], info.sampledTextures.test(i),
                 std::array{static_cast<float>(object.width()), static_cast<float>(object.height()), object.lod_bias()});
     }
+  }
+  for (const auto& change : changes) {
+    EXPECT_GT(change.count, 0u) << change.name;
   }
 }
 

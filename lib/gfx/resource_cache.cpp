@@ -17,9 +17,10 @@ namespace aurora {
 template <>
 inline HashType xxh3_hash(const WGPUBindGroupDescriptor& input, HashType seed) {
   constexpr auto offset = offsetof(WGPUBindGroupDescriptor, layout);
-  const auto hash = xxh3_hash_s(reinterpret_cast<const u8*>(&input) + offset,
-                                sizeof(WGPUBindGroupDescriptor) - offset - sizeof(void*), seed);
-  return xxh3_hash_s(input.entries, sizeof(WGPUBindGroupEntry) * input.entryCount, hash);
+  // a seed makes every hash of more than 240 bytes derive a new secret, so the short part takes it.
+  const auto hash = xxh3_hash_s(input.entries, sizeof(WGPUBindGroupEntry) * input.entryCount, seed);
+  return xxh3_hash_s(reinterpret_cast<const u8*>(&input) + offset,
+                     sizeof(WGPUBindGroupDescriptor) - offset - sizeof(void*), hash);
 }
 
 template <>

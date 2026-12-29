@@ -3,6 +3,7 @@
 #include "aurora/dl.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
+#include "gx/frame_interpolation.hpp"
 #include "gx/pipeline.hpp"
 #include "gx/uber_shader.hpp"
 #include "gfx/resources.hpp"
@@ -15,6 +16,7 @@ using namespace aurora::gx::dl;
 namespace aurora::gfx {
 extern gx::DrawData g_testLastDraw;
 extern uint32_t g_testDrawCount;
+extern bool g_testNormalAttachment;
 namespace testing {
 extern std::vector<uint8_t> storageData;
 extern std::vector<uint8_t> mergedIndices;
@@ -24,6 +26,8 @@ extern bool mergeDraws;
 extern uint64_t guestGeneration;
 extern size_t generationSpan;
 extern AuroraShaderMode shaderMode;
+extern unsigned pipelineLookups;
+extern unsigned uniformBuilds;
 extern bool pipelineReady;
 extern unsigned readyChecks;
 } // namespace testing
@@ -420,6 +424,7 @@ TEST_F(GXFifoTest, UbershaderConfigIsRecordedUntilTheDrawsPipelineIsReady) {
   draw_cmd(draw, op(GX_TRIANGLES, GX_VTXFMT0), 3, {0, 1, 2});
   gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
   fifo::clear_draw_cache();
+  fifo::clear_draw_pipelines();
   stub::storageData.clear();
 
   stub::pipelineReady = false;
@@ -461,6 +466,91 @@ TEST_F(GXFifoTest, UbershaderConfigIsRecordedUntilTheDrawsPipelineIsReady) {
   stub::storageData.clear();
 }
 
+TEST_F(GXFifoTest, PipelinesAreLookedUpOncePerConfigAndTargetLayout) {
+  namespace stub = aurora::gfx::testing;
+  namespace fifo = aurora::gx::fifo;
+  const auto& last = aurora::gfx::g_testLastDraw;
+  std::vector<u8> draw;
+  draw_cmd(draw, op(GX_TRIANGLES, GX_VTXFMT0), 3, {0, 1, 2});
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  const auto drawWith = [&](GXCullMode cull) {
+    gxState().cullMode = cull;
+    gxState().dirty |= aurora::gx::DirtyPipeline;
+    decode_fifo(draw);
+    return last.pipeline;
+  };
+  fifo::clear_draw_pipelines();
+  stub::pipelineLookups = 0;
+
+  const auto back = drawWith(GX_CULL_BACK);
+  const auto front = drawWith(GX_CULL_FRONT);
+  EXPECT_NE(front, back);
+  EXPECT_EQ(stub::pipelineLookups, 2u);
+  EXPECT_EQ(drawWith(GX_CULL_BACK), back);
+  EXPECT_EQ(drawWith(GX_CULL_FRONT), front);
+  EXPECT_EQ(stub::pipelineLookups, 2u);
+
+  aurora::gfx::g_testNormalAttachment = true;
+  drawWith(GX_CULL_FRONT);
+  EXPECT_EQ(stub::pipelineLookups, 3u);
+  aurora::gfx::g_testNormalAttachment = false;
+  drawWith(GX_CULL_FRONT);
+  EXPECT_EQ(stub::pipelineLookups, 3u);
+
+  fifo::clear_draw_pipelines();
+  decode_fifo(draw);
+  EXPECT_EQ(last.pipeline, front);
+  EXPECT_EQ(stub::pipelineLookups, 4u);
+}
+
+TEST_F(GXFifoTest, PipelineChangesKeepTheUniformBlockWhenItStaysTheSame) {
+  namespace fifo = aurora::gx::fifo;
+  using enum aurora::gx::DirtyFlag;
+  auto& state = gxState();
+  auto& recording = aurora::gx::detail::g_frameInterpolationRecording;
+  const auto& builds = aurora::gfx::testing::uniformBuilds;
+  std::vector<u8> draw;
+  draw_cmd(draw, op(GX_TRIANGLES, GX_VTXFMT0), 3, {0, 1, 2});
+  state.vtxDesc[GX_VA_POS] = GX_INDEX8;
+  state.projType = GX_PERSPECTIVE;
+  // returns how many blocks the draw built
+  const auto drawWith = [&](u8 dirty) {
+    state.dirty |= dirty;
+    const auto before = builds;
+    decode_fifo(draw);
+    EXPECT_EQ(state.dirty, 0u);
+    return builds - before;
+  };
+  fifo::clear_draw_cache();
+  fifo::clear_draw_pipelines();
+  EXPECT_EQ(drawWith(0), 1u);
+
+  state.cullMode = GX_CULL_FRONT;
+  EXPECT_EQ(drawWith(DirtyPipeline), 0u);
+  state.fog.type = GX_FOG_PERSP_LIN;
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  state.fog.type = GX_FOG_NONE;
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  EXPECT_EQ(drawWith(DirtyPipeline | DirtyUniform), 1u);
+
+  // textures resolved again may have other sizes, even if the bind group stays the same
+  EXPECT_EQ(drawWith(DirtyPipeline | DirtyTextures), 1u);
+  EXPECT_EQ(drawWith(DirtyTextures), 0u);
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  EXPECT_EQ(drawWith(DirtyPipeline), 0u);
+
+  // interpolation records a block for every pipeline
+  recording = true;
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  recording = false;
+  EXPECT_EQ(drawWith(DirtyPipeline), 1u);
+  EXPECT_EQ(drawWith(DirtyPipeline), 0u);
+
+  fifo::clear_draw_cache();
+  EXPECT_EQ(drawWith(0), 1u);
+}
+
 TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
   namespace stub = aurora::gfx::testing;
   gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
@@ -487,6 +577,49 @@ TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
   EXPECT_EQ(last.idxRange.size, sizeof(expected));
   ASSERT_EQ(stub::mergedIndices.size(), sizeof(expected));
   EXPECT_EQ(std::memcmp(stub::mergedIndices.data(), expected.data(), sizeof(expected)), 0);
+}
+
+TEST_F(GXFifoTest, MergedDrawsRebaseIndicesOfEveryLength) {
+  namespace stub = aurora::gfx::testing;
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  struct Draw {
+    GXPrimitive prim;
+    u16 count;
+  };
+  const auto check = [this](std::initializer_list<Draw> draws) {
+    std::vector<u16> expected;
+    u32 vertices = 0;
+    stub::mergedIndices.clear();
+    stub::mergedVertices.clear();
+    stub::mergeDraws = false;
+    for (const auto [prim, count] : draws) {
+      std::vector<u8> draw;
+      draw_cmd(draw, op(prim, GX_VTXFMT0), count, {});
+      draw.resize(draw.size() + count);
+      decode_fifo(draw);
+      expand_triangles(prim, count, [&](u16 a, u16 b, u16 c) {
+        for (const u16 index : {a, b, c}) expected.push_back(static_cast<u16>(vertices + index));
+      });
+      vertices += count;
+      stub::mergeDraws = true;
+    }
+    stub::mergeDraws = false;
+    EXPECT_EQ(aurora::gfx::g_testLastDraw.vtxCount, vertices);
+    EXPECT_EQ(aurora::gfx::g_testLastDraw.indexCount, expected.size());
+    ASSERT_EQ(stub::mergedIndices.size(), expected.size() * sizeof(u16));
+    EXPECT_EQ(std::memcmp(stub::mergedIndices.data(), expected.data(), stub::mergedIndices.size()), 0);
+  };
+  for (u16 count = 3; count <= 24; ++count) {
+    SCOPED_TRACE(count);
+    check({{GX_TRIANGLESTRIP, 5}, {GX_TRIANGLESTRIP, count}, {GX_TRIANGLESTRIP, 3}});
+    check({{GX_TRIANGLES, 3}, {GX_TRIANGLEFAN, count}, {GX_TRIANGLEFAN, 3}});
+    if (count % 4 == 0) check({{GX_QUADS, 8}, {GX_QUADS, count}, {GX_TRIANGLESTRIP, 3}});
+    if (count % 3 == 0) check({{GX_TRIANGLEFAN, 4}, {GX_TRIANGLES, count}, {GX_TRIANGLESTRIP, 3}});
+  }
+  // the most vertices a merged draw can have, from the end and from the start of the index table.
+  check({{GX_TRIANGLESTRIP, 3}, {GX_TRIANGLESTRIP, UINT16_MAX - 3}});
+  check({{GX_TRIANGLEFAN, UINT16_MAX - 3}, {GX_TRIANGLESTRIP, 3}});
+  check({{GX_QUADS, 4}, {GX_QUADS, 65528}, {GX_TRIANGLESTRIP, 3}});
 }
 
 TEST_F(GXFifoTest, ShortStripBatchStopsAtDrawDoneAndRestartsWinding) {
