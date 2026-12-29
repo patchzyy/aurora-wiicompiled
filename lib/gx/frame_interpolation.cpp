@@ -190,11 +190,14 @@ struct FrameTransformEntry {
   // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
   Mat3x4<float> predictedPosition{};
   bool hasPrediction = false;
+  float travelSquared = 0.f;
+  float turnSquared = 0.f;
   // Where its (first) matrix was loaded from, 0 if that is not known, and how many draws used it before.
   uint64_t source = 0;
   uint32_t sourceDraw = 0;
   bool flat = false;
   bool owned = false;
+  bool followsCamera = false;
   // The guest keeps a picture of it.
   bool kept = false;
   // The draw's vertices with those merged into it, and whether it takes part in the vote on the camera's movement.
@@ -239,6 +242,7 @@ struct RecordedQuad {
   // Of its object and the view.
   HashType key = 0;
   uint32_t draw = 0;
+  bool billboard = false;
   Corners corners{};
 };
 
@@ -1132,20 +1136,6 @@ bool moved_on(const FrameTransformSnapshot& previous, const FrameTransformSnapsh
   return within_motion_gate(previous.indexedMatrices->position[slot], current.indexedMatrices->position[slot]);
 }
 
-// Whether a draw's vertices are given as the camera sees them, as those of most effects are. Its matrix does nothing
-// then, and says nothing about where it is.
-bool in_view_space(const Mat3x4<float>& pose) noexcept {
-  const std::array<const Vec4<float>*, 3> rows{&pose.m0, &pose.m1, &pose.m2};
-  for (size_t r = 0; r < rows.size(); ++r) {
-    for (size_t c = 0; c < 4; ++c) {
-      if ((*rows[r])[c] != (r == c ? 1.0f : 0.0f)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 // Whether one of two draws of the scene is an effect of that kind, and the other has a place of its own. They are not
 // the same, however alike they look.
 bool different_spaces(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
@@ -1510,6 +1500,111 @@ const ViewCamera* camera_of(const FrameTransformSnapshot& transform) noexcept {
   return found;
 }
 
+// estimate the view from unambiguous scenery before assigning repeated instances
+std::vector<ViewCamera> scenery_views() {
+  std::vector<ViewCamera> views;
+  for (const auto& [key, group] : s_currentTransformIndices) {
+    if (group.size() != 1) continue;
+    const auto& now = s_currentFrameTransforms[group.front()];
+    if (!now.solid || now.flat || now.kept || now.transform.indexedMatrices) continue;
+    const auto prev = s_previousTransformIndices.find(key);
+    if (prev == s_previousTransformIndices.end() || prev->second.size() != 1) continue;
+    const auto& old = s_previousFrameTransforms[prev->second.front()];
+    if (!old.solid || old.transform.indexedMatrices || different_objects(old, now)) continue;
+    const auto& t = now.transform;
+    auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
+      return v.viewport == t.viewportIdentity && same_projection(v.projection, t.projection);
+    });
+    if (view == views.end()) {
+      views.push_back({.viewport = t.viewportIdentity, .projection = t.projection, .previousEntry = prev->second.front()});
+      view = views.end() - 1;
+    }
+    view->vote.add(old.transform.position, t.position, now.vertices);
+  }
+  for (auto& view : views) view.toPrevious = view.vote.decide(2);
+  return views;
+}
+
+bool outside_view(const Mat4x4<float>& lens, const Affine& pose) noexcept {
+  const auto clip = [&](const Vec4<float>& row) {
+    return row[0] * pose.rows[0][3] + row[1] * pose.rows[1][3] + row[2] * pose.rows[2][3] + row[3];
+  };
+  const auto w = clip(lens.m3);
+  return std::abs(clip(lens.m0)) > w || std::abs(clip(lens.m1)) > w;
+}
+
+void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> current,
+                  std::span<const size_t> previous, std::vector<uint8_t>& currentMatched,
+                  std::vector<uint8_t>& previousMatched, std::vector<size_t>& partners) {
+  constexpr size_t MaxInstances = 256;
+  if (current.size() < 3 || current.size() > MaxInstances || previous.size() > MaxInstances)
+    return;
+  const auto& first = s_currentFrameTransforms[current.front()];
+  if (first.flat || first.transform.indexedMatrices) return;
+  const auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
+    return v.viewport == first.transform.viewportIdentity && same_projection(v.projection, first.transform.projection);
+  });
+  if (view == views.end() || !view->toPrevious || looks_elsewhere(view->projection, *view->toPrevious)) return;
+  const auto eligible = [&](const FrameTransformEntry& e) {
+    return !e.transform.indexedMatrices && !has_name(e.source) && e.identity.texture == first.identity.texture &&
+           !in_view_space(e.transform.position);
+  };
+  const auto& oldLens = s_previousFrameTransforms[view->previousEntry].transform.projection;
+  for (const auto index : previous) {
+    const auto& e = s_previousFrameTransforms[index];
+    if (previousMatched[index] || !eligible(e) || !same_projection(oldLens, e.transform.projection)) return;
+  }
+  std::array<size_t, MaxInstances> matches;
+  std::array<bool, MaxInstances> used{};
+  std::array<bool, MaxInstances> arrivals{};
+  size_t count = 0;
+  for (size_t i = 0; i < current.size(); ++i) {
+    const auto& e = s_currentFrameTransforms[current[i]];
+    if (currentMatched[current[i]] || !eligible(e) || !same_projection(view->projection, e.transform.projection))
+      return;
+    const auto predicted = view->toPrevious->after(Affine::from(e.transform.position));
+    const auto& rows = predicted.rows;
+    const double tolerance = 0.001 * std::abs(rows[2][3]);
+    matches[i] = SIZE_MAX;
+    for (size_t j = 0; j < previous.size(); ++j) {
+      const auto& before = s_previousFrameTransforms[previous[j]].transform.position;
+      const double dx = rows[0][3] - before.m0.w(), dy = rows[1][3] - before.m1.w(), dz = rows[2][3] - before.m2.w();
+      if (!(dx * dx + dy * dy + dz * dz < tolerance * tolerance)) continue;
+      if (matches[i] != SIZE_MAX || used[j]) return;
+      matches[i] = previous[j];
+      used[j] = true;
+      ++count;
+    }
+    if (matches[i] == SIZE_MAX) {
+      arrivals[i] = outside_view(oldLens, predicted);
+      if (previous.empty() && !arrivals[i]) return;
+    }
+  }
+  if (previous.empty()) {
+    // a whole group can enter the view at once
+    for (const auto index : current) s_currentFrameTransforms[index].followsCamera = true;
+    return;
+  }
+  if (count * 3 < 2 * std::max(current.size(), previous.size())) return;
+  // reserve edge crossings, but leave moving objects for the ordinary matching passes
+  for (size_t i = 0; i < current.size(); ++i) {
+    auto& e = s_currentFrameTransforms[current[i]];
+    if (matches[i] == SIZE_MAX) {
+      if (!arrivals[i]) continue;
+      e.followsCamera = true;
+    }
+    partners[current[i]] = matches[i];
+    currentMatched[current[i]] = 1;
+  }
+  const auto forward = view->toPrevious->inverse();
+  for (size_t j = 0; j < previous.size(); ++j) {
+    const auto& pose = s_previousFrameTransforms[previous[j]].transform.position;
+    if (used[j] || (forward && outside_view(view->projection, forward->after(Affine::from(pose))))) {
+      previousMatched[previous[j]] = 1;
+    }
+  }
+}
+
 void find_cameras(const std::vector<size_t>& partners) {
   // A camera that is followed changes its speed gradually. A cannon starts within a frame, with 500 units per retrace.
   constexpr double LargestGrowth = 3.0;
@@ -1558,54 +1653,40 @@ void find_cameras(const std::vector<size_t>& partners) {
   }
 }
 
+// a looping animation can jump back to an equivalent pose in a single step
+bool animation_reset(FrameTransformEntry& now, const FrameTransformEntry& old, const Affine& toPrevious) noexcept {
+  const auto raw = Affine::from(now.transform.position);
+  const auto pose = toPrevious.after(raw);
+  const auto before = Affine::from(old.transform.position);
+  double travel = 0., turn = 0., rawTravel = 0., rawTurn = 0., size = 0.;
+  for (size_t i = 0; i < 3; ++i) {
+    const auto delta = pose.rows[i][3] - before.rows[i][3];
+    travel += delta * delta;
+    const auto fixed = raw.rows[i][3] - before.rows[i][3];
+    rawTravel += fixed * fixed;
+    for (size_t j = 0; j < 3; ++j) {
+      const auto axis = before.rows[i][j];
+      const auto change = pose.rows[i][j] - axis;
+      turn += change * change;
+      const auto rawChange = raw.rows[i][j] - axis;
+      rawTurn += rawChange * rawChange;
+      size += axis * axis;
+    }
+  }
+  const auto depth = std::max(1., std::abs(before.rows[2][3]));
+  now.travelSquared = static_cast<float>(travel / (depth * depth));
+  now.turnSquared = size > 0. ? static_cast<float>(turn / size) : 0.f;
+  // require slow prior motion and a large jump after removing the camera
+  const auto jumped = [](float previous, float current, float minimum) {
+    return previous > 1e-10f && current > minimum && current > 64.f * 64.f * previous;
+  };
+  return (rawTravel > depth * depth / 9. && jumped(old.travelSquared, now.travelSquared, 1.f / 9.f)) ||
+         (rawTurn > size / 6. && jumped(old.turnSquared, now.turnSquared, 1.f / 6.f));
+}
+
 constexpr uint32_t NoQuad = UINT32_MAX;
 // For each quad of the frame the same object's in the previous one, or NoQuad.
 std::vector<uint32_t> s_previousQuads;
-
-// Finds the objects of the quads again. A draw's partner is the one that had its first known object.
-void pair_quads(std::vector<size_t>& partners) {
-  struct Key {
-    HashType key = 0;
-    uint32_t quad = 0;
-
-    auto operator<=>(const Key&) const = default;
-  };
-  static std::vector<Key> current;
-  static std::vector<Key> previous;
-  s_previousQuads.assign(s_blocks.quads.size(), NoQuad);
-  if (s_blocks.quads.empty() || s_previousBlocks.quads.empty() ||
-      s_previousBlocks.draws.size() != s_previousFrameTransforms.size()) {
-    return;
-  }
-  const auto list = [](const std::vector<RecordedQuad>& quads, const std::vector<FrameTransformEntry>& entries,
-                       std::vector<Key>& keys) {
-    keys.clear();
-    for (uint32_t i = 0; i < quads.size(); ++i) {
-      if (!entries[quads[i].draw].kept) {
-        keys.push_back({.key = quads[i].key, .quad = i});
-      }
-    }
-    std::ranges::sort(keys);
-  };
-  list(s_blocks.quads, s_currentFrameTransforms, current);
-  list(s_previousBlocks.quads, s_previousFrameTransforms, previous);
-  // An object that is drawn several times is so in the same order.
-  for (size_t c = 0, p = 0; c < current.size() && p < previous.size();) {
-    if (current[c].key == previous[p].key) {
-      s_previousQuads[current[c++].quad] = previous[p++].quad;
-    } else if (current[c].key < previous[p].key) {
-      ++c;
-    } else {
-      ++p;
-    }
-  }
-  for (uint32_t i = 0; i < s_blocks.quads.size(); ++i) {
-    auto& partner = partners[s_blocks.quads[i].draw];
-    if (s_previousQuads[i] != NoQuad && partner == SIZE_MAX) {
-      partner = s_previousBlocks.quads[s_previousQuads[i]].draw;
-    }
-  }
-}
 
 std::array<float, 3> middle_of(const Corners& corners) noexcept {
   std::array<float, 3> middle{};
@@ -1615,6 +1696,177 @@ std::array<float, 3> middle_of(const Corners& corners) noexcept {
     }
   }
   return middle;
+}
+
+Corners move_billboard(Corners corners, const Affine& motion) noexcept {
+  // only move the center. the corners still face the camera.
+  const auto at = middle_of(corners);
+  for (size_t axis = 0; axis < 3; ++axis) {
+    const auto& row = motion.rows[axis];
+    const auto delta = static_cast<float>(row[0] * at[0] + row[1] * at[1] + row[2] * at[2] + row[3] - at[axis]);
+    for (auto& corner : corners) corner[axis] += delta;
+  }
+  return corners;
+}
+
+float distance_squared(const std::array<float, 3>& a, const std::array<float, 3>& b) noexcept {
+  const std::array<float, 3> delta{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+  return dot3(delta, delta);
+}
+
+struct QuadKey {
+  HashType key = 0;
+  uint32_t quad = 0;
+  uint32_t nearest = NoQuad;
+  float error = std::numeric_limits<float>::max();
+  bool used = false;
+  bool sameTexture = false;
+  float location = 0.f;
+
+  void consider(uint32_t index, float score, bool same) noexcept {
+    if (nearest == NoQuad || (same != sameTexture ? same : score < error)) {
+      sameTexture = same;
+      nearest = index;
+      error = score;
+    }
+  }
+
+  auto operator<=>(const QuadKey&) const = default;
+};
+
+void pair_billboards(std::span<QuadKey> current, std::span<QuadKey> previous) {
+  // search a bounded neighborhood around both the view and world positions
+  constexpr size_t Radius = 48;
+  size_t axis = 0;
+  const auto location = [&](const Corners& corners) {
+    const float value = middle_of(corners)[axis];
+    return std::isfinite(value) ? value : 0.f;
+  };
+  if (previous.size() > 2 * Radius) {
+    auto low = middle_of(s_previousBlocks.quads[previous.front().quad].corners);
+    auto high = low;
+    for (const auto& old : previous) {
+      const auto center = middle_of(s_previousBlocks.quads[old.quad].corners);
+      for (size_t i = 0; i < 3; ++i) {
+        low[i] = std::min(low[i], center[i]);
+        high[i] = std::max(high[i], center[i]);
+      }
+    }
+    for (size_t i = 1; i < 3; ++i) {
+      if (high[i] - low[i] > high[axis] - low[axis]) axis = i;
+    }
+    for (auto& old : previous) old.location = location(s_previousBlocks.quads[old.quad].corners);
+    std::ranges::sort(previous, {}, [](const QuadKey& old) { return std::pair{old.location, old.quad}; });
+  }
+  for (uint32_t j = 0; j < current.size(); ++j) {
+    auto& now = current[j];
+    const auto& quad = s_blocks.quads[now.quad];
+    const auto& view = s_currentFrameTransforms[quad.draw].transform;
+    const auto* camera = camera_of(view);
+    const bool follows =
+        camera && camera->toPrevious && !camera->cut && same_projection(camera->projection, view.projection);
+    const auto predicted = follows ? move_billboard(quad.corners, *camera->toPrevious) : quad.corners;
+    const float limit = distance_squared(predicted[0], predicted[2]) * 0.25f;
+    const auto consider = [&](uint32_t i) {
+      auto& old = previous[i];
+      const auto& source = s_previousBlocks.quads[old.quad];
+      const auto& before = source.corners;
+      const bool same = s_previousFrameTransforms[source.draw].identity.texture ==
+                        s_currentFrameTransforms[quad.draw].identity.texture;
+      if (!same && !follows) return;
+      // a sprite may be attached to the view or placed in the world
+      float fixed = 0.f, world = 0.f;
+      for (size_t k = 0; k < predicted.size(); ++k) {
+        fixed += distance_squared(quad.corners[k], before[k]);
+        world += distance_squared(predicted[k], before[k]);
+      }
+      const float error = std::min(fixed, world);
+      // the rms corner displacement must be under a quarter of each diagonal
+      if (!(error < limit && error < distance_squared(before[0], before[2]) * 0.25f)) return;
+      now.consider(i, error, same);
+      old.consider(j, error, same);
+    };
+    const auto window = [&](const Corners& corners) -> size_t {
+      if (previous.size() <= 2 * Radius) return 0;
+      const size_t at = std::ranges::lower_bound(previous, location(corners), {}, &QuadKey::location) - previous.begin();
+      return std::min(at > Radius ? at - Radius : 0, previous.size() - 2 * Radius);
+    };
+    auto first = window(quad.corners), second = window(predicted);
+    if (first > second) std::swap(first, second);
+    const auto end = std::min(previous.size(), first + 2 * Radius);
+    for (size_t i = first; i < end; ++i) consider(static_cast<uint32_t>(i));
+    if (second == first) continue;
+    for (size_t i = std::max(end, second); i < second + 2 * Radius; ++i) consider(static_cast<uint32_t>(i));
+  }
+  // require agreement in both directions when particles appear or disappear
+  for (const auto& now : current) {
+    if (now.nearest == NoQuad) continue;
+    const auto& wanted = previous[now.nearest];
+    const auto& best = current[wanted.nearest];
+    if (wanted.sameTexture != now.sameTexture || s_blocks.quads[best.quad].corners != s_blocks.quads[now.quad].corners)
+      continue;
+    // identical layers can shift together when a particle appears ahead of them
+    for (auto& old : previous.subspan(now.nearest, std::min(2 * Radius, previous.size() - now.nearest))) {
+      if (old.used || old.nearest != wanted.nearest || old.sameTexture != wanted.sameTexture ||
+          s_previousBlocks.quads[old.quad].corners != s_previousBlocks.quads[wanted.quad].corners) continue;
+      old.used = true;
+      s_previousQuads[now.quad] = old.quad;
+      break;
+    }
+  }
+}
+
+void pair_quads(std::vector<size_t>& partners) {
+  static std::vector<QuadKey> current;
+  static std::vector<QuadKey> previous;
+  s_previousQuads.assign(s_blocks.quads.size(), NoQuad);
+  if (s_blocks.quads.empty() || s_previousBlocks.quads.empty() ||
+      s_previousBlocks.draws.size() != s_previousFrameTransforms.size()) {
+    return;
+  }
+  const auto list = [](const std::vector<RecordedQuad>& quads, const std::vector<FrameTransformEntry>& entries,
+                       std::vector<QuadKey>& keys, bool isCurrent) {
+    keys.clear();
+    for (uint32_t i = 0; i < quads.size(); ++i) {
+      const auto& quad = quads[i];
+      const auto& entry = entries[quad.draw];
+      if (entry.kept) continue;
+      auto key = quad.key;
+      if (quad.billboard) {
+        const auto* lens = &entry.transform.projection;
+        const auto* camera = isCurrent ? camera_of(entry.transform) : nullptr;
+        if (camera && same_projection(camera->projection, *lens)) {
+          lens = &s_previousFrameTransforms[camera->previousEntry].transform.projection;
+        }
+        key = xxh3_hash_s(lens, sizeof(*lens), key);
+      }
+      keys.push_back({.key = key, .quad = i});
+    }
+    std::ranges::sort(keys);
+  };
+  list(s_blocks.quads, s_currentFrameTransforms, current, true);
+  list(s_previousBlocks.quads, s_previousFrameTransforms, previous, false);
+  for (size_t c = 0, p = 0; c < current.size() && p < previous.size();) {
+    if (current[c].key < previous[p].key) {
+      ++c;
+    } else if (current[c].key > previous[p].key) {
+      ++p;
+    } else if (!s_blocks.quads[current[c].quad].billboard) {
+      s_previousQuads[current[c++].quad] = previous[p++].quad;
+    } else {
+      const auto key = current[c].key;
+      const auto first = c, start = p;
+      while (c < current.size() && current[c].key == key) ++c;
+      while (p < previous.size() && previous[p].key == key) ++p;
+      pair_billboards(std::span{current}.subspan(first, c - first), std::span{previous}.subspan(start, p - start));
+    }
+  }
+  for (uint32_t i = 0; i < s_blocks.quads.size(); ++i) {
+    auto& partner = partners[s_blocks.quads[i].draw];
+    if (s_previousQuads[i] != NoQuad && partner == SIZE_MAX) {
+      partner = s_previousBlocks.quads[s_previousQuads[i]].draw;
+    }
+  }
 }
 
 // A quad on its way: its middle goes straight on, and the corners turn and grow around it.
@@ -2132,13 +2384,11 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       };
 
       const auto orderedFallback = [&] {
-        // GX preserves submission order for these draws, so pair the leftovers in order
-        // once exact identities have claimed their instances.
-        if (!allowOrderedFallback) {
+        // a changed batch size shifts draw indices across unrelated objects
+        if (!allowOrderedFallback || groupPreviousIndices.size() != groupCurrentIndices.size()) {
           return;
         }
-        const size_t pairCount = std::min(groupPreviousIndices.size(), groupCurrentIndices.size());
-        for (size_t i = 0; i < pairCount; ++i) {
+        for (size_t i = 0; i < groupCurrentIndices.size(); ++i) {
           // Submission order shifts when the transparent sort reorders or culling drops an
           // instance; leave over-gate pairs unmatched so they snap instead of sweeping.
           const auto& previousEntry = s_previousFrameTransforms[groupPreviousIndices[i]];
@@ -2329,15 +2579,18 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   const auto shape = [](const FrameTransformEntry& entry) { return entry.identity.shape; };
   pair_panes(currentMatched, previousMatched, accept);
   pair_objects(currentMatched, previousMatched, look, accept, reject);
+  const auto views = blending ? scenery_views() : std::vector<ViewCamera>{};
   for (const auto& [signature, currentIndices] : s_currentTransformIndices) {
     if (currentIndices.empty()) {
       continue;
     }
     const auto previousIndices = s_previousTransformIndices.find(signature);
-    if (previousIndices == s_previousTransformIndices.end() || previousIndices->second.empty() ||
-        currentIndices.size() + previousIndices->second.size() == 2) {
+    if (previousIndices == s_previousTransformIndices.end() || previousIndices->second.empty()) {
+      pair_scenery(views, currentIndices, {}, currentMatched, previousMatched, currentToPrevious);
       continue;
     }
+    if (currentIndices.size() + previousIndices->second.size() == 2) continue;
+    pair_scenery(views, currentIndices, previousIndices->second, currentMatched, previousMatched, currentToPrevious);
     const auto list = [](const std::vector<size_t>& indices, const std::vector<FrameTransformEntry>& entries,
                          const std::vector<uint8_t>& matched, std::vector<PlacedDraw>& placed) {
       placed.clear();
@@ -2403,7 +2656,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   for (size_t i = 0; i < currentToPrevious.size(); ++i) {
     s_perspectiveMatches += currentToPrevious[i] != SIZE_MAX && !s_currentFrameTransforms[i].flat ? 1u : 0u;
   }
-  pair_quads(currentToPrevious);
   // Interpolation never pauses on match quality: an unmatched draw just renders its
   // end-frame state, while a ratio gate flapped the whole output cadence instead.
   const bool eligible = frame_interpolation_active();
@@ -2592,13 +2844,14 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     }
 
     find_cameras(currentToPrevious);
+    pair_quads(currentToPrevious);
 
     // Draws that nothing is known about, or that were put elsewhere.
     static std::vector<size_t> strangers;
     strangers.clear();
     uint32_t flatDraws = 0;
     for (size_t draw = 0; blending && draw < s_currentFrameTransforms.size(); ++draw) {
-      const auto& entry = s_currentFrameTransforms[draw];
+      auto& entry = s_currentFrameTransforms[draw];
       const auto& current = entry.transform;
       auto& prepared = preparedTransforms[draw];
       if (entry.kept) {
@@ -2616,13 +2869,19 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         }
         continue;
       }
-      if (const auto* camera = entry.flat ? nullptr : camera_of(current); camera != nullptr && camera->cut) {
+      const auto* camera = entry.flat ? nullptr : camera_of(current);
+      if (camera != nullptr && camera->cut) {
         continue;
       }
       if (entry.owned) {
         // Its quads move, and not its matrix.
         prepared.previousProjectionEntry =
             currentToPrevious[draw] < s_previousFrameTransforms.size() ? currentToPrevious[draw] : kNoPreparedPair;
+        const auto& block = s_blocks.draws[draw];
+        if (prepared.previousProjectionEntry == kNoPreparedPair && camera && block.quads &&
+            s_blocks.quads[block.firstQuad].billboard && same_projection(camera->projection, current.projection)) {
+          prepared.previousProjectionEntry = camera->previousEntry;
+        }
         continue;
       }
       if (current.indexedMatrices) {
@@ -2663,7 +2922,15 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
           strangers.push_back(draw);
           continue;
         }
-        const auto& previous = s_previousFrameTransforms[previousTransformIndex].transform;
+        const auto& old = s_previousFrameTransforms[previousTransformIndex];
+        const auto& previous = old.transform;
+        if (camera && camera->toPrevious && same_projection(camera->projection, current.projection) &&
+            !has_name(entry.source) && !in_view_space(current.position) && animation_reset(entry, old, *camera->toPrevious)) {
+          entry.hasPrediction = false;
+          entry.followsCamera = true;
+          strangers.push_back(draw);
+          continue;
+        }
         prepared.previousProjectionEntry = previousTransformIndex;
         prepared.nonIndexedPairOffset = appendPreparedPair(
             previous.position, current.position, previous.normal, current.normal, false);
@@ -2869,7 +3136,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       const auto place =
           place_of(transform.indexedMatrices ? transform.indexedMatrices->position[first_slot(transform.usedMatrixMask)]
                                              : transform.position);
-      if (const auto toPrevious = carried_from(transform, place)) {
+      if (const auto toPrevious = s_currentFrameTransforms[draw].followsCamera ? camera->toPrevious
+                                                                            : carried_from(transform, place)) {
         carried.push_back({.draw = draw,
                            .toPrevious = *toPrevious,
                            .projectionEntry = same_projection(camera->projection, transform.projection)
@@ -2883,6 +3151,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     origins.clear();
     uint32_t movedQuads = 0;
     uint32_t bornQuads = 0;
+    size_t nearbySearches = 0;
     for (size_t i = 0; blending && i < s_blocks.quads.size(); ++i) {
       const auto& quad = s_blocks.quads[i];
       const auto& transform = s_currentFrameTransforms[quad.draw].transform;
@@ -2905,7 +3174,17 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         }
       }
       ++bornQuads;
+      if (quad.billboard && camera && !same_projection(camera->projection, transform.projection)) continue;
+      // limit part scans during bursts. remaining billboards still move with their view.
+      if (quad.billboard && nearbySearches++ >= 256) {
+        if (camera && camera->toPrevious) origin = move_billboard(quad.corners, *camera->toPrevious);
+        continue;
+      }
       if (const auto toPrevious = flat ? std::nullopt : carried_from(transform, middle_of(quad.corners))) {
+        if (quad.billboard) {
+          origin = move_billboard(quad.corners, *toPrevious);
+          continue;
+        }
         for (size_t corner = 0; corner < origin.size(); ++corner) {
           for (size_t axis = 0; axis < 3; ++axis) {
             const auto& row = toPrevious->rows[axis];
@@ -3237,7 +3516,8 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
   if (s_blocks.draws.empty()) {
     return;
   }
-  const auto& transform = s_currentFrameTransforms.back().transform;
+  const auto& entry = s_currentFrameTransforms.back();
+  const auto& transform = entry.transform;
   auto& block = s_blocks.draws.back();
   if (block.quads == 0) {
     block.firstQuad = static_cast<uint32_t>(s_blocks.quads.size());
@@ -3245,9 +3525,11 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
     block.stagedVertices = stagedOffset;
     block.vertexStride = static_cast<uint32_t>(vertices.size() / 4);
   }
+  const auto key = owner ? xxh3_hash(owner) : combine_identity(entry.identity.pipeline, entry.identity.matrixTopology);
   RecordedQuad quad{
-      .key = combine_identity(xxh3_hash(owner), transform.viewportIdentity),
+      .key = combine_identity(key, transform.viewportIdentity),
       .draw = static_cast<uint32_t>(s_blocks.draws.size() - 1),
+      .billboard = owner == 0,
   };
   for (size_t corner = 0; corner < quad.corners.size(); ++corner) {
     std::array<uint32_t, 3> bits{};

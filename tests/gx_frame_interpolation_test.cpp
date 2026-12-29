@@ -833,6 +833,102 @@ TEST_F(FrameInterpolationTest, SparseAndRepeatedMatrixBuffersFollowMotion) {
   check({0x1000, 0x1400}, 0x460);
 }
 
+TEST_F(FrameInterpolationTest, CameraPanKeepsRepeatedObjectsInPlaceAcrossCulling) {
+  const auto frame = [](float pan, int first, bool slots) {
+    std::vector<Draw> draws;
+    for (int i = 0; i < 3; ++i) {
+      draws.push_back({.geometry = static_cast<HashType>(10 + i),
+                       .slots = {translation(pan, 0.f, -900.f - 100.f * i)}});
+    }
+    for (int i = 0; i < 5; ++i) {
+      draws.push_back(part(slots ? 0x1000 + i * 48 : 0, pan + (first + i) * 100.f));
+    }
+    for (auto& draw : draws) draw.projection.m0.x() = 1.23f;
+    return draws;
+  };
+  for (const bool slots : {false, true}) {
+    run_frame({});
+    run_frame(frame(0.f, 0, slots));
+    run_frame(frame(-90.f, 0, slots), {0.5f, 1.f});
+    for (int i = 0; i < 5; ++i) {
+      EXPECT_NEAR(staged_position(block(i + 3, 0, 2)).m0.w(), i * 100.f - 45.f, 1e-3f);
+    }
+    run_frame(frame(-95.f, 1, slots), {0.5f, 1.f});
+    for (int i = 0; i < 5; ++i) {
+      EXPECT_NEAR(staged_position(block(i + 3, 0, 2)).m0.w(), (i + 1) * 100.f - 92.5f, 1e-3f);
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, NewSceneryAtTheEdgeIgnoresNearbyMotion) {
+  const auto frame = [](float pan, float x) {
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {translation(pan, 0.f, -900.f)}},
+        {.geometry = 3, .slots = {translation(pan, 0.f, -1000.f)}},
+        {.geometry = 4, .slots = {translation(x, 0.f, -500.f)}}};
+  };
+  run_frame(frame(0.f, 450.f));
+  auto next = frame(-50.f, 475.f);
+  for (int i = 0; i < 3; ++i) next.push_back(part(0, 476.f + i * 10.f));
+  run_frame(next);
+  EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w(), 501.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, RepeatedObjectsCanMoveIndependentlyOfScenery) {
+  const auto frame = [](float pan, float step) {
+    std::vector<Draw> draws;
+    for (int i = 0; i < 3; ++i) {
+      draws.push_back({.geometry = static_cast<HashType>(10 + i),
+                       .slots = {translation(pan, 0.f, -900.f - 100.f * i)}});
+    }
+    for (int i = 0; i < 9; ++i) {
+      draws.push_back(part(0x1000 + i * 48, pan + (i - 4) * 50.f + (i == 4 ? step : 0.f)));
+    }
+    return draws;
+  };
+  run_frame(frame(0.f, 0.f));
+  run_frame(frame(-4.f, 12.f));
+  EXPECT_NEAR(staged_position(block(7, 0, 2)).m0.w(), 4.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, LoopingRigidPartsCanResetWhileTheCameraPans) {
+  const auto frame = [](float pan, float angle, float x) {
+    return std::vector<Draw>{
+        {.geometry = 1, .slots = {translation(pan, 0.f, -900.f)}},
+        {.geometry = 2, .slots = {translation(pan, 0.f, -1000.f)}},
+        {.geometry = 3, .slots = {translation(pan, 0.f, -1100.f)}},
+        {.geometry = 4, .slots = {rotation_z(angle, pan, 0.f, -600.f)}},
+        {.geometry = 5, .slots = {translation(pan + x, 0.f, -600.f)}}};
+  };
+  for (float turn : {30.f, 45.f, 60.f}) {
+    run_frame({});
+    run_frame(frame(0.f, turn - 0.6f, 160.f));
+    run_frame(frame(-4.f, turn - 0.4f, 161.f));
+    run_frame(frame(-8.f, 0.f, -160.f));
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.x(), 1.f, 1e-4f);
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w(), -6.f, 1e-3f);
+    EXPECT_NEAR(staged_position(block(4, 0, 2)).m0.w(), -166.f, 1e-3f);
+    run_frame(frame(-12.f, 0.2f, -159.f));
+    EXPECT_NEAR(staged_position(block(4, 0, 2)).m0.w(), -169.5f, 1e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, CameraAccelerationLeavesViewAttachedObjectsInPlace) {
+  const auto frame = [](float pan) {
+    return std::vector<Draw>{
+        {.geometry = 1, .slots = {translation(pan, 0.f, -900.f)}},
+        {.geometry = 2, .slots = {translation(pan, 0.f, -1000.f)}},
+        {.geometry = 3, .slots = {translation(pan, 0.f, -1100.f)}},
+        {.geometry = 4, .slots = {translation(0.f, 0.f, -0.001f)}},
+        {.geometry = 5, .slots = {translation(10.f, 0.f, -100.f)}}};
+  };
+  run_frame(frame(0.f));
+  run_frame(frame(0.5f));
+  run_frame(frame(60.f));
+  EXPECT_NEAR(staged_position(block(3, 0, 2)).m0.w(), 0.f, 1e-4f);
+  EXPECT_NEAR(staged_position(block(4, 0, 2)).m0.w(), 10.f, 1e-4f);
+}
+
 TEST_F(FrameInterpolationTest, PackedMatrixSlotsCanChangeOwners) {
   run_frame({part(0x1000, 0.f), part(0x1030, 100.f), part(0x1060, 200.f)});
   run_frame({part(0x1400, 100.f), part(0x1430, 200.f), part(0x1460, 300.f)});
@@ -843,6 +939,25 @@ TEST_F(FrameInterpolationTest, PackedMatrixSlotsCanChangeOwners) {
   run_frame({part(0x1400, 100.f, 8), part(0x1430, 200.f, 8), part(0x1460, 300.f, 8)});
   EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 100.f, 1e-3f);
   EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 300.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, ChangingBatchSizesDoNotSlideBetweenEmitters) {
+  const auto frame = [](size_t count, HashType geometry) {
+    std::vector<Draw> draws;
+    for (int emitter = 0; emitter < 32; ++emitter) {
+      for (size_t i = 0; i < count; ++i) {
+        draws.push_back({.geometry = geometry + i, .slots = {translation(emitter * 20.f, 0.f, -500.f)}});
+      }
+    }
+    return draws;
+  };
+  run_frame(frame(9, 100));
+  run_frame(frame(8, 200), {0.5f, 1.5f, 1.f});
+  for (size_t i : {8u, 120u, 255u}) {
+    for (size_t picture : {0u, 1u}) {
+      EXPECT_NEAR(staged_position(block(i, picture, 3)).m0.w(), (i / 8) * 20.f, 1e-3f);
+    }
+  }
 }
 
 TEST_F(FrameInterpolationTest, NamesTellLookAlikesApart) {
@@ -1031,6 +1146,102 @@ TEST_F(FrameInterpolationTest, ParticlesAreFollowedOneByOne) {
   // Its matrix stays, and its color goes on from the draw that had it.
   EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), 0.f, 1e-6f);
   EXPECT_NEAR(staged_color(block(0, 0, 2)), 0.875f, 1e-5f);
+}
+
+TEST_F(FrameInterpolationTest, UntaggedBillboardsFollowTheViewAcrossBirthsAndReordering) {
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto view = translation(0.f, 0.f, 0.f);
+  run_frame({course(-900.f), course(-1900.f),
+             {.slots = {view}, .quads = {particle(0, 0.f, 0.f, -500.f), particle(0, 100.f, 0.f, -500.f)}}});
+  run_frame({course(-840.f), course(-1840.f),
+             {.slots = {view}, .quads = {particle(0, 100.f, 4.f, -440.f), particle(0, 98.f, 8.f, -440.f),
+                                         particle(0, 0.f, 2.f, -440.f)}}},
+            {0.5f, 1.f});
+  expect_corners(particle(0, 100.f, 2.f, -470.f).corners, 2, 0, 2, 0);
+  expect_corners(particle(0, 98.f, 8.f, -470.f).corners, 2, 0, 2, 1);
+  expect_corners(particle(0, 0.f, 1.f, -470.f).corners, 2, 0, 2, 2);
+}
+
+TEST_F(FrameInterpolationTest, UntaggedBillboardsRejectDistantOrUnrelatedParticles) {
+  const auto view = translation(0.f, 0.f, 0.f);
+  run_frame({{.slots = {view}, .quads = {particle(0, 0.f, 0.f, -500.f), particle(0, 300.f, 0.f, -500.f)}}});
+  run_frame({{.texture = 2, .slots = {view}, .quads = {particle(0, 1.f, 0.f, -500.f)}},
+             {.slots = {view}, .quads = {particle(0, 200.f, 0.f, -500.f)}}});
+  EXPECT_EQ(m_vertexCopies[0], NoBlendedCopy);
+  EXPECT_EQ(m_vertexCopies[1], NoBlendedCopy);
+}
+
+TEST_F(FrameInterpolationTest, BillboardAnimationCanChangeTexturesDuringAPan) {
+  const auto frame = [](float pan, HashType texture) {
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {translation(pan, 0.f, -900.f)}},
+        {.geometry = 3, .slots = {translation(pan, 0.f, -1100.f)}},
+        {.texture = texture, .slots = {translation(0.f, 0.f, 0.f)},
+         .quads = {particle(0, 0.f, 0.f, -500.f), particle(0, 100.f + pan, pan / 10.f, -500.f)}}};
+  };
+  run_frame(frame(0.f, 1));
+  run_frame(frame(40.f, 2));
+  expect_corners(particle(0, 0.f, 0.f, -500.f).corners, 2, 0, 2, 0);
+  expect_corners(particle(0, 120.f, 2.f, -500.f).corners, 2, 0, 2, 1);
+}
+
+TEST_F(FrameInterpolationTest, DenseBillboardsKeepMovingAcrossBatchSizes) {
+  const auto frame = [](int count, float shift) {
+    Draw draw{.slots = {translation(0.f, 0.f, 0.f)}};
+    for (int i = 0; i < count; ++i) {
+      const auto x = (shift ? count - 1 - i : i) * 20.f;
+      draw.quads.push_back(particle(0, x + shift, 0.f, -500.f));
+    }
+    return draw;
+  };
+  for (int count : {511, 513, 2000}) {
+    run_frame({frame(count, 0.f)});
+    run_frame({frame(count, 4.f)});
+    expect_corners(particle(0, 2.f, 0.f, -500.f).corners, 0, 0, 2, count - 1);
+  }
+}
+
+TEST_F(FrameInterpolationTest, ViewLockedAndStackedBillboardsStayTogetherDuringZoom) {
+  const auto frame = [](float step, float x, float zoom) {
+    auto lens = projection();
+    lens.m0.x() = lens.m1.y() = zoom;
+    const auto view = translation(0.f, 0.f, 0.f);
+    const auto glow = particle(0, x, 0.f, -500.f);
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {translation(3000.f, 0.f, step - 900.f)}, .projection = lens},
+        {.geometry = 3, .slots = {translation(3000.f, 0.f, step - 1900.f)}, .projection = lens},
+        {.slots = {view}, .projection = lens, .quads = {glow, glow, particle(0, 100.f, 0.f, -400.f)}}};
+  };
+  run_frame(frame(0.f, 0.f, 1.f));
+  run_frame(frame(60.f, 4.f, 1.f), {0.5f, 1.f});
+  for (size_t i : {0u, 1u}) {
+    expect_corners(particle(0, 2.f, 0.f, -500.f).corners, 2, 0, 2, i);
+  }
+  expect_corners(particle(0, 100.f, 0.f, -400.f).corners, 2, 0, 2, 2);
+  auto next = frame(120.f, 8.f, 1.2f);
+  next[2].quads.insert(next[2].quads.begin(), particle(0, -100.f, 0.f, -500.f));
+  next.push_back({.texture = 2, .slots = {translation(0.f, 0.f, 0.f)}, .projection = next[0].projection,
+                  .quads = {particle(0, 200.f, 0.f, -400.f)}});
+  run_frame(next, {0.5f, 1.f});
+  for (size_t i : {1u, 2u}) {
+    expect_corners(particle(0, 6.f, 0.f, -500.f).corners, 2, 0, 2, i);
+  }
+  for (size_t i : {2u, 3u}) {
+    EXPECT_NEAR(staged_projection(block(i, 0, 2)).m0.x(), 1.1f, 1e-5f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, NewBillboardsFollowNearbyParts) {
+  const auto frame = [](float step) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(3000.f, 0.f, step - 900.f)}},
+                             {.geometry = 2, .slots = {translation(3000.f, 0.f, step - 1900.f)}},
+                             {.geometry = 3, .slots = {translation(0.f, 0.f, -500.f - step / 3.f)}}};
+  };
+  run_frame(frame(0.f));
+  auto next = frame(60.f);
+  next.push_back({.slots = {translation(0.f, 0.f, 0.f)}, .quads = {particle(0, 0.f, 10.f, -430.f)}});
+  run_frame(next, {0.25f, 1.f});
+  expect_corners(particle(0, 0.f, 10.f, -415.f).corners, 3, 0, 2);
 }
 
 TEST_F(FrameInterpolationTest, ParticlesThatRestNeedNoCopy) {

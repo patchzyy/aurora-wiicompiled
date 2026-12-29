@@ -7,6 +7,7 @@
 #include "../gfx/texture.hpp"
 
 #include <absl/container/flat_hash_map.h>
+#include <algorithm>
 #include <type_traits>
 #include <cstring>
 #include <bitset>
@@ -345,6 +346,22 @@ struct GXState {
     GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
     uint64_t producedFrame = 0;
     uint32_t consecutiveFrames = 0;
+    bool variableBounds = false;
+
+    void record_copy(const CopyTextureRef& destination, uint64_t frame) noexcept {
+      // different formats and strides can share the same scratch buffer
+      const auto& previous = destination.key.format == key.format && destination.key.stridePixels == key.stridePixels
+                                 ? destination
+                                 : *this;
+      // a moving copy can briefly disappear at the edge of the view
+      const auto window = previous.variableBounds ? std::clamp(previous.consecutiveFrames, 3u, 30u) : 3u;
+      const bool recurring = previous.revision != 0 && frame - previous.producedFrame <= window;
+      variableBounds = recurring && (previous.variableBounds || previous.key.width != key.width ||
+                                     previous.key.height != key.height);
+      consecutiveFrames = recurring ? previous.consecutiveFrames + (frame != previous.producedFrame) : 0;
+      producedFrame = frame;
+      ++revision;
+    }
 
     operator bool() const noexcept { return handle.operator bool(); }
   };

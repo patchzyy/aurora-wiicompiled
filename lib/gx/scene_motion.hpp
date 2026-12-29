@@ -29,12 +29,13 @@ struct Affine {
 class CameraMotionVote {
 public:
   void add(const Mat3x4<float>& previous, const Mat3x4<float>& current, uint32_t vertices);
-  [[nodiscard]] std::optional<Affine> decide() const noexcept;
+  [[nodiscard]] std::optional<Affine> decide(uint32_t minimumVotes = 1) const noexcept;
 
 private:
   struct Candidate {
     Affine motion;
     uint64_t vertices = 0;
+    uint32_t votes = 1;
   };
   std::vector<Candidate> m_candidates;
 };

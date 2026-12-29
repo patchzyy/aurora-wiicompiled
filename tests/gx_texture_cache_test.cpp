@@ -69,6 +69,70 @@ protected:
   void TearDown() override { texture::shutdown(); }
 };
 
+TEST_F(GxTextureCacheTest, DynamicCopyBoundsKeepDestinationHistory) {
+  int dest = 0;
+  const auto first = copy_texture(&dest, 128, 136);
+  EXPECT_EQ(first.consecutiveFrames, 0u);
+  texture::end_frame();
+  EXPECT_EQ(copy_texture(&dest, 120, 132).consecutiveFrames, 1u);
+  EXPECT_EQ(copy_texture(&dest, 144, 132).consecutiveFrames, 1u);
+  texture::end_frame();
+  const auto again = copy_texture(&dest, 128, 136);
+  EXPECT_EQ(again.consecutiveFrames, 2u);
+  EXPECT_EQ(again.handle, first.handle);
+  EXPECT_EQ(again.revision, first.revision + 1);
+  texture::end_frame();
+  EXPECT_EQ(copy_texture(&dest, 128, 136, GX_TF_I8).consecutiveFrames, 0u);
+  for (int i = 0; i < 4; ++i) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(copy_texture(&dest, 120, 132, GX_TF_I8).consecutiveFrames, 0u);
+}
+
+TEST_F(GxTextureCacheTest, SharedDestinationsKeepFormatAndStrideHistory) {
+  int dest = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(copy_texture(&dest, 64, 64, GX_TF_I8).consecutiveFrames, i);
+    EXPECT_EQ(copy_texture(&dest, 64, 64, GX_TF_RGB565).consecutiveFrames, i);
+    const auto partial = texture::resolve_copy_texture(
+        {.dest = &dest, .width = 64, .height = 64, .format = GX_TF_RGB565, .stridePixels = 128});
+    EXPECT_EQ(partial.consecutiveFrames, i);
+    texture::end_frame();
+  }
+}
+
+TEST_F(GxTextureCacheTest, ARecurringCopyCanLeaveTheViewBriefly) {
+  int dest = 0;
+  for (int i = 0; i < 16; ++i) {
+    copy_texture(&dest, 72, 128 - 8 * i);
+    texture::end_frame();
+  }
+  for (int i = 0; i < 10; ++i) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(copy_texture(&dest, 72, 8).consecutiveFrames, 16u);
+  for (int i = 0; i < 10; ++i) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(copy_texture(&dest, 72, 4).consecutiveFrames, 17u);
+  for (int i = 0; i < 60; ++i) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(copy_texture(&dest, 72, 16).consecutiveFrames, 0u);
+}
+
+TEST_F(GxTextureCacheTest, FixedSizeCopiesKeepTheShortHistoryWindow) {
+  int dest = 0;
+  for (int i = 0; i < 16; ++i) {
+    copy_texture(&dest, 128, 128);
+    texture::end_frame();
+  }
+  for (int i = 0; i < 3; ++i) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(copy_texture(&dest, 128, 128).consecutiveFrames, 0u);
+}
+
 TEST_F(GxTextureCacheTest, CalculatesTiledAndLinearMipSourceSizes) {
   EXPECT_EQ(texture::texture_source_size(GX_TF_I4, 8, 8, 1), 32);
   EXPECT_EQ(texture::texture_source_size(GX_TF_I4, 9, 9, 3), 192);

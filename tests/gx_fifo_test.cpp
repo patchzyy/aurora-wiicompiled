@@ -2794,6 +2794,68 @@ TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
   EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[1]));
 }
 
+TEST_F(GXInterpolationTest, ViewSpaceBillboardsKeepTheirOwnCornersWhenMerged) {
+  scene();
+  const aurora::Mat3x4<float> view{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  GXLoadPosMtxImm(&view, GX_PNMTX0);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+  aurora::gfx::testing::mergeDraws = true;
+  for (int i = 0; i < 4; ++i) {
+    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+    GXPosition3f32(0, 0, -50);
+    GXPosition3f32(1, 0, -50);
+    GXPosition3f32(1, 1, -50);
+    GXPosition3f32(0, 1, i == 3 ? -51 : -50);
+    GXEnd();
+  }
+  decode_fifo(capture_fifo());
+  aurora::gfx::testing::mergeDraws = false;
+  const auto& quads = aurora::gfx::testing::ownedQuads;
+  ASSERT_EQ(quads.size(), 3u);
+  for (const auto& [owner, bytes] : quads) {
+    EXPECT_EQ(owner, 0u);
+    EXPECT_EQ(bytes, 4 * 3 * sizeof(float));
+  }
+}
+
+TEST_F(GXInterpolationTest, OneBatchCanHoldMultipleBillboards) {
+  scene();
+  const aurora::Mat3x4<float> view{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  GXLoadPosMtxImm(&view, GX_PNMTX0);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+  GXBegin(GX_QUADS, GX_VTXFMT0, 12);
+  for (float z : {-50.f, -60.f, -70.f}) {
+    GXPosition3f32(0, 0, z);
+    GXPosition3f32(1, 0, z);
+    GXPosition3f32(1, 1, z);
+    GXPosition3f32(0, 1, z);
+  }
+  GXEnd();
+  decode_fifo(capture_fifo());
+  const auto& quads = aurora::gfx::testing::ownedQuads;
+  ASSERT_EQ(quads.size(), 3u);
+  for (const auto& [owner, bytes] : quads) {
+    EXPECT_EQ(owner, 0u);
+    EXPECT_EQ(bytes, 4 * 3 * sizeof(float));
+  }
+}
+
+TEST_F(GXInterpolationTest, PartialQuadBatchesKeepTheirTrailingTriangle) {
+  scene();
+  const aurora::Mat3x4<float> view{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  GXLoadPosMtxImm(&view, GX_PNMTX0);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+  aurora::gfx::testing::mergeDraws = true;
+  for (int count : {7, 3, 4}) {
+    GXBegin(GX_QUADS, GX_VTXFMT0, count);
+    for (int i = 0; i < count; ++i) GXPosition3f32(i & 1, (i >> 1) & 1, -50);
+    GXEnd();
+  }
+  decode_fifo(capture_fifo());
+  aurora::gfx::testing::mergeDraws = false;
+  EXPECT_EQ(aurora::gfx::testing::ownedQuads.size(), 1u);
+}
+
 TEST_F(GXInterpolationTest, AnOwnerCountsForTheNextQuadOnly) {
   scene();
   GXSetVertexOwner(5);

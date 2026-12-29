@@ -12,6 +12,10 @@
 
 // the picture clock supplies each replay weight at frame completion.
 namespace aurora::gx {
+inline bool in_view_space(const Mat3x4<float>& pose) noexcept {
+  return pose == Mat3x4<float>{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+}
+
 // Settings below this are no rate.
 constexpr uint32_t LowestInterpolationFps = 61;
 constexpr uint32_t HighestInterpolationFps = 1000;
@@ -136,8 +140,7 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
 uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
                                    const InterpolatedUniformLayout& uniformLayout) noexcept;
 
-// Adds a quad to the draw recorded last: four vertices, each starting with its place as three big-endian numbers, which
-// are at `stagedOffset` in the frame's staging. `owner` is the object that they were calculated for.
+// each corner starts with big-endian xyz. owner zero marks an untagged billboard.
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
 // retained copies need the original pose of every draw still in the framebuffer.

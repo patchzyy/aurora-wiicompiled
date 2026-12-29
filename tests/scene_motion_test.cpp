@@ -81,6 +81,18 @@ TEST(SceneMotion, CameraIsWhatTheStandingGeometryAgreesOn) {
   }
 }
 
+TEST(SceneMotion, AHeavySingleDrawCannotOverrideAgreement) {
+  CameraMotionVote vote;
+  for (float z : {-500.f, -900.f}) {
+    vote.add(placed(0.f, 1.f, 0, 0, z), placed(0.f, 1.f, 10, 0, z), 100);
+  }
+  const auto model = placed(0.f, 1.f, 0, 0, -300);
+  vote.add(model, model, 2000);
+  const auto motion = vote.decide(2);
+  ASSERT_TRUE(motion);
+  EXPECT_NEAR(motion->rows[0][3], -10., 1e-5);
+}
+
 TEST(SceneMotion, SkyDoesNotVote) {
   CameraMotionVote vote;
   vote.add(view(0.1f, 0, 0, 0), view(0.2f, 0, 0, 0), 100000);

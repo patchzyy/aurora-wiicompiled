@@ -163,6 +163,7 @@ void CameraMotionVote::add(const Mat3x4<float>& previous, const Mat3x4<float>& c
   for (auto& candidate : m_candidates) {
     if (similar(candidate.motion, motion)) {
       candidate.vertices += vertices;
+      ++candidate.votes;
       return;
     }
   }
@@ -171,9 +172,12 @@ void CameraMotionVote::add(const Mat3x4<float>& previous, const Mat3x4<float>& c
   }
 }
 
-std::optional<Affine> CameraMotionVote::decide() const noexcept {
-  const auto winner = std::ranges::max_element(m_candidates, {}, &Candidate::vertices);
-  return winner != m_candidates.end() ? std::optional{winner->motion} : std::nullopt;
+std::optional<Affine> CameraMotionVote::decide(uint32_t minimumVotes) const noexcept {
+  const Candidate* winner = nullptr;
+  for (const auto& candidate : m_candidates) {
+    if (candidate.votes >= minimumVotes && (!winner || candidate.vertices > winner->vertices)) winner = &candidate;
+  }
+  return winner ? std::optional{winner->motion} : std::nullopt;
 }
 
 void PartsAround::add(uint64_t viewport, const Mat3x4<float>& previous, const Mat3x4<float>& current) {

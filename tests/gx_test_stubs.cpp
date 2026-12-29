@@ -94,11 +94,9 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
                                                    wgpu::TextureFormat::RGBA8Unorm, 1, key.format);
     ref.key = key;
   }
-  if (ref.revision == 0 || s_copyFrame - ref.producedFrame > 3) ref.consecutiveFrames = 0;
-  else if (s_copyFrame != ref.producedFrame) ++ref.consecutiveFrames;
-  ref.producedFrame = s_copyFrame;
-  ++ref.revision;
-  g_gxState.copyTextures[key.dest] = ref;
+  auto& current = g_gxState.copyTextures[key.dest];
+  ref.record_copy(current, s_copyFrame);
+  current = ref;
   return ref;
 }
 void end_frame() noexcept { ++s_copyFrame; }
@@ -217,7 +215,7 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
   return {offset, static_cast<uint32_t>(length)};
 }
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
-  if (!testing::mergeDraws) return {};
+  if (!testing::mergeDraws) return {0, static_cast<uint32_t>(length)};
   ++testing::vertexUploads;
   return push_test_data(testing::mergedVertices, data, length);
 }
