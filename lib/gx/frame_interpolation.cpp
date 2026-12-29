@@ -1420,9 +1420,7 @@ void find_turning_drums(std::vector<size_t>& partners) {
   }
 }
 
-// Pairs draws that look alike, each in the order of its matrix's place, with the one whose matrix was closest by: what
-// has several places for its matrices and changes between them has these next to each other. If two are as close, that
-// does not tell which one it was.
+// pair look-alikes by the locations of their matrices
 template <typename Accept>
 void pair_nearest_places(std::span<const PlacedDraw> current, std::span<const PlacedDraw> previous,
                          const Accept& accept) {
@@ -1432,6 +1430,16 @@ void pair_nearest_places(std::span<const PlacedDraw> current, std::span<const Pl
   if (current.empty() || previous.empty() || ambiguous(current) || ambiguous(previous)) {
     return;
   }
+  // when a whole buffer moves, its nearest ends can belong to different parts
+  const bool shifted = current.front().source != previous.front().source &&
+                       std::ranges::equal(current, previous, [&](const PlacedDraw& a, const PlacedDraw& b) {
+                         return a.source - current.front().source == b.source - previous.front().source;
+                       });
+  const auto isolated = [](std::span<const PlacedDraw> draws, const PlacedDraw& draw, uint64_t shift) {
+    const auto i = &draw - draws.data();
+    return (i == 0 || shift < draw.source - draws[i - 1].source) &&
+           (i + 1 == std::ssize(draws) || shift < draws[i + 1].source - draw.source);
+  };
   const auto nearest = [](std::span<const PlacedDraw> draws, uint64_t source) -> const PlacedDraw* {
     const auto after = std::ranges::lower_bound(draws, source, {}, &PlacedDraw::source);
     if (after == draws.begin()) {
@@ -1447,7 +1455,14 @@ void pair_nearest_places(std::span<const PlacedDraw> current, std::span<const Pl
   };
   for (const auto& draw : current) {
     const auto* partner = nearest(previous, draw.source);
-    if (partner != nullptr && nearest(current, partner->source) == &draw &&
+    if (partner == nullptr || nearest(current, partner->source) != &draw) {
+      continue;
+    }
+    if (shifted && draw.source != partner->source && &draw - current.data() != partner - previous.data()) {
+      continue;
+    }
+    const auto [low, high] = std::minmax(draw.source, partner->source);
+    if (isolated(current, draw, high - low) && isolated(previous, *partner, high - low) &&
         continues(s_previousFrameTransforms[partner->draw], s_currentFrameTransforms[draw.draw])) {
       accept(partner->draw, draw.draw);
     }

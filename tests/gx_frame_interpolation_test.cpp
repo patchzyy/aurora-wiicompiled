@@ -777,6 +777,74 @@ TEST_F(FrameInterpolationTest, LookAlikesKeepTheirPlaceInMemory) {
   EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 5.f, 1e-3f);
 }
 
+Draw part(uint64_t source, float x, HashType material = 7) {
+  return Draw{.slots = {translation(x, 0.f, -500.f)}, .material = material, .source = source};
+}
+
+TEST_F(FrameInterpolationTest, NearbyMatrixPlacesSurviveCulling) {
+  const Draw course{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
+  run_frame({course, part(0x1000, 0.f), part(0x1400, 100.f)});
+  run_frame({course, part(0x1460, 20.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 60.f, 1e-3f);
+  run_frame({course, part(0x1000, 0.f), part(0x1400, 100.f)});
+  run_frame({course, part(0x1460, 20.f), part(0x1960, 120.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 60.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, AlternatingMatrixBuffersFollowMotion) {
+  const Draw course{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
+  run_frame({course, part(0x1000, -50.f), part(0x1030, 50.f)});
+  run_frame({course, part(0x1430, 52.f), part(0x1400, -48.f)}, {0.5f, 1.f, 1.5f});
+  EXPECT_NEAR(staged_position(block(1, 0, 3)).m0.w(), 51.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 2, 3)).m0.w(), -47.f, 1e-3f);
+  run_frame({course, part(0x1000, -46.f), part(0x1030, 54.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), -47.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 53.f, 1e-3f);
+  // one part disappears as the buffer changes
+  run_frame({course, part(0x1400, -44.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), -45.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, SparseAndRepeatedMatrixBuffersFollowMotion) {
+  const auto check = [&](std::vector<uint64_t> slots, uint64_t stride) {
+    const auto frame = [&](uint64_t offset, float x) {
+      std::vector<Draw> draws;
+      for (size_t i = 0; i < slots.size(); ++i) {
+        draws.push_back(part(slots[i] + offset, x + 100.f * i));
+      }
+      return draws;
+    };
+    run_frame({});
+    run_frame(frame(0, -50.f));
+    run_frame(frame(stride, -48.f), {0.5f, 1.f, 1.5f});
+    for (size_t i = 0; i < slots.size(); ++i) {
+      EXPECT_NEAR(staged_position(block(i, 0, 3)).m0.w(), 100.f * i - 49.f, 1e-3f);
+      EXPECT_NEAR(staged_position(block(i, 2, 3)).m0.w(), 100.f * i - 47.f, 1e-3f);
+    }
+    run_frame(frame(0, -46.f));
+    for (size_t i = 0; i < slots.size(); ++i) {
+      EXPECT_NEAR(staged_position(block(i, 0, 2)).m0.w(), 100.f * i - 47.f, 1e-3f);
+    }
+  };
+  check({0x1000, 0x1030, 0x1800, 0x1830}, 0x400);
+  check({0x1000, 0x11b0}, 0x1e0);
+  check({0x1000, 0x11b0, 0x1800, 0x19b0}, 0x1e0);
+  check({0x1000, 0x10f0, 0x11b0}, 0x1e0);
+  check({0x1000, 0x1400}, 0x460);
+}
+
+TEST_F(FrameInterpolationTest, PackedMatrixSlotsCanChangeOwners) {
+  run_frame({part(0x1000, 0.f), part(0x1030, 100.f), part(0x1060, 200.f)});
+  run_frame({part(0x1400, 100.f), part(0x1430, 200.f), part(0x1460, 300.f)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 100.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 200.f, 1e-3f);
+  run_frame({part(0x1000, 300.f), part(0x1030, 200.f), part(0x1060, 100.f)});
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 100.f, 1e-3f);
+  run_frame({part(0x1400, 100.f, 8), part(0x1430, 200.f, 8), part(0x1460, 300.f, 8)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 100.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 300.f, 1e-3f);
+}
+
 TEST_F(FrameInterpolationTest, NamesTellLookAlikesApart) {
   // The game has two copies of every model and shows them in turns, so their places in memory say little.
   const Draw course{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
