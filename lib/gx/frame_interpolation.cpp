@@ -989,12 +989,7 @@ float transform_match_distance_squared(const Mat3x4<float>& previous,
   const std::array<Vec4<float>, 3> currentRows{current.m0, current.m1, current.m2};
   for (size_t row = 0; row < 3; ++row) {
     for (size_t column = 0; column < 4; ++column) {
-      const double before = previousRows[row][column];
-      const double after = currentRows[row][column];
-      if (!std::isfinite(before) || !std::isfinite(after)) {
-        return std::numeric_limits<float>::infinity();
-      }
-      const double delta = after - before;
+      const double delta = static_cast<double>(currentRows[row][column]) - previousRows[row][column];
       distance += delta * delta;
     }
   }
@@ -2513,15 +2508,14 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   const bool changesFrame = !weights.empty() && std::abs(weights.back() - 1.0f) > 1.0f - EndWeight;
   const bool blending = extraPictures != 0 || changesFrame;
   bool moves = false;
-  // Below this bound a direct all-pairs build is cheaper than setting up the
-  // spatial grid; the produced edge set is identical either way.
+  // Up to this many pairs are simply all compared.
   constexpr size_t kAllPairsEdgeLimit = 1024;
-  // Bounds the all-pairs cost for indexed groups, which have no single translation to
-  // bucket on. Non-indexed groups of any size use the grid instead.
+  // Bounds the comparisons for indexed groups, which have no single translation to search by.
   constexpr size_t kMaximumAssignmentEdges = 16384;
-  // Hard bound for the grid path; only a swarm co-located within one cell reaches it,
-  // which is the CPU-deformed shape the ordered fallback exists for.
-  constexpr size_t kMaximumGridEdges = 65536;
+  // Bounds a step of the search for the others. Only a swarm in one place reaches it, which is the CPU-deformed shape
+  // the ordered fallback exists for.
+  constexpr size_t kMaximumStepEdges = 65536;
+  constexpr size_t kMaximumStepPairs = 4 * kMaximumStepEdges;
 
   struct MatchEdge {
     float distance = std::numeric_limits<float>::infinity();
@@ -2538,7 +2532,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   static std::vector<size_t> groupCurrentIndices;
   static std::vector<size_t> groupPreviousIndices;
   static std::vector<MatchEdge> edges;
-  static std::unordered_map<uint64_t, std::vector<uint32_t>> gridCells;
+  // The previous draws of a group by their place along one axis.
+  static std::vector<std::pair<double, size_t>> lane;
   currentToPrevious.assign(s_currentFrameTransforms.size(), SIZE_MAX);
   previousMatched.assign(s_previousFrameTransforms.size(), 0);
   // A draw that the guest keeps a picture of has no past.
@@ -2546,30 +2541,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   for (const auto& entry : s_currentFrameTransforms) {
     currentMatched.push_back(entry.kept ? 1 : 0);
   }
-
-  // Quantizes a translation onto the matching grid. Cell size equals the gate distance,
-  // so every acceptable pair lies within one cell along every axis.
-  constexpr uint64_t kInvalidCell = std::numeric_limits<uint64_t>::max();
-  float inverseCell = 0.f;
-  const auto translation_cell = [&inverseCell](const Mat3x4<float>& m) noexcept -> uint64_t {
-    const float x = m.m0.w();
-    const float y = m.m1.w();
-    const float z = m.m2.w();
-    constexpr int64_t kBias = int64_t{1} << 20;
-    if (!(std::abs(x * inverseCell) < kBias && std::abs(y * inverseCell) < kBias &&
-          std::abs(z * inverseCell) < kBias)) return kInvalidCell;
-    const int64_t cx = static_cast<int64_t>(std::floor(x * inverseCell)) + kBias;
-    const int64_t cy = static_cast<int64_t>(std::floor(y * inverseCell)) + kBias;
-    const int64_t cz = static_cast<int64_t>(std::floor(z * inverseCell)) + kBias;
-    // One cell of margin at each field edge so the +-1 neighbor arithmetic cannot borrow
-    // into the next packed coordinate.
-    if (cx < 1 || cy < 1 || cz < 1 || cx >= (kBias << 1) - 1 || cy >= (kBias << 1) - 1 ||
-        cz >= (kBias << 1) - 1) {
-      return kInvalidCell;
-    }
-    return (static_cast<uint64_t>(cx) << 42) | (static_cast<uint64_t>(cy) << 21) |
-           static_cast<uint64_t>(cz);
-  };
 
   const auto matchGroups =
       [&](const auto& currentGroups, const auto& previousGroups,
@@ -2613,29 +2584,28 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
 
       // Drop pairs past the translation gate (`<=` also drops a NaN delta): they can only
       // render as a snap, and matching them steals a neighbor's true partner.
-      const auto appendEdge = [&](size_t previousIndex, size_t currentIndex) {
+      const auto appendEdge = [&](size_t previousIndex, size_t currentIndex, float nearer, float reach) {
         const auto& previousEntry = s_previousFrameTransforms[previousIndex];
-        const auto& currentSnapshot = s_currentFrameTransforms[currentIndex].transform;
-        if (!s_currentFrameTransforms[currentIndex].flat && !previousEntry.transform.indexedMatrices &&
-            !currentSnapshot.indexedMatrices &&
+        const auto& currentEntry = s_currentFrameTransforms[currentIndex];
+        const auto& currentSnapshot = currentEntry.transform;
+        const float distance = snapshot_match_distance_squared(previousEntry, currentSnapshot);
+        if (!std::isfinite(distance) || distance <= nearer || distance > reach) {
+          return;
+        }
+        if (!currentEntry.flat && !previousEntry.transform.indexedMatrices && !currentSnapshot.indexedMatrices &&
             !within_raw_motion_gate(previousEntry.transform.position, currentSnapshot.position)) {
           return;
         }
-        if (different_objects(previousEntry, s_currentFrameTransforms[currentIndex]) ||
-            (s_currentFrameTransforms[currentIndex].flat &&
-             !continues(previousEntry, s_currentFrameTransforms[currentIndex]))) {
+        if (different_objects(previousEntry, currentEntry) ||
+            (currentEntry.flat && !continues(previousEntry, currentEntry))) {
           return;
         }
-        const float distance = snapshot_match_distance_squared(previousEntry, currentSnapshot);
-        if (std::isfinite(distance)) {
-          edges.push_back({
-              .distance = distance,
-              .sameTexture = previousEntry.identity.texture ==
-                             s_currentFrameTransforms[currentIndex].identity.texture,
-              .previous = previousIndex,
-              .current = currentIndex,
-          });
-        }
+        edges.push_back({
+            .distance = distance,
+            .sameTexture = previousEntry.identity.texture == currentEntry.identity.texture,
+            .previous = previousIndex,
+            .current = currentIndex,
+        });
       };
 
       const auto orderedFallback = [&] {
@@ -2663,129 +2633,121 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         }
       };
 
-      edges.clear();
-      const size_t allPairsEdges = groupPreviousIndices.size() * groupCurrentIndices.size();
-      if (allPairsEdges <= kAllPairsEdgeLimit) {
-        for (const size_t currentIndex : groupCurrentIndices) {
-          for (const size_t previousIndex : groupPreviousIndices) {
-            appendEdge(previousIndex, currentIndex);
-          }
-        }
-      } else {
-        // Grid buckets need one translation per entry, which mixed or skinned groups lack,
-        // so those stay on the bounded all-pairs path.
-        bool gridable = true;
-        for (const size_t index : groupCurrentIndices) {
-          if (s_currentFrameTransforms[index].transform.indexedMatrices) {
-            gridable = false;
-            break;
-          }
-        }
-        if (gridable) {
-          for (const size_t index : groupPreviousIndices) {
-            if (s_previousFrameTransforms[index].transform.indexedMatrices) {
-              gridable = false;
-              break;
-            }
-          }
-        }
-        if (!gridable) {
-          if (groupPreviousIndices.size() > kMaximumAssignmentEdges / groupCurrentIndices.size()) {
-            orderedFallback();
-            continue;
-          }
-          for (const size_t currentIndex : groupCurrentIndices) {
-            for (const size_t previousIndex : groupPreviousIndices) {
-              appendEdge(previousIndex, currentIndex);
-            }
-          }
-        } else {
-          // Previous entries are matched against their predicted position, so bucket them by
-          // that same reference (see snapshot_match_distance_squared).
-          float cellWidth = maximum_translation();
-          for (const auto i : groupPreviousIndices) {
-            const float z = s_previousFrameTransforms[i].transform.position.m2.w();
-            cellWidth = std::max(cellWidth, travel_limit(z, z));
-          }
-          for (const auto i : groupCurrentIndices) {
-            const float z = s_currentFrameTransforms[i].transform.position.m2.w();
-            cellWidth = std::max(cellWidth, travel_limit(z, z));
-          }
-          inverseCell = 1.f / cellWidth;
-          gridCells.clear();
-          for (const size_t previousIndex : groupPreviousIndices) {
-            const auto& previousEntry = s_previousFrameTransforms[previousIndex];
-            const Mat3x4<float>& reference = previousEntry.confidence
-                                                 ? previousEntry.predictedPosition
-                                                 : previousEntry.transform.position;
-            const uint64_t cell = translation_cell(reference);
-            if (cell == kInvalidCell) {
-              continue;
-            }
-            gridCells[cell].push_back(static_cast<uint32_t>(previousIndex));
-          }
-          bool overflowed = false;
-          for (const size_t currentIndex : groupCurrentIndices) {
-            const auto& position = s_currentFrameTransforms[currentIndex].transform.position;
-            const uint64_t cell = translation_cell(position);
-            if (cell == kInvalidCell) {
-              continue;
-            }
-            for (int64_t dx = -1; dx <= 1 && !overflowed; ++dx) {
-              for (int64_t dy = -1; dy <= 1 && !overflowed; ++dy) {
-                for (int64_t dz = -1; dz <= 1 && !overflowed; ++dz) {
-                  const uint64_t neighbor = cell + (static_cast<uint64_t>(dx) << 42) +
-                                            (static_cast<uint64_t>(dy) << 21) +
-                                            static_cast<uint64_t>(dz);
-                  const auto cellIt = gridCells.find(neighbor);
-                  if (cellIt == gridCells.end()) {
-                    continue;
-                  }
-                  for (const uint32_t previousIndex : cellIt->second) {
-                    appendEdge(previousIndex, currentIndex);
-                    if (edges.size() > kMaximumGridEdges) {
-                      overflowed = true;
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-            if (overflowed) {
-              break;
-            }
-          }
-          if (overflowed) {
-            orderedFallback();
-            continue;
-          }
-        }
+      const size_t allPairs = groupPreviousIndices.size() * groupCurrentIndices.size();
+      const auto indexed = [](const std::vector<FrameTransformEntry>& entries) {
+        return [&entries](size_t index) { return entries[index].transform.indexedMatrices != nullptr; };
+      };
+      const bool searches = allPairs > kAllPairsEdgeLimit &&
+                            std::ranges::none_of(groupCurrentIndices, indexed(s_currentFrameTransforms)) &&
+                            std::ranges::none_of(groupPreviousIndices, indexed(s_previousFrameTransforms));
+      if (!searches && allPairs > kMaximumAssignmentEdges) {
+        orderedFallback();
+        continue;
       }
-
-      // Co-located layers tie on distance; keep each on the texture it had.
-      std::sort(edges.begin(), edges.end(), [](const MatchEdge& lhs, const MatchEdge& rhs) {
-        if (lhs.distance != rhs.distance) {
-          return lhs.distance < rhs.distance;
+      // Previous entries are matched against their predicted position, so look for them there
+      // (see snapshot_match_distance_squared), along the axis that spreads them the most.
+      size_t axis = 0;
+      double spread = 0.0;
+      const auto place = [&](const Mat3x4<float>& pose) {
+        return searches ? static_cast<double>(std::array{pose.m0.w(), pose.m1.w(), pose.m2.w()}[axis]) : 0.0;
+      };
+      const auto fillLane = [&] {
+        lane.clear();
+        for (const size_t index : groupPreviousIndices) {
+          const auto& entry = s_previousFrameTransforms[index];
+          const double at = place(entry.confidence ? entry.predictedPosition : entry.transform.position);
+          if (std::isfinite(at)) lane.emplace_back(at, index);
         }
-        if (lhs.sameTexture != rhs.sameTexture) return lhs.sameTexture;
-        if (lhs.current != rhs.current) return lhs.current < rhs.current;
-        return lhs.previous < rhs.previous;
-      });
+        std::ranges::sort(lane);
+        return lane.empty() ? 0.0 : lane.back().first - lane.front().first;
+      };
+      if (searches) {
+        size_t widest = 0;
+        for (axis = 0; axis < 3; ++axis) {
+          if (const double width = fillLane(); width > spread) {
+            spread = width;
+            widest = axis;
+          }
+        }
+        axis = widest;
+      }
+      fillLane();
+      const double spacing = spread / static_cast<double>(lane.size());
+      const double nearby = spacing * 4.0;
+      const size_t most = std::min(groupCurrentIndices.size(), groupPreviousIndices.size());
+      const auto mostFound = [&](size_t pairs) { return searches && pairs * 2 >= most; };
+      // What is known to move is about where it was expected, even if it turned back, or gone.
+      const auto isGone = [&](const FrameTransformEntry& previous, const FrameTransformEntry& current) {
+        if (!previous.confidence) return false;
+        const auto& expected = previous.predictedPosition;
+        const auto& found = current.transform.position;
+        const std::array<float, 3> off{found.m0.w() - expected.m0.w(), found.m1.w() - expected.m1.w(),
+                                       found.m2.w() - expected.m2.w()};
+        const double turn = 2.0 * std::sqrt(dot3(previous.velocity, previous.velocity)) * s_stepRetraces;
+        return std::sqrt(dot3(off, off)) > std::max(nearby, turn);
+      };
+
+      // Lists the pairs of draws still alone whose distance is in that range. False if there are too many.
+      const auto gather = [&](float nearer, double reach, bool sameTextureOnly, bool settled) {
+        edges.clear();
+        size_t pairs = 0;
+        // The distance has the translation in it. A little more for how it was rounded.
+        const double window = reach * 1.001;
+        for (const size_t currentIndex : groupCurrentIndices) {
+          const auto& entry = s_currentFrameTransforms[currentIndex];
+          const double at = place(entry.transform.position);
+          if (currentMatched[currentIndex] || !std::isfinite(at)) continue;
+          for (auto it = std::ranges::lower_bound(lane, at - window, {}, &std::pair<double, size_t>::first);
+               it != lane.end() && it->first <= at + window; ++it) {
+            if (++pairs > kMaximumStepPairs || edges.size() > kMaximumStepEdges) return false;
+            const auto& previousEntry = s_previousFrameTransforms[it->second];
+            if (previousMatched[it->second] || (settled && isGone(previousEntry, entry)) ||
+                (sameTextureOnly && previousEntry.identity.texture != entry.identity.texture)) {
+              continue;
+            }
+            appendEdge(it->second, currentIndex, nearer, static_cast<float>(reach * reach));
+          }
+        }
+        return true;
+      };
+      bool tooMany = false;
+      // Pairs the nearest draws first. Nearly all of them are close to where they are expected, so look there, and
+      // further away only for those that are left.
       const auto assign = [&](bool sameTextureFirst, double& cost) {
+        constexpr double Everywhere = std::numeric_limits<double>::infinity();
         size_t pairs = 0;
         cost = 0.0;
+        tooMany = false;
         for (int pass = sameTextureFirst ? 0 : 1; pass < 2; ++pass) {
-          const bool sameTextureOnly = pass == 0;
-          for (const auto& edge : edges) {
-            if ((sameTextureOnly && !edge.sameTexture) || previousMatched[edge.previous] ||
-                currentMatched[edge.current]) {
-              continue;
+          float nearer = -1.f;
+          double reach = spread > 0.0 ? spacing / 16.0 : Everywhere;
+          while (pairs < most) {
+            if (!gather(nearer, reach, pass == 0, reach > nearby && mostFound(pairs))) {
+              tooMany = true;
+              return pairs;
             }
-            currentToPrevious[edge.current] = edge.previous;
-            previousMatched[edge.previous] = 1;
-            currentMatched[edge.current] = 1;
-            cost += edge.distance;
-            ++pairs;
+            // Co-located layers tie on distance; keep each on the texture it had.
+            std::sort(edges.begin(), edges.end(), [](const MatchEdge& lhs, const MatchEdge& rhs) {
+              if (lhs.distance != rhs.distance) {
+                return lhs.distance < rhs.distance;
+              }
+              if (lhs.sameTexture != rhs.sameTexture) return lhs.sameTexture;
+              if (lhs.current != rhs.current) return lhs.current < rhs.current;
+              return lhs.previous < rhs.previous;
+            });
+            for (const auto& edge : edges) {
+              if (previousMatched[edge.previous] || currentMatched[edge.current]) {
+                continue;
+              }
+              currentToPrevious[edge.current] = edge.previous;
+              previousMatched[edge.previous] = 1;
+              currentMatched[edge.current] = 1;
+              cost += edge.distance;
+              ++pairs;
+            }
+            if (reach == Everywhere) break;
+            nearer = static_cast<float>(reach * reach);
+            reach = reach < spread ? reach * 4.0 : Everywhere;
           }
         }
         return pairs;
@@ -2801,10 +2763,22 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       };
       double nearestCost = 0.0;
       const size_t nearestPairs = assign(false, nearestCost);
+      if (tooMany) {
+        unassign();
+        orderedFallback();
+        continue;
+      }
       // Nearest-first lets a flashing look-alike keep its own history, but look-alikes that keep
       // their textures are told apart better by texture when that explains the motion with less.
       // Draws left over after the texture pass must pair as nearest-first paired them.
-      if (std::any_of(edges.begin(), edges.end(), [](const MatchEdge& edge) { return !edge.sameTexture; })) {
+      const auto otherTexture = [&](const std::vector<FrameTransformEntry>& entries) {
+        return [&](size_t index) {
+          return entries[index].identity.texture !=
+                 s_currentFrameTransforms[groupCurrentIndices.front()].identity.texture;
+        };
+      };
+      if (std::ranges::any_of(groupCurrentIndices, otherTexture(s_currentFrameTransforms)) ||
+          std::ranges::any_of(groupPreviousIndices, otherTexture(s_previousFrameTransforms))) {
         static std::vector<size_t> nearestPrevious;
         nearestPrevious.clear();
         for (const size_t currentIndex : groupCurrentIndices) {
@@ -2821,9 +2795,15 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                            s_previousFrameTransforms[previousIndex].identity.texture ==
                                s_currentFrameTransforms[currentIndex].identity.texture;
         }
-        if (!leftoversAgree || sameTexturePairs < nearestPairs || sameTextureCost >= nearestCost) {
+        if (tooMany || !leftoversAgree || sameTexturePairs < nearestPairs || sameTextureCost >= nearestCost) {
           unassign();
           assign(false, nearestCost);
+        }
+      }
+      if (mostFound(nearestPairs)) {
+        // What is left is new, and no later guess may pair it with what is gone.
+        for (const size_t currentIndex : groupCurrentIndices) {
+          if (!has_name(s_currentFrameTransforms[currentIndex].source)) currentMatched[currentIndex] = 1;
         }
       }
     }

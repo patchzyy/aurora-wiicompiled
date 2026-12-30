@@ -1616,6 +1616,85 @@ TEST_F(FrameInterpolationTest, AFrameThatIsNotShownStillCounts) {
   EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 125.f, 1e-3f);
 }
 
+// Sparks that all look alike, each drawn on its own.
+std::vector<Draw> crowd(size_t count, float spacing, float y) {
+  std::vector<Draw> draws;
+  for (size_t i = 0; i < count; ++i) {
+    draws.push_back({.slots = {translation(static_cast<float>(i) * spacing, y, -5000.f)}});
+  }
+  return draws;
+}
+
+TEST_F(FrameInterpolationTest, ANewSparkOfACrowdDoesNotComeFromOneThatIsGone) {
+  run_frame(crowd(64, 40.f, 0.f));
+  run_frame(crowd(64, 40.f, 4.f));
+  auto draws = crowd(64, 40.f, 8.f);
+  draws.erase(draws.begin() + 10);
+  draws.push_back({.slots = {translation(4000.f, 8.f, -5000.f)}});
+  const auto staged = run_frame(draws);
+  for (size_t i = 0; i < 63; ++i) {
+    EXPECT_NEAR(staged_position(staged[i]).m0.w(), (i < 10 ? i : i + 1) * 40.f, 1e-3f) << i;
+    EXPECT_NEAR(staged_position(staged[i]).m1.w(), 6.f, 1e-3f) << i;
+  }
+  EXPECT_NEAR(staged_position(staged[63]).m0.w(), 4000.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, ACrowdThatMovesFarIsStillFound) {
+  run_frame(crowd(64, 40.f, 0.f));
+  const auto staged = run_frame(crowd(64, 40.f, 1000.f));
+  for (size_t i = 0; i < 64; ++i) {
+    EXPECT_NEAR(staged_position(staged[i]).m0.w(), i * 40.f, 1e-3f) << i;
+    EXPECT_NEAR(staged_position(staged[i]).m1.w(), 500.f, 1e-3f) << i;
+  }
+}
+
+TEST_F(FrameInterpolationTest, HalfOfACrowdCanStartToMove) {
+  run_frame(crowd(100, 10.f, 0.f));
+  run_frame(crowd(100, 10.f, 0.f));
+  run_frame(crowd(100, 10.f, 0.f));
+  for (int frame = 1; frame < 6; ++frame) {
+    auto draws = crowd(100, 10.f, 0.f);
+    for (size_t i = 1; i < draws.size(); i += 2) draws[i].slots[0].m1.w() = frame * 50.f;
+    const auto staged = run_frame(draws);
+    // where they are off to is only known after the first step
+    for (size_t i = 0; frame > 1 && i < draws.size(); ++i) {
+      EXPECT_NEAR(staged_position(staged[i]).m0.w(), i * 10.f, 1e-3f) << i;
+      EXPECT_NEAR(staged_position(staged[i]).m1.w(), i % 2 ? frame * 50.f - 25.f : 0.f, 1e-3f) << frame << ", " << i;
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, HalfOfACrowdCanShake) {
+  for (int frame = 0; frame < 8; ++frame) {
+    auto draws = crowd(100, 10.f, 0.f);
+    for (size_t i = 1; i < draws.size(); i += 2) draws[i].slots[0].m1.w() = frame % 2 * 100.f;
+    const auto staged = run_frame(draws);
+    for (size_t i = 1; frame > 0 && i < draws.size(); i += 2) {
+      EXPECT_NEAR(staged_position(staged[i]).m1.w(), 50.f, 1e-3f) << frame << ", " << i;
+    }
+  }
+}
+
+TEST_F(FrameInterpolationTest, ASwarmBesideScatteredLookAlikesKeepsItsOrder) {
+  const auto draws = [](float y) {
+    auto all = crowd(300, 40.f, 0.f);
+    for (size_t i = 0; i < 300; ++i) all.push_back({.slots = {translation(20.f, y, -5000.f)}});
+    return all;
+  };
+  run_frame(draws(0.f));
+  const auto staged = run_frame(draws(10.f));
+  for (size_t i = 0; i < 600; ++i) {
+    EXPECT_NEAR(staged_position(staged[i]).m1.w(), i < 300 ? 0.f : 5.f, 1e-3f) << i;
+  }
+}
+
+TEST_F(FrameInterpolationTest, ASwarmInOnePlaceMovesInItsOrder) {
+  run_frame(crowd(300, 0.f, 0.f));
+  for (const auto* block : run_frame(crowd(300, 0.f, 10.f))) {
+    EXPECT_NEAR(staged_position(block).m1.w(), 5.f, 1e-3f);
+  }
+}
+
 TEST_F(FrameInterpolationTest, SwappedTexturesStayOnTheirOwnInstance) {
   // Two static look-alikes whose textures trade places, like a flashing animation.
   run_frame({{.texture = 10, .slots = {translation(0.f, 0.f, -500.f)}},
