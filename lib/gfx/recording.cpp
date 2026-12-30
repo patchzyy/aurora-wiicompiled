@@ -1050,7 +1050,7 @@ void note_texture_read(const TextureHandle& texture) noexcept {
   }
 }
 
-void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, ClipRect dstRect) {
+void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, ClipRect dstRect, bool linear) {
   auto& pass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!pass.sealed, "Cannot blit into a sealed pass");
   note_texture_read(src);
@@ -1061,6 +1061,7 @@ void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, Clip
       .srcView = src->sampleTextureView,
       .uniformRange = push_uniform(tex_copy_conv::Uniforms{}),
       .dst = dst,
+      .sampleFilter = linear ? tex_copy_conv::SampleFilter::Linear : tex_copy_conv::SampleFilter::Nearest,
       .dstRect = dstRect,
   });
 }

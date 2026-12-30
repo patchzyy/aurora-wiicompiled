@@ -25,6 +25,7 @@ std::vector<const aurora::gfx::TextureRef*> s_writtenTextures;
 absl::flat_hash_map<const aurora::gfx::TextureRef*, uint64_t> s_uploadedContent;
 uint64_t s_paletteConversions = 0;
 uint64_t s_copyAllocations = 0;
+uint64_t s_textureBlits = 0;
 uint64_t s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
 aurora::gfx::TextureHandle s_replacement;
 std::optional<aurora::texture::TextureSourceKey> s_sourceKey;
@@ -40,6 +41,10 @@ void log_internal(AuroraLogLevel level, const char* module, const char* message,
   fprintf(stderr, "[%d] %s: %.*s\n", static_cast<int>(level), module, len, message);
 }
 } // namespace aurora
+
+namespace aurora::vi {
+Vec2<uint32_t> configured_fb_size() noexcept { return {640, 480}; }
+} // namespace aurora::vi
 
 auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context& ctx) const
     -> format_context::iterator {
@@ -66,6 +71,7 @@ void reset_texture_stubs() {
   s_uploadedContent.clear();
   s_paletteConversions = 0;
   s_copyAllocations = 0;
+  s_textureBlits = 0;
   s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
   s_replacement.reset();
   s_sourceKey.reset();
@@ -83,6 +89,7 @@ std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle) {
 }
 uint64_t palette_conversions() { return s_paletteConversions; }
 uint64_t copy_allocations() { return s_copyAllocations; }
+uint64_t texture_blits() { return s_textureBlits; }
 void set_guest_write_generation(uint64_t generation) { s_guestWriteGeneration = generation; }
 void set_replacement(gfx::TextureHandle handle, uint64_t id) {
   s_replacement = std::move(handle);
@@ -154,7 +161,7 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
 GXTexFmt tlut_texture_format(GXTlutFmt format) noexcept { return GX_TF_RGBA8_PC; }
 
 void queue_palette_conv(tex_palette_conv::ConvRequest req) { ++s_paletteConversions; }
-void queue_texture_blit(const TextureHandle&, const TextureHandle&, ClipRect) {}
+void queue_texture_blit(const TextureHandle&, const TextureHandle&, ClipRect, bool) { ++s_textureBlits; }
 void note_texture_read(const TextureHandle&) noexcept {}
 } // namespace aurora::gfx
 

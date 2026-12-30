@@ -142,10 +142,11 @@ struct TextureBind {
   TextureHandle ref;
   GXTexObj_ texObj;
   uint64_t generation = 0;
+  bool blurred = false;
 
   TextureBind() noexcept = default;
-  TextureBind(const GXTexObj_& obj, TextureHandle handle, uint64_t bindGeneration = 0) noexcept
-  : ref(std::move(handle)), texObj(obj), generation(bindGeneration) {}
+  TextureBind(const GXTexObj_& obj, TextureHandle handle, uint64_t bindGeneration = 0, bool blurred = false) noexcept
+  : ref(std::move(handle)), texObj(obj), generation(bindGeneration), blurred(blurred) {}
   void reset() noexcept { ref.reset(); }
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor() const noexcept;
   operator bool() const noexcept { return ref.operator bool(); }

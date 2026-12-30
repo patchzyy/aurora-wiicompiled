@@ -346,7 +346,7 @@ std::atomic<uint32_t> offscreenWidth{0};
 std::atomic<uint32_t> offscreenHeight{0};
 } // namespace testing
 
-void queue_texture_blit(const TextureHandle& src, const TextureHandle&, ClipRect dstRect) {
+void queue_texture_blit(const TextureHandle& src, const TextureHandle&, ClipRect dstRect, bool) {
   testing::textureBlits.emplace_back(src, dstRect);
 }
 

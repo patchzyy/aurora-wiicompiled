@@ -8,6 +8,7 @@
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
 #include "gx/frame_interpolation.hpp"
+#include "gx/gx.hpp"
 #include "webgpu/gpu.hpp"
 
 #include <algorithm>
@@ -505,6 +506,28 @@ TEST_F(GfxRecordingTest, OffscreenReuseSurvivesEfbResizeCycles) {
     end_offscreen();
   }
   EXPECT_EQ(detail::testing::offscreen_cache_stats().entries, 2);
+}
+
+TEST_F(GfxRecordingTest, FullViewportsReachTheEdgeAtEveryScale) {
+  const auto [logicalWidth, logicalHeight] = gx::logical_fb_size();
+  const gfx::Viewport full{.width = static_cast<float>(logicalWidth), .height = static_cast<float>(logicalHeight)};
+  finish();
+  detail::end_recording();
+  // 16:9 pictures of one to nine times the size of a wii's
+  for (uint32_t scale = 4; scale <= 36; ++scale) {
+    const uint32_t height = logicalHeight * scale / 4;
+    const uint32_t width = (height * 16 + 4) / 9;
+    webgpu::g_frameBuffer.size = {width, height, 1};
+    webgpu::g_depthBuffer.size = {width, height, 1};
+    frame = {};
+    begin_frame();
+    const auto viewport = gx::map_logical_viewport(full);
+    EXPECT_EQ(viewport.width, static_cast<float>(width));
+    EXPECT_EQ(viewport.height, static_cast<float>(height));
+    finish();
+    detail::end_recording();
+  }
+  recordingActive = false;
 }
 
 TEST_F(GfxRecordingTest, OffscreenKeyIncludesColorAndDepthFormats) {

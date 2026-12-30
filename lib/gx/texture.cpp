@@ -1,6 +1,7 @@
 #include "texture.hpp"
 #include "regs.hpp"
 
+#include "../dolphin/vi/vi_internal.hpp"
 #include "../gfx/lru_cache.hpp"
 #include "../gfx/presentation.hpp"
 #include "../gfx/readback/copy_layout.hpp"
@@ -183,7 +184,15 @@ struct PatchedTexture {
   gfx::TextureHandle handle;
   uint64_t serial = 0;
 };
+struct ShrunkCopy {
+  std::weak_ptr<gfx::TextureRef> source;
+  u32 sourceRevision = 0;
+  // each at most twice as small as the one before, so a linear blit reads every pixel
+  std::vector<gfx::TextureHandle> steps;
+  uint64_t lastUsedFrame = 0;
+};
 std::vector<PartialCopy> s_partialCopies;
+absl::flat_hash_map<const void*, ShrunkCopy> s_shrunkCopies;
 absl::flat_hash_map<StreamingSourceKey, PatchedTexture> s_patchedTextures;
 uint64_t s_copySerial = 0;
 TextureStats s_stats;
@@ -382,6 +391,7 @@ void update_cache_stats() {
 }
 
 void retire_copy_texture(const GXState::CopyTextureRef& copy) {
+  s_shrunkCopies.erase(copy.handle.get());
   for (auto& [_, cache] : s_tlutObjectCaches) {
     absl::erase_if(cache.dynamicPaletteTextures,
                    [&](const auto& entry) { return entry.first.sourceIdentity == copy.handle.get(); });
@@ -570,6 +580,39 @@ gfx::TextureHandle resolve_dynamic_palette_texture(const GXTexObj_& obj, const G
   return entry.handle;
 }
 
+// a blur spaces its reads for the size the game asked for. they miss the pixels in between on a larger copy.
+// copies of the whole picture stay as they are, a filter over the screen would make it soft.
+gfx::TextureHandle shrink_copy(const GXState::CopyTextureRef& source) {
+  auto [width, height, _] = source.handle->size;
+  const u32 wantedWidth = std::clamp(source.width, 1u, width);
+  const u32 wantedHeight = std::clamp(source.height, 1u, height);
+  if ((width == wantedWidth && height == wantedHeight) || is_depth_format(source.key.format) ||
+      source.width >= vi::configured_fb_size().x) {
+    return source.handle;
+  }
+  auto& entry = s_shrunkCopies[source.handle.get()];
+  // copies of different sizes can share a texture once they're scaled up
+  if (entry.source.lock() != source.handle || entry.steps.back()->size.width != wantedWidth ||
+      entry.steps.back()->size.height != wantedHeight) {
+    entry = {.source = source.handle};
+    while (width != wantedWidth || height != wantedHeight) {
+      width = std::max(wantedWidth, div_ceil(width, 2));
+      height = std::max(wantedHeight, div_ceil(height, 2));
+      entry.steps.push_back(gfx::new_render_texture(width, height, source.handle->gxFormat, "Shrunk Copy"));
+    }
+  }
+  entry.lastUsedFrame = s_frameCount;
+  if (entry.sourceRevision != source.revision) {
+    const auto* from = &source.handle;
+    for (const auto& step : entry.steps) {
+      gfx::queue_texture_blit(*from, step, {}, true);
+      from = &step;
+    }
+    entry.sourceRevision = source.revision;
+  }
+  return entry.steps.back();
+}
+
 u32 resolved_format_for_handle(const gfx::TextureHandle& handle) {
   if (!handle) {
     return GX_TF_RGBA8;
@@ -615,6 +658,7 @@ void sweep_object_caches() {
   absl::erase_if(s_patchedTextures, [&](const auto& entry) {
     return expired(entry.second.handle->lastSampledFrame);
   });
+  absl::erase_if(s_shrunkCopies, [&](const auto& entry) { return expired(entry.second.lastUsedFrame); });
   for (auto it = s_textureObjectCaches.begin(); it != s_textureObjectCaches.end();) {
     if (expired(it->second.lastUsedFrame)) {
       const u32 texObjId = it->first;
@@ -1177,6 +1221,7 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
 void clear_copy_texture_cache() noexcept {
   s_partialCopies.clear();
   s_patchedTextures.clear();
+  s_shrunkCopies.clear();
   g_gxState.copyTextures.clear();
   s_copyCache.clear();
   update_cache_stats();
@@ -1217,7 +1262,8 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
 			obj.mFormat &= 0xF;
 		}
     auto& textureBind = g_gxState.textures[i];
-    if (textureBind.generation == s_bindGeneration && obj.texObjId != 0 &&
+    const bool blurred = info.blurredTextures.test(i);
+    if (textureBind.generation == s_bindGeneration && textureBind.blurred == blurred && obj.texObjId != 0 &&
         obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion) {
       touch_bound_texture(obj);
       // Every draw of a frame binds textures resolved here first (fifo::end_frame clears the draw cache), so this
@@ -1245,13 +1291,13 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
         }
       }
     } else if (copyRef != nullptr && !copyRef->key.stridePixels) {
-      handle = copyRef->handle;
+      handle = blurred ? shrink_copy(*copyRef) : copyRef->handle;
     } else if (obj.has_data()) {
       handle = apply_partial_copies(obj, texture::resolve_static_texture(obj));
     }
 
     obj.mFormat = resolved_format_for_handle(handle);
-    textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration};
+    textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration, blurred};
     if (textureBind.ref) {
       textureBind.ref->lastSampledFrame = s_frameCount;
       if (textureBind.ref->attachmentTextureView) gfx::note_texture_read(textureBind.ref);

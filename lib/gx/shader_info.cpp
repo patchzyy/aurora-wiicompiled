@@ -2,6 +2,7 @@
 
 #include "../gfx/recording.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -324,6 +325,20 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
 		info.sampledTextures.set(stage.texMapId);
 		info.usesZTexture = true;
 	}
+
+  constexpr size_t BlurTaps = 4;
+  std::array<std::bitset<MaxTexCoord>, MaxTextures> taps;
+  for (int i = 0; i < config.tevStageCount; ++i) {
+    const auto& stage = config.tevStages[i];
+    if (uses_texture_sample(stage) && stage.texMapId != GX_TEXMAP_NULL && stage.texCoordId != GX_TEXCOORD_NULL) {
+      // coordinates made the same way read the same place
+      const auto place = std::ranges::find(config.tcgs, config.tcgs[stage.texCoordId]);
+      taps[stage.texMapId].set(place - config.tcgs.begin());
+    }
+  }
+  for (size_t i = 0; i < taps.size(); ++i) {
+    info.blurredTextures.set(i, taps[i].count() >= BlurTaps);
+  }
 
   // Emboss bump needs its source texcoord generated and a light enabled
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {

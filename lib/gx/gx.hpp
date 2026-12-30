@@ -635,6 +635,8 @@ struct ShaderInfo {
   std::bitset<MaxVtxAttr> indexAttr;
   std::bitset<MaxIndStages> usedIndStages;
   std::bitset<MaxTextures> sampledIndTextures;
+  // textures one draw blurs, by adding up reads at several places
+  std::bitset<MaxTextures> blurredTextures;
   std::bitset<MaxIndTexMtxs> usedIndTexMtxs;
   u32 uniformSize = 0;
   bool usesFog : 1 = false;

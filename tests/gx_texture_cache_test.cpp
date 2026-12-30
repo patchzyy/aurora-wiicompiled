@@ -24,6 +24,7 @@ const std::vector<const gfx::TextureRef*>& written_textures();
 std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle);
 uint64_t palette_conversions();
 uint64_t copy_allocations();
+uint64_t texture_blits();
 void set_guest_write_generation(uint64_t generation);
 gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 format = GX_TF_RGBA8_PC);
 void set_replacement(gfx::TextureHandle handle, uint64_t id = 1);
@@ -394,6 +395,58 @@ TEST_F(GxTextureCacheTest, CopyRevisionRequeuesDynamicPaletteConversion) {
   resolve_sampled_textures(info);
 
   EXPECT_EQ(testing::palette_conversions(), 2);
+}
+
+TEST_F(GxTextureCacheTest, BlursReadACopyAtTheSizeTheGameAskedFor) {
+  std::array<uint8_t, 16> destination{};
+  // drawn at 8x, or a little wider for 16:9
+  for (const auto [width, height, steps] : {std::array{640u, 456u, 3u}, std::array{939u, 456u, 4u}}) {
+    const auto copy = [&] {
+      const auto result = copy_texture(destination.data(), width, height);
+      auto& current = g_gxState.copyTextures[destination.data()];
+      current.width = 80;
+      current.height = 57;
+      return result.handle;
+    };
+    const auto large = copy();
+    g_gxState.loadedTextures[0] = make_texture(destination.data(), 1, GX_TF_RGB565, 80, 57);
+    ShaderInfo info{};
+    info.sampledTextures.set(0);
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref, large);
+
+    const auto blits = testing::texture_blits();
+    info.blurredTextures.set(0);
+    resolve_sampled_textures(info);
+    const auto small = g_gxState.textures[0].ref;
+    EXPECT_EQ(small->size.width, 80u);
+    EXPECT_EQ(small->size.height, 57u);
+    resolve_sampled_textures(info);
+    EXPECT_EQ(testing::texture_blits(), blits + steps);
+    // a new picture in the same texture
+    copy();
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref, small);
+    EXPECT_EQ(testing::texture_blits(), blits + 2 * steps);
+    // the same picture bound again
+    texture::invalidate_bindings();
+    resolve_sampled_textures(info);
+    EXPECT_EQ(testing::texture_blits(), blits + 2 * steps);
+    // another size that shares the texture
+    g_gxState.copyTextures[destination.data()].height = 60;
+    texture::invalidate_bindings();
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref->size.height, 60u);
+    // the whole picture stays sharp
+    g_gxState.copyTextures[destination.data()].width = 640;
+    texture::invalidate_bindings();
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref, large);
+
+    info.blurredTextures.reset(0);
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref, large);
+  }
 }
 
 TEST_F(GxTextureCacheTest, CopyRecreationAtSameDestinationRebindsHandle) {

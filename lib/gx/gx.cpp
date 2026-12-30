@@ -260,13 +260,14 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
     return logicalViewport;
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
-  const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  // in double: a full viewport that rounds to just below the target size loses its last column or row
+  const double scaleX = static_cast<double>(targetWidth) / logicalFbWidth;
+  const double scaleY = static_cast<double>(targetHeight) / logicalFbHeight;
   return {
-      .left = logicalViewport.left * scaleX,
-      .top = logicalViewport.top * scaleY,
-      .width = logicalViewport.width * scaleX,
-      .height = logicalViewport.height * scaleY,
+      .left = static_cast<float>(logicalViewport.left * scaleX),
+      .top = static_cast<float>(logicalViewport.top * scaleY),
+      .width = static_cast<float>(logicalViewport.width * scaleX),
+      .height = static_cast<float>(logicalViewport.height * scaleY),
       .znear = logicalViewport.znear,
       .zfar = logicalViewport.zfar,
   };

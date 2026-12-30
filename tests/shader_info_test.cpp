@@ -21,6 +21,28 @@ TEST(ShaderInfoTest, TexgenUsesColorEvenWithoutRasterInput) {
   EXPECT_EQ(build_shader_info(config).sampledColorChannels.to_ulong(), 2u);
 }
 
+TEST(ShaderInfoTest, ManyPlacesInOneTextureMakeABlur) {
+  ShaderConfig config{};
+  config.tevStageCount = 4;
+  for (int i = 0; i < 4; ++i) {
+    auto& stage = config.tevStages[i];
+    stage.texCoordId = static_cast<GXTexCoordID>(i);
+    stage.texMapId = GX_TEXMAP2;
+    stage.colorPass.d = GX_CC_TEXC;
+    config.tcgs[i].src = GX_TG_TEX0;
+  }
+  EXPECT_TRUE(build_shader_info(config).blurredTextures.none());
+  for (int i = 0; i < 4; ++i) {
+    config.tcgs[i].mtx = static_cast<GXTexMtx>(GX_TEXMTX0 + 3 * i);
+  }
+  EXPECT_EQ(build_shader_info(config).blurredTextures.to_ulong(), 1u << GX_TEXMAP2);
+  config.tevStages[3].texCoordId = GX_TEXCOORD0;
+  EXPECT_TRUE(build_shader_info(config).blurredTextures.none());
+  config.tevStages[3].texCoordId = GX_TEXCOORD3;
+  config.tevStages[3].texMapId = GX_TEXMAP0;
+  EXPECT_TRUE(build_shader_info(config).blurredTextures.none());
+}
+
 TEST(PipelineConfigTest, ReusedConfigMatchesAFreshOne) {
   auto& state = g_gxState;
   state = GXState{};

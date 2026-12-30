@@ -708,7 +708,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.lineMode = lineMode;
     state.dirty &= ~DirtyPipeline;
     if (previous == nullptr || previous->shaderInfo.sampledTextures != pipeline->shaderInfo.sampledTextures ||
-        previous->shaderInfo.sampledIndTextures != pipeline->shaderInfo.sampledIndTextures) {
+        previous->shaderInfo.sampledIndTextures != pipeline->shaderInfo.sampledIndTextures ||
+        previous->shaderInfo.blurredTextures != pipeline->shaderInfo.blurredTextures) {
       cache.bindGeneration = 0;
     }
   }
