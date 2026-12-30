@@ -259,6 +259,22 @@ void GXInitTexCacheRegion(GXTexRegion* region, GXBool is32bMipmap, u32 tmemEven,
 	std::memcpy(region, &value, sizeof(value));
 }
 
+void AuroraGXRecordTexture(u32 map, u32 mode0, u32 mode1, u32 image0, u32 image3, u32 tlut) {
+  if (!g_guestRegisterWriter || map >= GX_MAX_TEXMAP) return;
+  auto emit = [](u32 reg, u32 word) { GX_WRITE_RAS_REG((reg << 24) | (word & 0xffffff)); };
+  emit(GXTexMode0Ids[map], mode0);
+  emit(GXTexMode1Ids[map], mode1);
+  emit(GXTexImage0Ids[map], image0);
+  emit(GXTexImage1Ids[map], 0);
+  emit(GXTexImage2Ids[map], 0);
+  emit(GXTexImage3Ids[map], image3);
+  if (tlut != UINT32_MAX) emit(GXTexTlutIds[map], tlut);
+  __gx->tImage0[map] = image0;
+  __gx->tMode0[map] = mode0;
+  __gx->dirtyState |= 1;
+  __gx->bpSent = 1;
+}
+
 void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
   auto* obj = reinterpret_cast<GXTexObj_*>(obj_);
   SET_REG_FIELD(0, obj->mode0, 8, 24, GXTexMode0Ids[id]);

@@ -110,7 +110,7 @@ UberPipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
   UberPipelineConfig out{
       .cullMode = config.cullMode,
       .flags = (config.colorUpdate ? UberColor : 0u) | (config.alphaUpdate ? UberAlpha : 0u) |
-               (config.shaderConfig.zTextureOp != GX_ZT_DISABLE ? UberZTexture : 0u),
+               (config.shaderConfig.writes_z_texture() ? UberZTexture : 0u),
       .polygonOffsetBits = config.polygonOffsetBits,
       .polygonOffsetScaleBits = config.polygonOffsetScaleBits,
       .polygonOffsetClampBits = config.polygonOffsetClampBits,

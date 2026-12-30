@@ -1,4 +1,5 @@
 #include "texture.hpp"
+#include "regs.hpp"
 
 #include "../gfx/lru_cache.hpp"
 #include "../gfx/presentation.hpp"
@@ -1202,6 +1203,16 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     GXTexObj_ obj = g_gxState.loadedTextures[i];
+    // recorded image registers carry a physical address in 32-byte units
+    if (const u32 address = (obj.image3 & 0xffffffu) << 5) {
+      if (auto resolve = fifo::guest_texture_resolver()) {
+        obj.mWidth = obj.mHeight = 0;
+        obj.mFormat = gfx::InvalidTextureFormat;
+        obj.texObjId = obj.texDataVersion = 0;
+        const auto size = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
+        obj.data = size && size <= UINT32_MAX ? resolve(address, static_cast<u32>(size)) : nullptr;
+      }
+    }
 		if (obj.format() == GX_TF_Z8 || obj.format() == GX_TF_Z16 || obj.format() == GX_TF_Z24X8) {
 			obj.mFormat &= 0xF;
 		}

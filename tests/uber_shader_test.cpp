@@ -1237,7 +1237,7 @@ UberShaderKey uber_key(const ShaderConfig& config, DstAlphaMode dstAlphaMode, bo
   return {
       .dualSource = dstAlphaMode == DstAlphaMode::DualSource,
       .dstAlphaReplace = dstAlphaMode == DstAlphaMode::Replace,
-      .zTexture = config.zTextureOp != GX_ZT_DISABLE,
+      .zTexture = config.writes_z_texture(),
       .normalAttachment = normalAttachment ? 1u : UINT32_MAX,
   };
 }
@@ -2105,8 +2105,11 @@ std::vector<PipelineCase> blend_cases() {
 }
 
 std::vector<PipelineCase> depth_cases() {
+  auto fogOnly = z_texture_config(GX_ZT_REPLACE);
+  fogOnly.fogType = GX_FOG_PERSP_LIN;
+  fogOnly.zTextureForFogOnly = true;
   return with_shaders(depth_states(), {varied_config(), alpha_compare_config(), z_texture_config(GX_ZT_ADD),
-                                       z_texture_config(GX_ZT_REPLACE), random_triangle_config(200)});
+                                       z_texture_config(GX_ZT_REPLACE), fogOnly, random_triangle_config(200)});
 }
 
 std::vector<PipelineCase> alpha_cases() {

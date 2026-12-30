@@ -490,7 +490,8 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
                          .put(config.fogRangeEnabled, 1)
                          .put(config.zTextureOp == GX_ZT_ADD, 1)
                          .put(config.zTextureFormat, 2)
-                         .put(static_cast<bool>(alphaCompare), 1);
+                         .put(static_cast<bool>(alphaCompare), 1)
+                         .put(config.zTextureForFogOnly, 1);
   out[CfgAlphaCompare] = FieldWriter{}
                              .put(alphaCompare.comp0, 3)
                              .put(alphaCompare.ref0 & 0xFF, 8)
@@ -1344,13 +1345,13 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   source += fmt::format("\n@fragment\nfn fs_main(in: VertexOutput) -> {} {{", output.type);
   source += UberFragmentMain;
   source += fmt::format("  var fog_depth = {};\n", UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z");
-  if (key.zTexture) {
-    source +=
-        "  let z_base = select(0u, u32(clamp(fog_depth, 0.0, 1.0) * 16777215.0), flag(flags, 21u));\n"
-        "  let z_bias = ubuf[field(pixel_offsets, 8u, 8u)].x;\n"
-        "  let zDepth = z_texture_depth(texel, field(flags, 22u, 2u), z_bias, z_base);\n"
-        "  fog_depth = zDepth;\n";
-  }
+  if (!key.zTexture) source += "  if (flag(flags, 25u)) {\n";
+  source +=
+      "  let z_base = select(0u, u32(clamp(fog_depth, 0.0, 1.0) * 16777215.0), flag(flags, 21u));\n"
+      "  let z_bias = ubuf[field(pixel_offsets, 8u, 8u)].x;\n"
+      "  let zDepth = z_texture_depth(texel, field(flags, 22u, 2u), z_bias, z_base);\n"
+      "  fog_depth = zDepth;\n";
+  if (!key.zTexture) source += "  }\n";
   source += UberFragmentEnd;
   if constexpr (EnableNormalVisualization) {
     source += "  prev = vec4f(in.mv_nrm, prev.a);\n";

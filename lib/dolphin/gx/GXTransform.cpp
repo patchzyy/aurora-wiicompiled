@@ -1,4 +1,5 @@
 #include "gx.hpp"
+#include <bit>
 #include "__gx.h"
 #include "dolphin/mtx/GeoTypes.h"
 
@@ -7,6 +8,24 @@ static inline void CacheProjectionVector(const f32* ptr, GXProjectionType type) 
   for (int i = 0; i < 6; ++i) {
     __gx->projMtx[i] = ptr[i + 1];
   }
+}
+
+static void WriteTransform(u32 value, u32 bytes) {
+  if (g_guestRegisterWriter) g_guestRegisterWriter(value, bytes);
+  else if (bytes == 1) GX_WRITE_U8(value);
+  else if (bytes == 2) GX_WRITE_U16(value);
+  else GX_WRITE_U32(value);
+}
+
+static void WriteProjection() {
+  // XF bulk write: 6 params + projection type at 0x1020-0x1026
+  WriteTransform(0x10, 1);
+  WriteTransform(0x00061020, 4);
+  for (int i = 0; i < 6; ++i) {
+    WriteTransform(std::bit_cast<u32>(__gx->projMtx[i]), 4);
+  }
+  WriteTransform(__gx->projType, 4);
+  __gx->bpSent = 0;
 }
 
 extern "C" {
@@ -24,17 +43,7 @@ void GXSetProjection(const void* mtx_, GXProjectionType type) {
   };
   CacheProjectionVector(projVec, type);
 
-  // XF bulk write: 6 params + projection type at 0x1020-0x1026
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x00061020);
-  GX_WRITE_XF_REG_F(32, __gx->projMtx[0]);
-  GX_WRITE_XF_REG_F(33, __gx->projMtx[1]);
-  GX_WRITE_XF_REG_F(34, __gx->projMtx[2]);
-  GX_WRITE_XF_REG_F(35, __gx->projMtx[3]);
-  GX_WRITE_XF_REG_F(36, __gx->projMtx[4]);
-  GX_WRITE_XF_REG_F(37, __gx->projMtx[5]);
-  GX_WRITE_XF_REG_2(38, __gx->projType);
-  __gx->bpSent = 0;
+  WriteProjection();
 }
 
 void GXSetProjectionv(const f32* ptr) {
@@ -43,51 +52,44 @@ void GXSetProjectionv(const f32* ptr) {
   const GXProjectionType type = ptr[0] == 0.0f ? GX_PERSPECTIVE : GX_ORTHOGRAPHIC;
   CacheProjectionVector(ptr, type);
 
-  // XF bulk write: 6 params + projection type at 0x1020-0x1026
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x00061020);
-  for (int i = 0; i < 6; ++i) {
-    GX_WRITE_F32(__gx->projMtx[i]);
-  }
-  GX_WRITE_U32(__gx->projType);
-  __gx->bpSent = 0;
+  WriteProjection();
 }
 
 void GXLoadPosMtxImm(const void* mtx_, u32 id) {
   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32((id * 4) | 0xB0000);
+  WriteTransform(0x10, 1);
+  WriteTransform((id * 4) | 0xB0000, 4);
   for (int i = 0; i < 12; i++) {
-    GX_WRITE_F32(mtx[i]);
+    WriteTransform(std::bit_cast<u32>(mtx[i]), 4);
   }
 }
 
 void GXLoadPosMtxIndx(u16 mtxIndx, u32 id) {
   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
 
-  GX_WRITE_U8(GX_LOAD_INDX_A);
-  GX_WRITE_U16(mtxIndx);
-  GX_WRITE_U16((11u << 12) | id * 4);
+  WriteTransform(GX_LOAD_INDX_A, 1);
+  WriteTransform(mtxIndx, 2);
+  WriteTransform((11u << 12) | id * 4, 2);
 }
 
 void GXLoadNrmMtxImm(const void* mtx_, u32 id) {
   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32((id * 3 + 0x400) | 0x80000);
+  WriteTransform(0x10, 1);
+  WriteTransform((id * 3 + 0x400) | 0x80000, 4);
   // Write 3x3 from 3x4 matrix (skip translation column)
-  GX_WRITE_F32(mtx[0]);
-  GX_WRITE_F32(mtx[1]);
-  GX_WRITE_F32(mtx[2]);
-  GX_WRITE_F32(mtx[4]);
-  GX_WRITE_F32(mtx[5]);
-  GX_WRITE_F32(mtx[6]);
-  GX_WRITE_F32(mtx[8]);
-  GX_WRITE_F32(mtx[9]);
-  GX_WRITE_F32(mtx[10]);
+  WriteTransform(std::bit_cast<u32>(mtx[0]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[1]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[2]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[4]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[5]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[6]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[8]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[9]), 4);
+  WriteTransform(std::bit_cast<u32>(mtx[10]), 4);
 }
 
 void GXSetCurrentMtx(u32 id) {
@@ -111,12 +113,12 @@ void GXLoadTexMtxImm(const void* mtx_, u32 id, GXTexMtxType type) {
   u32 count = (type == GX_MTX2x4) ? 8 : 12;
   u32 reg = addr | ((count - 1) << 16);
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(reg);
+  WriteTransform(0x10, 1);
+  WriteTransform(reg, 4);
 
   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
   for (u32 i = 0; i < count; i++) {
-    GX_WRITE_F32(mtx[i]);
+    WriteTransform(std::bit_cast<u32>(mtx[i]), 4);
   }
 }
 
@@ -160,14 +162,14 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
   __gx->vpNearz = nearZ;
   __gx->vpFarz = farZ;
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x0005101A);
-  GX_WRITE_XF_REG_F(26, sx);
-  GX_WRITE_XF_REG_F(27, sy);
-  GX_WRITE_XF_REG_F(28, sz);
-  GX_WRITE_XF_REG_F(29, ox);
-  GX_WRITE_XF_REG_F(30, oy);
-  GX_WRITE_XF_REG_F(31, oz);
+  WriteTransform(0x10, 1);
+  WriteTransform(0x0005101A, 4);
+  WriteTransform(std::bit_cast<u32>(sx), 4);
+  WriteTransform(std::bit_cast<u32>(sy), 4);
+  WriteTransform(std::bit_cast<u32>(sz), 4);
+  WriteTransform(std::bit_cast<u32>(ox), 4);
+  WriteTransform(std::bit_cast<u32>(oy), 4);
+  WriteTransform(std::bit_cast<u32>(oz), 4);
   __gx->bpSent = 0;
 }
 
@@ -202,9 +204,9 @@ void GXProject(f32 x, f32 y, f32 z, const f32 mtx[3][4], const f32* pm, const f3
 void GXLoadNrmMtxIndx3x3(u16 mtxIndx, u32 id) {
   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
 
-  GX_WRITE_U8(GX_LOAD_INDX_B);
-  GX_WRITE_U16(mtxIndx);
-  GX_WRITE_U16((8u << 12) | (id * 3 + 0x400));
+  WriteTransform(GX_LOAD_INDX_B, 1);
+  WriteTransform(mtxIndx, 2);
+  WriteTransform((8u << 12) | (id * 3 + 0x400), 2);
 }
 
 // TODO GXLoadTexMtxIndx
@@ -214,12 +216,12 @@ void GXSetZScaleOffset(f32 scale, f32 offset) {
   const f32 zmin = __gx->vpNearz * sZScale;
   const f32 zmax = __gx->vpFarz * sZScale;
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x101C);
-  GX_WRITE_XF_REG_F(28, zmax - zmin);
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x101F);
-  GX_WRITE_XF_REG_F(31, zmax + sZOffset);
+  WriteTransform(0x10, 1);
+  WriteTransform(0x101C, 4);
+  WriteTransform(std::bit_cast<u32>(zmax - zmin), 4);
+  WriteTransform(0x10, 1);
+  WriteTransform(0x101F, 4);
+  WriteTransform(std::bit_cast<u32>(zmax + sZOffset), 4);
   __gx->bpSent = 0;
 }
 }

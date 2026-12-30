@@ -6,8 +6,23 @@
 #include <cstring>
 
 static __GXData_struct sSavedGXData;
+AuroraGXRegisterWriter g_guestRegisterWriter = nullptr;
 
 extern "C" {
+void AuroraGXBeginRegisterList(AuroraGXRegisterWriter writer) {
+  sSavedGXData = *__gx;
+  __gx->dirtyState = 0;
+  g_guestRegisterWriter = writer;
+}
+
+void AuroraGXEndRegisterList(GXBool restore) {
+  if (!g_guestRegisterWriter) return;
+  GXFlush();
+  g_guestRegisterWriter = nullptr;
+  if (restore) *__gx = sSavedGXData;
+  else __gx->dirtyState |= sSavedGXData.dirtyState;
+}
+
 void GXBeginDisplayList(void* list, u32 size) {
   CHECK(!aurora::gx::fifo::in_display_list(), "Display list began twice!");
 

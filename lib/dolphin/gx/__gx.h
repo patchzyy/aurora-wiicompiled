@@ -1,8 +1,11 @@
 #pragma once
 
 #include <dolphin/gx.h>
+#include <dolphin/gx/GXAurora.h>
 
 #include "../../gx/fifo.hpp"
+
+extern AuroraGXRegisterWriter g_guestRegisterWriter;
 
 extern "C" {
 void __GXRecordVtxDesc();
@@ -21,26 +24,25 @@ void __GXInvalidateVtxCPReg(u8 reg);
 // XF register write: opcode 0x10, address in XF space (0x1000+addr), then value
 #define GX_WRITE_XF_REG(addr, value)                                                                                   \
   do {                                                                                                                 \
+    if (g_guestRegisterWriter) {                                                                                       \
+      g_guestRegisterWriter(0x10, 1);                                                                                  \
+      g_guestRegisterWriter(0x1000 + (addr), 4);                                                                       \
+      g_guestRegisterWriter(value, 4);                                                                                 \
+      break;                                                                                                           \
+    }                                                                                                                  \
     GX_WRITE_U8(0x10);                                                                                                 \
     GX_WRITE_U32(0x1000 + (addr));                                                                                     \
     GX_WRITE_U32(value);                                                                                               \
   } while (0)
 
-// XF register write for u32 data (no address header - used in bulk writes)
-#define GX_WRITE_XF_REG_2(addr, value)                                                                                 \
-  do {                                                                                                                 \
-    GX_WRITE_U32(value);                                                                                               \
-  } while (0)
-
-// XF register write for f32 data (no address header - used in bulk writes)
-#define GX_WRITE_XF_REG_F(addr, value)                                                                                 \
-  do {                                                                                                                 \
-    GX_WRITE_F32(value);                                                                                               \
-  } while (0)
-
 // BP (RAS) register write: opcode 0x61, then 32-bit value (upper 8 bits = reg ID)
 #define GX_WRITE_RAS_REG(value)                                                                                        \
   do {                                                                                                                 \
+    if (g_guestRegisterWriter) {                                                                                       \
+      g_guestRegisterWriter(0x61, 1);                                                                                  \
+      g_guestRegisterWriter(value, 4);                                                                                 \
+      break;                                                                                                           \
+    }                                                                                                                  \
     GX_WRITE_U8(0x61);                                                                                                 \
     GX_WRITE_U32(value);                                                                                               \
   } while (0)
@@ -65,6 +67,12 @@ void __GXInvalidateVtxCPReg(u8 reg);
 // GX_WRITE_SOME_REG4: generic CP register write (VCD, VAT, matrix index)
 #define GX_WRITE_SOME_REG4(a, b, c, addr)                                                                              \
   do {                                                                                                                 \
+    if (g_guestRegisterWriter) {                                                                                       \
+      g_guestRegisterWriter(a, 1);                                                                                     \
+      g_guestRegisterWriter(b, 1);                                                                                     \
+      g_guestRegisterWriter(c, 4);                                                                                     \
+      break;                                                                                                           \
+    }                                                                                                                  \
     __GXInvalidateVtxCPReg(static_cast<u8>(b));                                                                         \
     GX_WRITE_U8(a);                                                                                                    \
     GX_WRITE_U8(b);                                                                                                    \

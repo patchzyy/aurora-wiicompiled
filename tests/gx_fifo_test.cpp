@@ -130,6 +130,83 @@ TEST_F(GXFifoTest, FloatPositionPreservesValuesOutsideIntegerRange) {
   EXPECT_EQ(std::vector<u8>(bytes.begin() + start, bytes.end()), expected);
 }
 
+TEST_F(GXFifoTest, RegisterListKeepsProjectionAndViewportTogether) {
+  static std::vector<u8> list;
+  list.clear();
+  AuroraGXBeginRegisterList([](u32 word, u32 bytes) {
+    while (bytes) list.push_back(static_cast<u8>(word >> (8 * --bytes)));
+  });
+  const float projection[] = {1, 2, 0, 3, 0, -1, 0};
+  GXSetProjectionv(projection);
+  GXSetViewport(10, 20, 320, 240, 0, 1);
+  GXSetScissor(10, 20, 320, 240);
+  AuroraGXEndRegisterList(GX_TRUE);
+  EXPECT_TRUE(capture_fifo().empty());
+  decode_fifo(list);
+  EXPECT_FLOAT_EQ(g_gxState.logicalViewport.width, 320);
+  EXPECT_EQ(g_gxState.logicalScissor.width, 320);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[0], 2);
+}
+
+TEST_F(GXFifoTest, NativeTexturePointerDoesNotRetainGuestAddress) {
+  aurora::gx::fifo::handle_bp(0x94001234);
+  GX_WRITE_AURORA(GX_AURORA_LOAD_TEX_POINTER);
+  GX_WRITE_U8(0);
+  GX_WRITE_U64(0x1000);
+  decode_fifo(capture_fifo());
+  const auto& slot = g_gxState.loadedTextures[0];
+  EXPECT_EQ(slot.image3 & 0xffffffu, 0u);
+  EXPECT_EQ(slot.data, reinterpret_cast<const void*>(0x1000));
+  aurora::gx::fifo::handle_bp(0x94001234);
+  EXPECT_EQ(slot.image3 & 0xffffffu, 0x1234u);
+}
+
+TEST_F(GXFifoTest, BoundingBoxTracksDrawsBetweenIdenticalClears) {
+  aurora::gx::fifo::init();
+  aurora::gx::fifo::begin_frame();
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+  float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  float projection[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, 0}, {0, 0, 0, 1}};
+  GXLoadPosMtxImm(identity, GX_PNMTX0);
+  GXSetCurrentMtx(GX_PNMTX0);
+  GXSetProjection(projection, GX_ORTHOGRAPHIC);
+  GXSetViewport(0, 0, 640, 480, 0, 1);
+  GXSetScissorBoxOffset(0, 0);
+  GXSetScissor(0, 0, 400, 480);
+  GXClearBoundingBox();
+  GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+  GXPosition3f32(-0.5f, 0.5f, 0);
+  GXPosition3f32(0.5f, 0.5f, 0);
+  GXPosition3f32(0.f, -0.5f, 0);
+  GXEnd();
+  u16 l, r, t, b;
+  GXReadBoundingBox(&l, &r, &t, &b);
+  EXPECT_EQ(l, 160);
+  EXPECT_EQ(r, 399);
+  EXPECT_EQ(t, 120);
+  EXPECT_EQ(b, 359);
+
+  GXSetScissorBoxOffset(1024, 0);
+  GXSetPointSize(12, GX_TO_ZERO);
+  GXClearBoundingBox();
+  GXBegin(GX_POINTS, GX_VTXFMT0, 1);
+  GXPosition3f32(0.f, 0.f, 0.f);
+  GXEnd();
+  GXReadBoundingBox(&l, &r, &t, &b);
+  EXPECT_EQ(l, 319);
+  EXPECT_EQ(r, 320);
+  EXPECT_EQ(t, 239);
+  EXPECT_EQ(b, 240);
+
+  GXClearBoundingBox();
+  GXReadBoundingBox(&l, &r, &t, &b);
+  EXPECT_GT(l, r);
+  EXPECT_GT(t, b);
+  aurora::gx::fifo::end_frame();
+}
+
 TEST_F(GXFifoTest, AutoSizedDrawPublishesAfterLengthPatch) {
   aurora::gx::fifo::init();
   aurora::gx::fifo::begin_frame();
@@ -586,6 +663,36 @@ TEST_F(GXFifoTest, ZMode_AlwaysUpdate) {
   EXPECT_TRUE(g_gxState.depthCompare);
   EXPECT_EQ(g_gxState.depthFunc, GX_ALWAYS);
   EXPECT_TRUE(g_gxState.depthUpdate);
+}
+
+TEST_F(GXFifoTest, ZTextureRespectsDepthCompareLocation) {
+  GXSetZTexture(GX_ZT_REPLACE, GX_TF_Z24X8, 0);
+  GXSetZCompLoc(GX_TRUE);
+  GXSetColorUpdate(GX_FALSE);
+  auto bytes = capture_fifo();
+  reset_gx_state();
+  decode_fifo(bytes);
+
+  aurora::gx::ShaderConfig config{};
+  config.set_z_texture(g_gxState);
+  EXPECT_EQ(config.zTextureOp, GX_ZT_DISABLE);
+  EXPECT_EQ(config.zTextureFormat, 0);
+  EXPECT_FALSE(config.zTextureForFogOnly);
+
+  g_gxState.colorUpdate = true;
+  config.set_z_texture(g_gxState);
+  EXPECT_EQ(config.zTextureOp, GX_ZT_DISABLE);
+
+  g_gxState.fog.type = GX_FOG_PERSP_LIN;
+  config.set_z_texture(g_gxState);
+  EXPECT_EQ(config.zTextureOp, GX_ZT_REPLACE);
+  EXPECT_TRUE(config.zTextureForFogOnly);
+
+  g_gxState.zCompLocBeforeTex = false;
+  config.set_z_texture(g_gxState);
+  EXPECT_EQ(config.zTextureOp, GX_ZT_REPLACE);
+  EXPECT_EQ(config.zTextureFormat, 2);
+  EXPECT_FALSE(config.zTextureForFogOnly);
 }
 
 TEST_F(GXFifoTest, ZMode_Disabled) {

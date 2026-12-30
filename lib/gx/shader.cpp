@@ -1833,7 +1833,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     fragmentFn += "\n    prev.a = 1.0;";
   }
 
-  const auto output = build_fragment_output(dstAlphaMode, normalAttachment, useNormalTarget, info.usesZTexture);
+  const auto output = build_fragment_output(dstAlphaMode, normalAttachment, useNormalTarget,
+                                            config.writes_z_texture());
   auto shaderSource =
       fmt::format(R"""(
 {12}

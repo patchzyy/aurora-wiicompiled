@@ -5,10 +5,19 @@
 
 #include <algorithm>
 #include <bit>
+#include <atomic>
 #include <cmath>
 #include <span>
 
+static std::atomic<AuroraGXTextureResolver> s_guestTextureResolver{};
+
+extern "C" void AuroraGXSetTextureResolver(AuroraGXTextureResolver resolver) {
+  s_guestTextureResolver.store(resolver);
+}
+
 namespace aurora::gx::fifo {
+AuroraGXTextureResolver guest_texture_resolver() noexcept { return s_guestTextureResolver.load(); }
+
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
@@ -285,6 +294,13 @@ void bp_clear_bg(u8, u32 value) noexcept {
 
 void bp_clear_depth(u8, u32 value) noexcept { g_gxState.clearDepth = reg_get(value, 24, 0); }
 
+void bp_bounding_box(u8 reg, u32 value) noexcept {
+  auto& box = g_gxState.boundingBox;
+  (reg == 0x55 ? box.left : box.top) = reg_get(value, 10, 0);
+  (reg == 0x55 ? box.right : box.bottom) = reg_get(value, 10, 10);
+  box.active = true;
+}
+
 // EFB copy trigger (0x52)
 void bp_efb_copy(u8, u32 value) noexcept {
   const bool clear = reg_get(value, 1, 11) != 0;
@@ -295,13 +311,31 @@ void bp_efb_copy(u8, u32 value) noexcept {
   }
 }
 
-// TLUT load trigger (0x65)
+// default palette regions use 512-byte offsets from the start of texture memory.
+u32 tlut_slot(u32 region) noexcept {
+  if (region >= 0x300 && region % 64 == 0) return 16 + (region - 0x300) / 64;
+  if (region >= 0x200 && region < 0x300 && region % 16 == 0) return (region - 0x200) / 16;
+  return region;
+}
+
 void bp_tlut_load(u8, u32 value) noexcept {
-  const auto idx = reg_get(value, 10, 0);
+  const auto region = reg_get(value, 10, 0);
+  const auto idx = tlut_slot(region);
   if (idx < MaxTluts) {
     auto& slot = g_gxState.loadedTluts[idx];
     slot.loadTlut0 = g_gxState.bpRegCache[0x64];
-    slot.numEntries = static_cast<u16>(reg_get(value, 10, 10) + 1);
+    if (region != idx) {
+      const auto entries = reg_get(value, 11, 10) * 16;
+      const auto address = (slot.loadTlut0 & 0xffffffu) << 5;
+      const auto resolve = guest_texture_resolver();
+      slot.data = resolve && entries && entries <= 16384 ? resolve(address, entries * 2) : nullptr;
+      slot.numEntries = slot.data ? static_cast<u16>(entries) : 0;
+      texture::invalidate_bindings();
+      slot.tlutObjId = slot.tlutDataVersion = 0;
+      slot.flags = 0;
+    } else {
+      slot.numEntries = static_cast<u16>(reg_get(value, 10, 10) + 1);
+    }
   }
 }
 
@@ -525,9 +559,13 @@ void bp_tex(u8 reg, u32 value) noexcept {
   case 5: // Image3
     slot.image3 = value;
     break;
-  case 6:
-	slot.tlut = static_cast<GXTlut>(reg_get(value, 10, 0));
-	break;
+  case 6: {
+    const auto region = reg_get(value, 10, 0);
+    const auto idx = tlut_slot(region);
+    slot.tlut = static_cast<GXTlut>(idx);
+    if (idx != region && idx < MaxTluts) g_gxState.loadedTluts[idx].format = static_cast<GXTlutFmt>(reg_get(value, 2, 10));
+    break;
+  }
   default:
     break;
   }
@@ -575,6 +613,8 @@ constexpr auto kBpRegs = [] {
   regs[0x50] = {bp_clear_bg};
   regs[0x51] = {bp_clear_depth};
   regs[0x52] = {bp_efb_copy, 0, /* alwaysHandle */ true};
+  regs[0x55] = {bp_bounding_box, 0, true};
+  regs[0x56] = {bp_bounding_box, 0, true};
   regs[0x59] = {bp_scissor};
   regs[0x64] = {}; // TLUT load address; bp_tlut_load reads from shadow
   regs[0x65] = {bp_tlut_load, DirtyTextures, /* alwaysHandle */ true};
@@ -586,7 +626,7 @@ constexpr auto kBpRegs = [] {
       regs[base + 0x0C + i] = {};                      // Image1 (GXTexRegion)
       regs[base + 0x10 + i] = {};                      // Image2 (GXTexRegion)
       regs[base + 0x14 + i] = {bp_tex, DirtyTextures}; // Image3
-      regs[base + 0x18 + i] = {bp_tex, DirtyTextures};                      // TLUT region TMEM offset
+      regs[base + 0x18 + i] = {bp_tex, DirtyTextures, true}; // palette format can change between loads
     }
   }
   for (u8 r = 0xC0; r <= 0xDE; r += 2) {

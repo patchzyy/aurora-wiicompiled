@@ -322,6 +322,11 @@ constexpr uint64_t object_matrix(uint64_t object, uint32_t index) noexcept {
 }
 
 struct GXState {
+  struct {
+    u16 left = 1023, right = 0, top = 1023, bottom = 0;
+    bool active = false;
+  } boundingBox;
+
   struct CopyTextureKey {
     const void* dest = nullptr;
     u32 width = 0;
@@ -563,7 +568,8 @@ struct ShaderConfig {
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
-  u8 pad2 : 3 = 0;
+  u8 zTextureForFogOnly : 1 = false;
+  u8 pad2 : 2 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
   std::array<TevStage, MaxTevStages> tevStages;
@@ -573,6 +579,16 @@ struct ShaderConfig {
   AlphaCompare alphaCompare;
   std::array<IndStage, MaxIndStages> indStages{};
   u32 numIndStages = 0;
+
+  bool writes_z_texture() const noexcept { return zTextureOp != GX_ZT_DISABLE && !zTextureForFogOnly; }
+
+  void set_z_texture(const GXState& state) noexcept {
+    // early depth uses geometry, but fog can still use the sampled depth.
+    const bool skip = state.zCompLocBeforeTex && (!state.colorUpdate || state.fog.type == GX_FOG_NONE);
+    zTextureOp = skip ? GX_ZT_DISABLE : state.zTextureOp;
+    zTextureFormat = zTextureOp == GX_ZT_DISABLE ? 0 : state.zTextureFormat;
+    zTextureForFogOnly = state.zCompLocBeforeTex && zTextureOp != GX_ZT_DISABLE;
+  }
 
   bool operator==(const ShaderConfig& rhs) const { return memcmp(this, &rhs, sizeof(*this)) == 0; }
 };

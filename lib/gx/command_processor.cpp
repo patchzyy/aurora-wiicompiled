@@ -11,6 +11,7 @@
 #include "pipeline.hpp"
 #include "readback.hpp"
 #include "regs.hpp"
+#include "scissor.hpp"
 #include "shader_info.hpp"
 #include "texture.hpp"
 #include "uber_shader.hpp"
@@ -914,6 +915,85 @@ static bool billboard_batch(ByteReader reader, u32 stride, u16 count) noexcept {
   return true;
 }
 
+// conservative screen bounds for texture copies, before depth and alpha tests.
+static void measure_draw(GXPrimitive prim, GXVtxFmt fmt, std::span<const u8> data, u32 stride,
+                         std::span<const u8> indices = {}) noexcept {
+  auto& state = g_gxState;
+  const auto mode = state.vtxDesc[GX_VA_POS];
+  const auto& pos = state.vtxFmts[fmt].attrs[GX_VA_POS];
+  if (!stride || mode == GX_NONE || pos.type > GX_F32) return;
+  u32 offset = 0;
+  for (int i = GX_VA_PNMTXIDX; i < GX_VA_POS; ++i) offset += state.vtxDesc[i] != GX_NONE;
+  const u32 width = 1u << (pos.type / 2);
+  const u32 size = (pos.cnt == GX_POS_XYZ ? 3 : 2) * width;
+  if (offset + (mode == GX_DIRECT ? size : mode == GX_INDEX8 ? 1u : 2u) > stride) return;
+  const auto& array = state.arrays[GX_VA_POS];
+  const auto endian = mode != GX_DIRECT && array.le ? std::endian::little : std::endian::big;
+  const float scale = std::ldexp(1.f, -pos.frac);
+  const auto component = [&](const u8* p) -> float {
+    switch (pos.type) {
+    case GX_U8: return *p * scale;
+    case GX_S8: return read_bits<s8>(p) * scale;
+    case GX_U16: return read_bits<u16>(p, endian) * scale;
+    case GX_S16: return read_bits<s16>(p, endian) * scale;
+    default: return read_bits<float>(p, endian);
+    }
+  };
+  const auto dot = [](const Vec4<float>& a, const Vec4<float>& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  };
+  const auto& vp = state.logicalViewport;
+  const auto& proj = state.proj;
+  const auto scissor = has_scissor_offset() ? offset_scissor() : OffsetScissor{state.logicalScissor};
+  const auto& clip = scissor.rect;
+  float l = 1024, r = -1, t = 1024, b = -1;
+  const auto count = indices.empty() ? data.size() / stride : indices.size() / sizeof(u16);
+  for (size_t i = 0; i < count; ++i) {
+    const auto index = indices.empty() ? i : read_bits<u16>(indices.data() + i * sizeof(u16), std::endian::native);
+    if (index >= data.size() / stride) continue;
+    const auto* vertex = data.data() + index * stride;
+    const u32 slot = state.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT ? (vertex[0] & 63) / 3 : state.currentPnMtx;
+    if (slot >= MaxPnMtx) continue;
+    const u8* p = vertex + offset;
+    if (mode != GX_DIRECT) {
+      const u32 start = (mode == GX_INDEX8 ? *p : read_bits<u16>(p)) * array.stride;
+      if (!array.data || start + size > array.size) continue;
+      p = static_cast<const u8*>(array.data) + start;
+    }
+    const Vec4<float> v{component(p), component(p + width), pos.cnt == GX_POS_XYZ ? component(p + 2 * width) : 0.f, 1.f};
+    const auto& m = state.pnMtx[slot].pos;
+    const Vec4<float> view{dot(m.m0, v), dot(m.m1, v), dot(m.m2, v), 1.f};
+    const float w = dot(proj.m3, view);
+    if (!(w > 0)) continue;
+    const float x = vp.left + vp.width * .5f * (1 + dot(proj.m0, view) / w) - scissor.xOff;
+    const float y = vp.top + vp.height * .5f * (1 - dot(proj.m1, view) / w) - scissor.yOff;
+    if (!std::isfinite(x) || !std::isfinite(y)) continue;
+    l = std::min(l, x);
+    r = std::max(r, x);
+    t = std::min(t, y);
+    b = std::max(b, y);
+  }
+  if (l > r || t > b) return;
+  if (prim == GX_POINTS || prim == GX_LINES || prim == GX_LINESTRIP) {
+    const float radius = std::max(0.5f, (prim == GX_POINTS ? state.pointSize : state.lineWidth) / 12.f);
+    l -= radius;
+    r += radius;
+    t -= radius;
+    b += radius;
+  }
+  const int x0 = clip.x, y0 = clip.y;
+  l = std::max<float>(std::max(0, x0), std::floor(l));
+  t = std::max<float>(std::max(0, y0), std::floor(t));
+  r = std::min<float>(std::min(1023, x0 + clip.width - 1), std::ceil(r) - 1);
+  b = std::min<float>(std::min(1023, y0 + clip.height - 1), std::ceil(b) - 1);
+  if (l > r || t > b) return;
+  auto& box = state.boundingBox;
+  box.left = std::min(box.left, static_cast<u16>(l));
+  box.right = std::max(box.right, static_cast<u16>(r));
+  box.top = std::min(box.top, static_cast<u16>(t));
+  box.bottom = std::max(box.bottom, static_cast<u16>(b));
+}
+
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
   ZoneScoped;
   u32 vtxSize;
@@ -976,6 +1056,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   auto vertexData = reader.take(totalVtxBytes);
+  if (g_gxState.boundingBox.active) measure_draw(prim, fmt, vertexData, vtxSize);
 
   // Try to merge with previous draw call
   if (canMerge) {
@@ -1026,6 +1107,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
           std::memcpy(batch.data(), vertexData.data(), totalVtxBytes);
         }
         const auto more = next.take(bytes);
+        if (g_gxState.boundingBox.active) measure_draw(prim, fmt, more, vtxSize);
         record(more, count, totalVtxBytes);
         std::memcpy(batch.data() + totalVtxBytes, more.data(), bytes);
         if (lastDraw->indexCount != 0) {
@@ -1153,6 +1235,8 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
 	const auto id = reader.read<u8>();
 	CHECK(id < MaxTextures, "invalid texture map id {}", id);
 	auto& slot = g_gxState.loadedTextures[id];
+    slot.image3 = 0;
+    g_gxState.bpRegValid.reset(0x94 + (id & 3) + (id >= 4 ? 0x20 : 0));
 	slot.data = reinterpret_cast<const void*>(reader.read<u64>());
 	slot.mWidth = 0;
 	slot.mHeight = 0;
@@ -1319,6 +1403,7 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
     const auto indexData = reader.take(idxBytes);
     const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const auto vertexData = reader.take(totalVtxBytes);
+    if (indexCount && g_gxState.boundingBox.active) measure_draw(prim, fmt, vertexData, vtxSize, indexData);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount);

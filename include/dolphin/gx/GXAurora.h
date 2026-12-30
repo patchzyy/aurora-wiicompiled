@@ -207,6 +207,13 @@ void GXApplyBPReg(u8 reg, u32 value);
 // encode gen mode without queuing a live register write.
 u32 AuroraGXEncodeCullMode(GXCullMode mode, GXBool updateShadow);
 
+typedef void (*AuroraGXRegisterWriter)(u32 value, u32 bytes);
+void AuroraGXBeginRegisterList(AuroraGXRegisterWriter writer);
+void AuroraGXEndRegisterList(GXBool restore);
+void AuroraGXRecordTexture(u32 map, u32 mode0, u32 mode1, u32 image0, u32 image3, u32 tlut);
+typedef const void* (*AuroraGXTextureResolver)(u32 address, u32 bytes);
+void AuroraGXSetTextureResolver(AuroraGXTextureResolver resolver);
+
 /**
  * Flush pending GX state and wait for FIFO processing without signaling a draw-done callback.
  */

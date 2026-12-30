@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gx.hpp"
+#include <dolphin/gx/GXAurora.h>
 
 #include <bit>
 #include <cstring>
@@ -12,6 +13,7 @@ constexpr u32 reg_get(const u32 reg, const u32 size, const u32 shift) noexcept {
   return reg >> shift & (1u << size) - 1;
 }
 
+AuroraGXTextureResolver guest_texture_resolver() noexcept;
 void handle_bp(u32 value) noexcept;
 void handle_cp(u8 addr, u32 value) noexcept;
 void handle_xf(u16 addr, std::span<const u8> data) noexcept;

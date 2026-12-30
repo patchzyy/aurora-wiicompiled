@@ -415,7 +415,9 @@ void GXCopyTex(void* dest, GXBool clear) {
   SET_REG_FIELD(0, __gx->cpTex, 1, 11, clear != GX_FALSE);
   SET_REG_FIELD(0, __gx->cpTex, 1, 14, 0);
   SET_REG_FIELD(0, __gx->cpTex, 8, 24, 0x52);
-  GX_WRITE_RAS_REG(__gx->cpTex);
+  // keep the copy trigger with its host pointer and dimensions.
+  GX_WRITE_U8(0x61);
+  GX_WRITE_U32(__gx->cpTex);
   read_back_probe(dest);
   aurora::gx::fifo::publish();
 }
@@ -475,33 +477,20 @@ f32 GXGetYScaleFactor(u16 efbHeight, u16 xfbHeight) {
 
 	return result;
 }
-namespace {
-// The bounding box is never computed from draws, so reads return the last cleared box.
-u16 sBoundingBox[4] = {1023, 0, 1023, 0};
-} // namespace
 
 void GXClearBoundingBox(void) {
   GX_WRITE_RAS_REG(0x550003FFu);
   GX_WRITE_RAS_REG(0x560003FFu);
   __gx->bpSent = 0;
-  sBoundingBox[0] = 1023;
-  sBoundingBox[1] = 0;
-  sBoundingBox[2] = 1023;
-  sBoundingBox[3] = 0;
 }
 
 void GXReadBoundingBox(u16* left, u16* right, u16* top, u16* bottom) {
-  if (left != nullptr) {
-    *left = sBoundingBox[0];
-  }
-  if (right != nullptr) {
-    *right = sBoundingBox[1];
-  }
-  if (top != nullptr) {
-    *top = sBoundingBox[2];
-  }
-  if (bottom != nullptr) {
-    *bottom = sBoundingBox[3];
-  }
+  AuroraGXSync();
+  auto& box = g_gxState.boundingBox;
+  box.active = false;
+  if (left) *left = box.left;
+  if (right) *right = box.right;
+  if (top) *top = box.top;
+  if (bottom) *bottom = box.bottom;
 }
 }
