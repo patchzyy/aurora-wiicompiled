@@ -1165,12 +1165,12 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         vtx_attr(config, GX_VA_POS));
   } else if (config.lineMode == 3) {
     vtxXfrAttrsPre +=
-        "\n    out.pos = expand_point(project_position(mv_pos, ubuf.proj), ubuf.render_viewport_size, "
+        "\n    out.pos = expand_point(project_position(mv_pos, ubuf.proj), "
         "ubuf.logical_viewport_size, ubuf.line_width, vidx);";
   } else {
     vtxXfrAttrsPre +=
         "\n    out.pos = expand_line(project_position(mv_pos_a, ubuf.proj), project_position(mv_pos_b, ubuf.proj), "
-        "ubuf.render_viewport_size, ubuf.logical_viewport_size, ubuf.line_width, vidx);";
+        "ubuf.logical_viewport_size, ubuf.line_width, vidx);";
   }
 
   if constexpr (UseReversedZ) {

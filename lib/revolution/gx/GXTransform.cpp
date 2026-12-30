@@ -143,8 +143,8 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
 
   sx = width / 2.0f;
   sy = -height / 2.0f;
-  ox = 340.0f + (left + width / 2.0f);
-  oy = 340.0f + (top + height / 2.0f);
+  ox = 342.0f + (left + width / 2.0f);
+  oy = 342.0f + (top + height / 2.0f);
   zmin = zScale * nearZ;
   zmax = zScale * farZ;
   sz = zmax - zmin;

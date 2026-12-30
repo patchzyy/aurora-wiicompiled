@@ -336,13 +336,19 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {}
 void queue_texture_upload_data(const uint8_t* data, size_t length, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size) {}
 void queue_palette_conv(tex_palette_conv::ConvRequest req) {}
+void note_split_picture() noexcept {}
 namespace testing {
+std::vector<std::pair<TextureHandle, ClipRect>> textureBlits;
 std::atomic<uint32_t> beginOffscreenCount{0};
 std::atomic<uint32_t> endOffscreenCount{0};
 std::atomic<uint32_t> resolvePassCount{0};
 std::atomic<uint32_t> offscreenWidth{0};
 std::atomic<uint32_t> offscreenHeight{0};
 } // namespace testing
+
+void queue_texture_blit(const TextureHandle& src, const TextureHandle&, ClipRect dstRect) {
+  testing::textureBlits.emplace_back(src, dstRect);
+}
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,

@@ -811,9 +811,9 @@ fn vs_main(
       let other_clip = project_position(transform_3x4(vec4f(other_pos, 1.0), other_mtx), proj);
       let clip_a = select(clip, other_clip, vidx >= 2u);
       let clip_b = select(other_clip, clip, vidx >= 2u);
-      out.pos = expand_line(clip_a, clip_b, viewports.xy, viewports.zw, line_width, vidx);
+      out.pos = expand_line(clip_a, clip_b, viewports.zw, line_width, vidx);
     } else {
-      out.pos = expand_point(clip, viewports.xy, viewports.zw, line_width, vidx);
+      out.pos = expand_point(clip, viewports.zw, line_width, vidx);
     }
   }
   if (reversed_z) {

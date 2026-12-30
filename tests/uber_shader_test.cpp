@@ -2787,6 +2787,69 @@ TEST_F(UberShaderTest, StandsInUntilTheOwnPipelineIsReady) {
   restart_pipeline_cache(false);
 }
 
+// the picture can be stretched, and one point or line per game pixel still has to leave no gaps
+TEST_F(UberShaderTest, PointsAndLinesFillAStretchedViewport) {
+  constexpr u32 Width = 32;
+  constexpr u32 Height = 16;
+  const auto readback = create_buffer(wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, ImageBytes);
+  const auto targets = Targets::create();
+  for (const u8 lineMode : {u8{1}, u8{3}}) {
+    ShaderConfig config{};
+    config.lineMode = lineMode;
+    config.forceAlphaOne = true; // marks the pixels that were drawn
+    add_float_attr(config, GX_VA_POS, 3);
+    add_stage(config, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ONE, 0);
+
+    Rng rng{1};
+    auto scene = make_scene(rng, config);
+    std::vector<Point> positions;
+    for (u32 y = 0; y < Height; ++y) {
+      const float rowY = (static_cast<float>(y) + 0.5f) * 2.f / Height - 1.f;
+      if (lineMode == 1) {
+        positions.push_back({-1.f, rowY, -2.f});
+        positions.push_back({1.f, rowY, -2.f});
+        continue;
+      }
+      for (u32 x = 0; x < Width; ++x) {
+        positions.push_back({(static_cast<float>(x) + 0.5f) * 2.f / Width - 1.f, rowY, -2.f});
+      }
+    }
+    scene.vertexCount = static_cast<u32>(positions.size());
+    scene.vertices.resize(size_t{scene.vertexCount} * config.vtxStride);
+    for (u32 i = 0; i < scene.vertexCount * 3; ++i) {
+      put_component(&scene.vertices[i * sizeof(float)], GX_F32, 0, positions[i / 3][i % 3], false);
+    }
+    auto& state = g_gxState;
+    state.pnMtx[state.currentPnMtx].pos = {{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+    state.projType = GX_ORTHOGRAPHIC;
+    state.proj.m0 = {1.f, 0.f, 0.f, 0.f};
+    state.proj.m1 = {0.f, 1.f, 0.f, 0.f};
+    state.proj.m2 = {0.f, 0.f, -0.2f, -1.2f};
+    state.proj.m3 = {0.f, 0.f, 0.f, 1.f};
+    state.logicalViewport = {0.f, 0.f, Width, Height, 0.f, 1.f};
+    state.lineWidth = state.pointSize = 6; // one pixel
+
+    Uploads uploads;
+    const auto draw = uploads.add(rng, scene, config);
+    uploads.submit();
+    for (const bool uber : {false, true}) {
+      const auto compiled = compile_pipeline(config, DstAlphaMode::None, false, {}, uber);
+      ASSERT_TRUE(compiled.errors.empty()) << compiled.errors;
+      const auto encoder = webgpu::g_device.CreateCommandEncoder();
+      encode_draw(encoder, targets, compiled.pipeline, draw);
+      encode_readback(encoder, targets.color, readback, 0);
+      submit(encoder);
+      u32 missing = 0;
+      with_mapped(readback, [&](const u8* data) {
+        for (u32 pixel = 0; pixel < PixelCount; ++pixel) {
+          missing += data[pixel * 4 + 3] == 0;
+        }
+      });
+      EXPECT_EQ(missing, 0u) << "line mode " << u32{lineMode} << (uber ? ", uber" : ", exact");
+    }
+  }
+}
+
 // games draw geometry again with an equal depth test, and the two passes can come from different shaders
 TEST_F(UberShaderTest, SecondPassWithEqualDepthDrawsEveryPixel) {
   constexpr u32 Pairs = 64;

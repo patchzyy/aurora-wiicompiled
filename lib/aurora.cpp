@@ -511,19 +511,17 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   gx::fifo::drain();
   gx::fifo::end_frame();
   gx::texture::end_frame();
+  auto displayCopy = gx::take_display_copy();
   gfx::finish();
 
   // A display copy (the XFB) is what reaches the screen; post-copy EFB draws must not leak in.
   webgpu::TextureWithSampler presentSource = webgpu::present_source();
-  gfx::TextureHandle displayCopy;
-  if (gx::g_gxState.displayCopyProduced && gx::g_gxState.displayCopyTexture) {
-    displayCopy = gx::g_gxState.displayCopyTexture;
+  if (displayCopy) {
     presentSource.texture = displayCopy->texture;
     presentSource.view = displayCopy->sampleTextureView;
     presentSource.size = displayCopy->size;
     presentSource.format = displayCopy->format;
   }
-  gx::g_gxState.displayCopyProduced = false;
   const auto surfaceWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;

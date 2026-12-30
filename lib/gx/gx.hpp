@@ -470,9 +470,17 @@ struct GXState {
   bool texCopyDstWide = false;
   const void* texCopyDest = nullptr;
   absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
-  // Display copy target, presented instead of the EFB when the frame produced one.
-  gfx::TextureHandle displayCopyTexture;
-  bool displayCopyProduced = false;
+  // display copies of this frame, one per destination, presented instead of the EFB.
+  struct DisplayCopy {
+    u32 address = 0;
+    u32 stride = 0;
+    u32 lines = 0;
+    gfx::TextureHandle texture;
+  };
+  std::array<DisplayCopy, 8> displayCopies;
+  u32 displayCopyCount = 0;
+  u32 newestDisplayCopy = 0;
+  gfx::TextureHandle splitDisplayCopy;
 
   // Cache state
   std::array<gfx::TextureBind, MaxTextures> textures;
@@ -519,6 +527,8 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept;
 void copy_disp(GXBool clear, u32 copyControl) noexcept;
+// ends the frame's display copies and returns the picture to present, if any.
+gfx::TextureHandle take_display_copy() noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
 void resolve_sampled_textures(const ShaderInfo& info) noexcept;
 

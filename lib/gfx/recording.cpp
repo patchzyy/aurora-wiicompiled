@@ -1065,6 +1065,8 @@ void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, Clip
   });
 }
 
+void note_split_picture() noexcept { g_recorder.splitsPicture = true; }
+
 void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!renderPass.sealed, "Attempted to append palette conversion to sealed render pass {}",

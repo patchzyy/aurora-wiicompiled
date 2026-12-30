@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 // keep the first copies exact until the destination recurs.
@@ -112,6 +114,11 @@ u32 y_scale_to_integer(f32 yScale) noexcept { return yScale > 0.f ? static_cast<
 
 // Producer-side mirror of the display copy source height, for GXSetDispCopyYScale's return value.
 u16 sDispCopySrcHeight = 0;
+
+struct ShownFrameBuffer {
+  u32 address = 0;
+  u32 lines = 0;
+} sShown;
 } // namespace
 
 namespace aurora::gx {
@@ -119,6 +126,20 @@ static bool clears_efb(const gfx::ClipRect& src, bool color, bool alpha, bool de
   const auto [width, height] = logical_fb_size();
   return color && (alpha || !efb_has_alpha(g_gxState.pixelFmt)) && depth && src.x == 0 && src.y == 0 &&
          src.width >= static_cast<int32_t>(width) && src.height >= static_cast<int32_t>(height);
+}
+
+// copies to one destination share a texture, so a game with one copy per frame always gets the first.
+static GXState::DisplayCopy& display_copy_at(u32 address) {
+  auto& copies = g_gxState.displayCopies;
+  auto& count = g_gxState.displayCopyCount;
+  u32 slot = 0;
+  while (slot < count && slot + 1 < copies.size() && copies[slot].address != address) {
+    ++slot;
+  }
+  count = std::max(count, slot + 1);
+  g_gxState.newestDisplayCopy = slot;
+  copies[slot].address = address;
+  return copies[slot];
 }
 
 void copy_disp(GXBool clear, u32 copyControl) noexcept {
@@ -137,7 +158,10 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
   const auto rect = map_logical_scissor(src);
   const auto [dstWidth, dstHeight] = scale_copy_dst(std::max<u32>(logicalDstWidth, 1), std::max<u32>(logicalDstHeight, 1));
 
-  auto& texture = g_gxState.displayCopyTexture;
+  auto& copy = display_copy_at((g_gxState.bpRegCache[0x4B] & 0xffffffu) << 5);
+  copy.stride = stride << 5;
+  copy.lines = logicalDstHeight;
+  auto& texture = copy.texture;
   if (!texture || texture->size.width != dstWidth || texture->size.height != dstHeight) {
     texture = gfx::new_render_texture(dstWidth, dstHeight, GX_TF_RGBA8, "Display Copy");
   }
@@ -158,8 +182,77 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .captureDepthSnapshot = true,
                          });
-  g_gxState.displayCopyProduced = true;
   note_interpolation_copy(false, false, clears_efb(src, clearColor, clearAlpha, clearDepth));
+}
+
+// A picture too tall for the EFB comes in several copies, stacked in memory in any order.
+static gfx::TextureHandle stack_display_copies(std::span<const GXState::DisplayCopy> copies, u32 address,
+                                               u32 lines) noexcept {
+  const auto& newest = copies[g_gxState.newestDisplayCopy];
+  const auto shown = std::ranges::find(copies, address, &GXState::DisplayCopy::address);
+  if (shown == copies.end() || shown->stride == 0) {
+    return newest.texture;
+  }
+  const auto inside = [&](const GXState::DisplayCopy& copy) {
+    const u32 offset = copy.address - address;
+    return copy.address >= address && copy.stride == shown->stride && offset % copy.stride == 0 &&
+           offset / copy.stride + copy.lines <= lines;
+  };
+  // another whole picture is newer, not a part of this one
+  if (!inside(newest) && newest.lines >= shown->lines) {
+    return newest.texture;
+  }
+  if (std::ranges::count_if(copies, inside) < 2) {
+    return shown->texture;
+  }
+
+  // both ends come from the line, so rounding leaves no gap between the parts
+  const auto rows = [&](const GXState::DisplayCopy& copy) {
+    const auto scaled = [](u32 line) { return line != 0 ? scale_copy_dst(1, line).y : 0u; };
+    const u32 line = (copy.address - address) / copy.stride;
+    return std::pair{scaled(line), scaled(line + copy.lines)};
+  };
+  const u32 width = shown->texture->size.width;
+  u32 height = 0;
+  for (const auto& copy : copies) {
+    if (inside(copy)) {
+      height = std::max(height, rows(copy).second);
+    }
+  }
+  auto& picture = g_gxState.splitDisplayCopy;
+  if (!picture || picture->size.width != width || picture->size.height != height) {
+    picture = gfx::new_render_texture(width, height, GX_TF_RGBA8, "Split Display Copy");
+  }
+  for (const auto& copy : copies) {
+    if (inside(copy)) {
+      const auto [top, bottom] = rows(copy);
+      gfx::queue_texture_blit(copy.texture, picture,
+                              {0, static_cast<int32_t>(top), static_cast<int32_t>(copy.texture->size.width),
+                               static_cast<int32_t>(bottom - top)});
+    }
+  }
+  gfx::note_split_picture();
+  return picture;
+}
+
+gfx::TextureHandle take_display_copy() noexcept {
+  const auto [address, lines] = std::exchange(sShown, {});
+  const u32 count = std::exchange(g_gxState.displayCopyCount, 0);
+  auto& copies = g_gxState.displayCopies;
+  gfx::TextureHandle picture;
+  if (count > 1 && lines != 0) {
+    picture = stack_display_copies(std::span{copies}.first(count), address, lines);
+  } else if (count != 0) {
+    picture = copies[g_gxState.newestDisplayCopy].texture;
+  }
+  // keep what the next frame can reuse
+  for (u32 i = std::max(count, 1u); i < copies.size(); ++i) {
+    copies[i].texture = {};
+  }
+  if (count < 2) {
+    g_gxState.splitDisplayCopy = {};
+  }
+  return picture;
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
@@ -203,6 +296,8 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
 } // namespace aurora::gx
 
 extern "C" {
+void AuroraShowDisplayCopies(u32 address, u32 lines) { sShown = {address, lines}; }
+
 #if defined(MKW_GX_COPY_TESTING)
 void AuroraResetCopyProbesForTesting() {
   for (const auto& [dest, stream] : sProbeStreams) {

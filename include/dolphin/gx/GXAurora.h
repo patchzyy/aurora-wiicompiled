@@ -204,6 +204,12 @@ void AuroraSetGxProducerThread(void);
  */
 void GXApplyBPReg(u8 reg, u32 value);
 
+/**
+ * The next frame end shows the framebuffer at this physical address, `lines` high, put together from
+ * the display copies into it. BP 0x4B has their destinations. Without this it shows the newest copy.
+ */
+void AuroraShowDisplayCopies(u32 address, u32 lines);
+
 // encode gen mode without queuing a live register write.
 u32 AuroraGXEncodeCullMode(GXCullMode mode, GXBool updateShadow);
 

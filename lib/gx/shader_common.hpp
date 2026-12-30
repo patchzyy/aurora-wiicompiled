@@ -377,28 +377,23 @@ fn project_position(mv_pos: vec3f, proj: mat4x4f) -> vec4f {
   return vec4f(mv_pos, 1.0) * proj;
 }
 
-// GX_POINTS: expand single vertex to axis-aligned screen-space square
-fn expand_point(clip: vec4f, render_size: vec2f, logical_size: vec2f, width: f32, vidx: u32) -> vec4f {
-  let viewport_scale = render_size / max(logical_size, vec2f(1.0));
-  let point_size = width * min(viewport_scale.x, viewport_scale.y);
+// GX_POINTS: expand single vertex to a square of the game's own pixels
+fn expand_point(clip: vec4f, logical_size: vec2f, width: f32, vidx: u32) -> vec4f {
   let x_sign = select(-1.0, 1.0, (vidx & 1u) != 0u);
   let y_sign = select(-1.0, 1.0, vidx >= 2u);
-  let offset_px = vec2f(x_sign, y_sign) * (point_size / 2.0);
-  let offset_ndc = (offset_px * 2.0) / render_size;
+  let offset_ndc = vec2f(x_sign, y_sign) * width / max(logical_size, vec2f(1.0));
   return vec4f(clip.xy + offset_ndc * clip.w, clip.zw);
 }
 
-// GX_LINES / GX_LINESTRIP: expand line segment perpendicular to direction
-fn expand_line(clip_a: vec4f, clip_b: vec4f, render_size: vec2f, logical_size: vec2f, width: f32, vidx: u32) -> vec4f {
+// GX_LINES / GX_LINESTRIP: expand line segment perpendicular to direction, in the game's own pixels
+fn expand_line(clip_a: vec4f, clip_b: vec4f, logical_size: vec2f, width: f32, vidx: u32) -> vec4f {
+  let size = max(logical_size, vec2f(1.0));
   let ndc_a = clip_a.xy / clip_a.w;
   let ndc_b = clip_b.xy / clip_b.w;
-  let viewport_scale = render_size / max(logical_size, vec2f(1.0));
-  let delta_px = (ndc_b - ndc_a) / 2.0 * render_size;
+  let delta_px = (ndc_b - ndc_a) / 2.0 * size;
   let dir_px = select(vec2f(1.0, 0.0), normalize(delta_px), dot(delta_px, delta_px) > 1e-10);
   let perp_px = vec2f(-dir_px.y, dir_px.x);
-  let line_width = width * min(viewport_scale.x, viewport_scale.y);
-  let offset_px = perp_px * (line_width / 2.0) * select(-1.0, 1.0, (vidx & 1u) != 0u);
-  let offset_ndc = (offset_px * 2.0) / render_size;
+  let offset_ndc = perp_px * width * select(-1.0, 1.0, (vidx & 1u) != 0u) / size;
   let clip_base = select(clip_a, clip_b, vidx >= 2u);
   return vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);
 }

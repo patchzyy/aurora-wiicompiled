@@ -1,3 +1,4 @@
+#include "gx/regs.hpp"
 #include "gx/texture.hpp"
 
 #include "gfx/presentation.hpp"
@@ -47,6 +48,8 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context
 
 namespace aurora::gx {
 GXState g_gxState{};
+
+AuroraGXTextureResolver fifo::guest_texture_resolver() noexcept { return nullptr; }
 
 namespace testing {
 gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 format) {

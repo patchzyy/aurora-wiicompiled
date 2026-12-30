@@ -36,6 +36,7 @@ extern std::atomic<uint32_t> endOffscreenCount;
 extern std::atomic<uint32_t> resolvePassCount;
 extern std::atomic<uint32_t> offscreenWidth;
 extern std::atomic<uint32_t> offscreenHeight;
+extern std::vector<std::pair<TextureHandle, ClipRect>> textureBlits;
 } // namespace testing
 } // namespace aurora::gfx
 
@@ -3530,6 +3531,24 @@ TEST_F(GXFifoTest, Viewport_DecodesLogicalViewportState) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.height, 480.0f);
 }
 
+// the sdk biases the origin by 342, the same as the scissor
+TEST_F(GXFifoTest, Viewport_DecodesRegistersWrittenByTheGame) {
+  std::vector<u8> bytes{GX_LOAD_XF_REG, 0x00, 0x05, 0x10, 0x1A};
+  for (const f32 value : {320.0f, -240.0f, 16777215.0f, 342.0f + 320.0f, 342.0f + 240.0f, 16777215.0f}) {
+    const u32 bits = std::bit_cast<u32>(value);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      bytes.push_back(static_cast<u8>(bits >> shift));
+    }
+  }
+  reset_gx_state();
+  decode_fifo(bytes);
+
+  EXPECT_FLOAT_EQ(g_gxState.logicalViewport.left, 0.0f);
+  EXPECT_FLOAT_EQ(g_gxState.logicalViewport.top, 0.0f);
+  EXPECT_FLOAT_EQ(g_gxState.logicalViewport.width, 640.0f);
+  EXPECT_FLOAT_EQ(g_gxState.logicalViewport.height, 480.0f);
+}
+
 TEST_F(GXFifoTest, ViewportRender_EncodesAuroraOverride) {
   GXSetViewportRender(100.0f, 50.0f, 1280.0f, 720.0f, 0.0f, 1.0f);
   auto bytes = capture_fifo();
@@ -4477,6 +4496,72 @@ TEST_F(GXFifoTest, CopyClampUpdatesDisplayAndTextureCopiesIndependentlyOfGamma) 
     EXPECT_EQ((control >> 7) & 3u, GX_GM_2_2);
     EXPECT_NE(control & (1u << 14), 0u);
   }
+}
+
+class DisplayCopyTest : public GXFifoTest {
+protected:
+  static constexpr u32 Line = 1280;
+  static constexpr u32 Buffer = 0x100000;
+  static constexpr u32 Lines = 480;
+
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    reset_gx_state();
+    aurora::gfx::testing::textureBlits.clear();
+  }
+
+  // the stubs make no textures, so each copy gets a plain one of its size
+  aurora::gfx::TextureHandle copy(u32 address, u16 top, u16 lines) {
+    GXSetDispCopySrc(0, top, 640, lines);
+    GXSetDispCopyDst(640, Lines);
+    GXApplyBPReg(0x4B, address >> 5);
+    GXCopyDisp(nullptr, GX_TRUE);
+    decode_fifo(capture_fifo());
+    auto& texture = g_gxState.displayCopies[g_gxState.newestDisplayCopy].texture;
+    texture = std::make_shared<aurora::gfx::TextureRef>(wgpu::Texture{}, wgpu::TextureView{}, wgpu::TextureView{},
+                                                        wgpu::Extent3D{640, lines, 1},
+                                                        wgpu::TextureFormat::RGBA8Unorm, 1, GX_TF_RGBA8);
+    return texture;
+  }
+};
+
+TEST_F(DisplayCopyTest, OneCopyIsShownAsItIs) {
+  const auto first = copy(Buffer, 0, 480);
+  EXPECT_EQ(aurora::gx::take_display_copy(), first);
+  EXPECT_EQ(aurora::gx::take_display_copy(), nullptr);
+  copy(Buffer, 0, 480);
+  const auto again = copy(Buffer, 0, 480);
+  EXPECT_EQ(g_gxState.displayCopyCount, 1u);
+  EXPECT_EQ(aurora::gx::take_display_copy(), again);
+  EXPECT_TRUE(aurora::gfx::testing::textureBlits.empty());
+}
+
+TEST_F(DisplayCopyTest, PartsOfAFrameBufferAreStackedInCopyOrder) {
+  const auto bottom = copy(Buffer + 238 * Line, 0, 242);
+  const auto top = copy(Buffer, 0, 240);
+  copy(0x4000, 240, 2); // only clears the last lines
+  AuroraShowDisplayCopies(Buffer, Lines);
+  aurora::gx::take_display_copy();
+  const auto& blits = aurora::gfx::testing::textureBlits;
+  ASSERT_EQ(blits.size(), 2u);
+  EXPECT_EQ(blits[0].first, bottom);
+  EXPECT_EQ(blits[0].second.y, 238);
+  EXPECT_EQ(blits[0].second.height, 242);
+  EXPECT_EQ(blits[1].first, top);
+  EXPECT_EQ(blits[1].second.y, 0);
+  EXPECT_EQ(blits[1].second.height, 240);
+}
+
+TEST_F(DisplayCopyTest, WholeFrameBuffersAreNeverStacked) {
+  copy(Buffer, 0, 480);
+  const auto second = copy(Buffer + Lines * Line, 0, 480);
+  AuroraShowDisplayCopies(Buffer, Lines);
+  EXPECT_EQ(aurora::gx::take_display_copy(), second);
+  const auto whole = copy(Buffer, 0, 480);
+  copy(0x4000, 0, 2);
+  AuroraShowDisplayCopies(Buffer, Lines);
+  EXPECT_EQ(aurora::gx::take_display_copy(), whole);
+  EXPECT_TRUE(aurora::gfx::testing::textureBlits.empty());
 }
 
 // GX copy scaling uses a quantized 9-bit reciprocal, rather than height * scale.

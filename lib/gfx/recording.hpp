@@ -99,6 +99,8 @@ struct ConvRequest;
 void queue_palette_conv(tex_palette_conv::ConvRequest req);
 void note_texture_read(const TextureHandle& texture) noexcept;
 void queue_texture_blit(const TextureHandle& src, const TextureHandle& dst, ClipRect dstRect = {});
+// the frame's picture was drawn in parts, so it can't be interpolated.
+void note_split_picture() noexcept;
 
 Range push_verts(const uint8_t* data, size_t length, size_t alignment);
 template <typename T>
