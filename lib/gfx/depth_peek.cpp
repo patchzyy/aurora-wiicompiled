@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <string>
 
@@ -76,8 +77,7 @@ std::array<Slot, SlotCount> g_slots;
 size_t g_nextSlot = 0;
 wgpu::BindGroupLayout g_bindGroupLayout;
 wgpu::ComputePipeline g_pipeline;
-bool g_snapshotRequested = false;
-Clock::time_point g_nextSnapshotTime;
+SnapshotRequest g_request;
 LatestSnapshot g_latest;
 std::mutex g_mutex;
 
@@ -372,7 +372,7 @@ void request_snapshot() noexcept {
     return;
   }
   std::lock_guard lock{g_mutex};
-  g_snapshotRequested = true;
+  g_request.requested = true;
 }
 
 bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept {
@@ -382,6 +382,17 @@ bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept {
   }
   z = g_latest.data[static_cast<size_t>(y) * g_latest.width + x] & 0x00ffffffu;
   return true;
+}
+
+Vec2<uint32_t> source_pixel(Vec2<uint32_t> pixel, wgpu::Extent3D sourceSize, Vec2<uint32_t> logicalSize,
+                            AuroraViewportPolicy policy) noexcept {
+  const auto params = make_params(sourceSize, logicalSize, policy);
+  const auto map = [](uint32_t value, float offset, float scale, uint32_t size) {
+    const float at = std::floor(offset + (static_cast<float>(value) + 0.5f) * scale);
+    return static_cast<uint32_t>(std::clamp(at, 0.f, static_cast<float>(size - 1)));
+  };
+  return {map(pixel.x, params.offsetX, params.scaleX, params.srcWidth),
+          map(pixel.y, params.offsetY, params.scaleY, params.srcHeight)};
 }
 
 void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
@@ -480,27 +491,30 @@ void after_submit() noexcept {
   }
 }
 
+bool SnapshotRequest::claim() noexcept {
+  if (!requested) return false;
+  const auto now = Clock::now();
+  if (now < next) return false;
+  requested = false;
+  next = now + SnapshotInterval;
+  return true;
+}
+
 bool claim_snapshot() noexcept {
   std::lock_guard lock{g_mutex};
-  if (!g_snapshotRequested) return false;
-  const auto now = Clock::now();
-  if (now < g_nextSnapshotTime) return false;
-  g_snapshotRequested = false;
-  g_nextSnapshotTime = now + SnapshotInterval;
-  return true;
+  return g_request.claim();
 }
 
 namespace testing {
 bool snapshot_requested() noexcept {
   std::lock_guard lock{g_mutex};
-  return g_snapshotRequested;
+  return g_request.requested;
 }
 
 void reset() noexcept {
   std::lock_guard lock{g_mutex};
-  g_snapshotRequested = false;
+  g_request = {};
   g_nextSlot = 0;
-  g_nextSnapshotTime = {};
   g_latest = {};
   for (auto& slot : g_slots) {
     slot.state = SlotState::Available;

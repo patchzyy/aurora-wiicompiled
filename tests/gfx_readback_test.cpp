@@ -409,6 +409,35 @@ TEST_F(ReadbackGpuTest, PeekZCapturesTheSceneBeforeDisplayCopyClearsDepth) {
   EXPECT_NEAR(static_cast<double>(z), static_cast<double>(expected_z24(sceneDepth)), 1.0);
 }
 
+TEST_F(ReadbackGpuTest, PeekARGBReadsTheSceneBeforeDisplayCopyClearsIt) {
+  const auto peek = [] {
+    u32 color = 0;
+    GXPeekARGB(100, 100, &color);
+    return color;
+  };
+  const auto show = [](GXPixelFmt format, GXColor scene) {
+    run_frame([&] { GXSetCopyClear(scene, 0xffffff); });
+    std::this_thread::sleep_for(std::chrono::milliseconds{40});
+    run_frame([&] {
+      GXSetPixelFmt(format, GX_ZC_LINEAR);
+      GXSetCopyClear({0, 0, 0, 0}, 0xffffff);
+      GXSetDispCopySrc(0, 0, EfbWidth, EfbHeight);
+      GXSetDispCopyDst(EfbWidth, EfbHeight);
+      GXCopyDisp(nullptr, GX_TRUE);
+    });
+    gfx::wait_draw_sync();
+  };
+  GXPokeAlphaRead(GX_READ_NONE);
+  peek();
+  show(GX_PF_RGBA6_Z24, {0x10, 0x55, 0xaa, 0x41});
+  EXPECT_EQ(peek() & 0xffffff, 0x1055aau);
+  show(GX_PF_RGB8_Z24, {0xc8, 0x22, 0x7e, 0x41});
+  EXPECT_EQ(peek(), 0xffc8227eu);
+  GXPokeAlphaRead(GX_READ_00);
+  EXPECT_EQ(peek(), 0x00c8227eu);
+  GXPokeAlphaRead(GX_READ_FF);
+}
+
 TEST_F(ReadbackGpuTest, CpuCopiesFinishInOrderAndResumeRendering) {
   alignas(32) u8 pixels[4 * 4 * 4]{};
   run_frame([] { GXSetCopyClear({255, 0, 0, 255}, 0xffffff); });
@@ -418,11 +447,11 @@ TEST_F(ReadbackGpuTest, CpuCopiesFinishInOrderAndResumeRendering) {
     GXSetTexCopyDst(4, 4, GX_TF_RGBA8, GX_FALSE);
     GXSetCopyClear({0, 255, 0, 255}, 0xffffff);
     GXCopyTex(pixels, GX_TRUE);
-    EXPECT_TRUE(AuroraReadbackCopyToRam(pixels, sizeof(pixels)));
+    EXPECT_TRUE(AuroraReadbackCopyToRam(pixels, pixels, sizeof(pixels)));
     EXPECT_EQ(pixels[1], 255);
     EXPECT_EQ(pixels[32], 0);
     GXCopyTex(pixels, GX_FALSE);
-    EXPECT_TRUE(AuroraReadbackCopyToRam(pixels, sizeof(pixels)));
+    EXPECT_TRUE(AuroraReadbackCopyToRam(pixels, pixels, sizeof(pixels)));
     EXPECT_EQ(pixels[1], 0);
     EXPECT_EQ(pixels[32], 255);
     pixels[1] = 123;

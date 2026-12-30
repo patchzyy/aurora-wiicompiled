@@ -29,11 +29,13 @@ struct Readback {
 	bool ready = false;
 	bool active = true;
 	bool bgra = false;
+	bool alpha = false;
 };
 std::mutex sMutex;
 std::mutex sDispatchMutex;
 std::deque<std::shared_ptr<Readback>> sPending;
 std::shared_ptr<Readback> sLatest;
+depth_peek::SnapshotRequest sRequest;
 thread_local const Readback* sCurrent = nullptr;
 EncoderTaskId sTask = InvalidEncoderTask;
 
@@ -143,6 +145,7 @@ void shutdown() {
 
 	sPending.clear();
 	sLatest.reset();
+	sRequest = {};
 	unregister_encoder_task_type(sTask);
 	sTask = InvalidEncoderTask;
 }
@@ -173,6 +176,7 @@ bool queue(const wgpu::Texture& texture, const wgpu::TextureView& depthView, uin
 	item->stride = (item->width * 4 + 255) & ~255u;
 	item->depthOffset = static_cast<uint64_t>(item->stride) * item->height;
 	item->byteSize = item->depthOffset + static_cast<uint64_t>(item->logicalWidth) * item->logicalHeight * sizeof(uint32_t);
+	item->alpha = gx::g_gxState.pixelFmt == GX_PF_RGBA6_Z24;
 	item->token = token;
 	item->callback = callback;
 	const auto format = texture.GetFormat();
@@ -196,6 +200,16 @@ bool queue(const wgpu::Texture& texture, const wgpu::TextureView& depthView, uin
 	return true;
 }
 
+void request_snapshot() {
+	std::lock_guard lock{sMutex};
+	sRequest.requested = true;
+}
+
+bool claim_snapshot() {
+	std::lock_guard lock{sMutex};
+	return sRequest.claim();
+}
+
 bool read(uint16_t x, uint16_t y, uint8_t* rgba) {
 	std::lock_guard lock{sMutex};
 	const Readback* item = sCurrent;
@@ -207,12 +221,16 @@ bool read(uint16_t x, uint16_t y, uint8_t* rgba) {
 		return false;
 	}
 
-	const uint32_t px = static_cast<uint64_t>(x) * item->width / item->logicalWidth;
-	const uint32_t py = static_cast<uint64_t>(y) * item->height / item->logicalHeight;
+	const auto [px, py] = depth_peek::source_pixel({x, y}, {item->width, item->height, 1},
+		{item->logicalWidth, item->logicalHeight}, item->viewportPolicy);
 	const auto* pixel = item->pixels.data() + static_cast<size_t>(py) * item->stride + px * 4;
 	std::memcpy(rgba, pixel, 4);
 	if (item->bgra) {
 		std::swap(rgba[0], rgba[2]);
+	}
+
+	if (!item->alpha) {
+		rgba[3] = 255;
 	}
 
 	return true;

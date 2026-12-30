@@ -382,8 +382,8 @@ GXBool AuroraReadbackCapturePeeks(AuroraReadbackStream stream, const AuroraReadb
  */
 GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* srcs, u32 count);
 
-// submit without presenting and finish the copy before guest code can reuse its destination.
-GXBool AuroraReadbackCopyToRam(void* dest, u32 size);
+// submits without presenting and waits for the copy an earlier GXCopyTex made, in the layout the hardware writes.
+GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size);
 
 /**
  * Retrieves results from the stream's most recent completed capture. A peek result is a u32, as GXPeekZ or GXPeekARGB

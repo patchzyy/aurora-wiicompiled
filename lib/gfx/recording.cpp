@@ -933,6 +933,7 @@ PipelineRef pipeline_ref(const clear::PipelineConfig& config) {
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
                        GXPixelFmt sourceFormat, const ResolveOptions& options) {
+  if (options.captureDepthSnapshot && color_peek::claim_snapshot()) queue_draw_sync(0, nullptr);
   // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   // sample the displayed scene before the copy's clear starts the next pass

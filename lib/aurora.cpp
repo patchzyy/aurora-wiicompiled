@@ -1005,11 +1005,11 @@ void aurora_end_frame_gx(AuroraImguiFrame* frame) {
 }
 
 #ifdef AURORA_ENABLE_GX
-GXBool AuroraReadbackCopyToRam(void* dest, u32 size) {
+GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
   using namespace aurora;
   const auto stream = AuroraReadbackCreateStream();
   if (!stream) return GX_FALSE;
-  const AuroraReadbackCopySrc source{.key = 0, .src = dest};
+  const AuroraReadbackCopySrc source{.key = 0, .src = copy};
   AuroraReadbackDest result{.key = 0, .dest = dest, .size = size};
   GXBool copied = GX_FALSE;
   gx::fifo::drain();
@@ -1019,7 +1019,6 @@ GXBool AuroraReadbackCopyToRam(void* dest, u32 size) {
     gx::fifo::end_frame();
     if (gfx::submit_readback(stream)) {
       copied = AuroraReadbackGet(stream, &result, 1);
-      if (copied) gfx::presentation::notify_guest_write(dest, size);
     }
     AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after texture copy");
     gx::fifo::begin_frame();

@@ -495,9 +495,11 @@ void set_latest(uint32_t width, uint32_t height, const std::vector<uint32_t>& da
 } // namespace aurora::gfx::depth_peek
 
 namespace aurora::gfx::color_peek {
-bool read(uint16_t, uint16_t, uint8_t* rgba) {
-  std::fill_n(rgba, 4, uint8_t{0});
-  return false;
+void request_snapshot() {}
+bool read(uint16_t x, uint16_t y, uint8_t* rgba) {
+  const uint8_t pixel[4]{static_cast<uint8_t>(x), static_cast<uint8_t>(y), 0x33, 0x44};
+  std::copy_n(pixel, 4, rgba);
+  return true;
 }
 
 bool read_depth(uint16_t, uint16_t, uint32_t&) {

@@ -39,6 +39,7 @@ void GXPeekARGB(u16 x, u16 y, u32* color) {
 
 	u8 rgba[4]{};
 	aurora::gfx::color_peek::read(x, y, rgba);
+	aurora::gfx::color_peek::request_snapshot();
 	const auto mode = sAlphaRead.load();
 	if (mode == GX_READ_00) {
 		rgba[3] = 0;
