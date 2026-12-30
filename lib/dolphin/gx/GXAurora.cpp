@@ -101,8 +101,8 @@ void GXSetProjectionFull(const void* mtx) {
 }
 
 static void set_matrix_source(u32 id, u64 source) {
-  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
-  if (aurora::gx::frame_interpolation_fps() == 0) {
+  // games also load texture matrices this way. only position matrices have a source.
+  if (id > GX_PNMTX9 || aurora::gx::frame_interpolation_fps() == 0) {
     return;
   }
   GX_WRITE_AURORA(GX_AURORA_MTX_SOURCE);

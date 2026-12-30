@@ -1209,8 +1209,9 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
   } else if (subCmd == GX_AURORA_MTX_SOURCE) {
     const u8 slot = reader.read<u8>();
     const u64 address = reader.read<u64>();
-    CHECK(slot < MaxPnMtx, "invalid position matrix slot {}", slot);
-    g_gxState.pnMtxSources[slot] = {.address = address};
+    if (slot < MaxPnMtx) {
+      g_gxState.pnMtxSources[slot] = {.address = address};
+    }
   } else if (subCmd == GX_AURORA_MTX_ARRAY_OBJECT) {
     g_gxState.pnMtxArrayObject = reader.read<u64>();
   } else if (subCmd == GX_AURORA_VERTEX_OWNER) {

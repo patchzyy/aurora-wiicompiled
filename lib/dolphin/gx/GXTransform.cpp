@@ -56,7 +56,7 @@ void GXSetProjectionv(const f32* ptr) {
 }
 
 void GXLoadPosMtxImm(const void* mtx_, u32 id) {
-  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+  CHECK(id <= GX_IDENTITY, "invalid matrix {}", id);
   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
 
   WriteTransform(0x10, 1);
@@ -67,7 +67,7 @@ void GXLoadPosMtxImm(const void* mtx_, u32 id) {
 }
 
 void GXLoadPosMtxIndx(u16 mtxIndx, u32 id) {
-  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+  CHECK(id <= GX_IDENTITY, "invalid matrix {}", id);
 
   WriteTransform(GX_LOAD_INDX_A, 1);
   WriteTransform(mtxIndx, 2);

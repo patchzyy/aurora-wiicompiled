@@ -2941,6 +2941,26 @@ TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
   EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[1]));
 }
 
+TEST_F(GXInterpolationTest, ATextureMatrixLoadedAsAPositionMatrixHasNoSource) {
+  aurora::Mat3x4<float> mtx{};
+  mtx.m0 = {1.f, 2.f, 3.f, 4.f};
+  const auto sources = gxState().pnMtxSources;
+  const auto fog = gxState().fog;
+  GXLoadPosMtxImm(&mtx, GX_TEXMTX9);
+  GXSetPosMtxSource(GX_TEXMTX9, &mtx);
+  GXSetPosMtxObject(GX_TEXMTX9, 0x80123450, 1);
+  // the same from a raw stream, past what the api lets through.
+  GX_WRITE_AURORA(GX_AURORA_MTX_SOURCE);
+  GX_WRITE_U8(static_cast<u8>(GX_TEXMTX9 / 3));
+  GX_WRITE_U64(~0ull);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(std::memcmp(&gxState().fog, &fog, sizeof(fog)), 0);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    EXPECT_EQ(gxState().pnMtxSources[i].address, sources[i].address);
+  }
+  EXPECT_EQ(std::memcmp(&gxState().texMtxs[9], &mtx, sizeof(mtx)), 0);
+}
+
 TEST_F(GXInterpolationTest, ViewSpaceQuadsKeepSlopedAndFacingCornersWhenMerged) {
   scene();
   const aurora::Mat3x4<float> view{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
