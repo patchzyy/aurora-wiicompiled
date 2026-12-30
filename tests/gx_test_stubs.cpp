@@ -153,6 +153,7 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
                                                                 HashType) noexcept {
   return {};
 }
+ByteBuffer map_interpolation_uniform(size_t) noexcept { return {}; }
 uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }

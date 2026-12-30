@@ -5,6 +5,7 @@
 
 #include "gx.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +48,13 @@ struct BlendedFields {
   // All lights, and then the lights that each colour channel uses. 0 if the draw is not lit.
   uint16_t lights = 0;
 
-  bool operator==(const BlendedFields&) const = default;
+  // What is not used does not count.
+  bool operator==(const BlendedFields& other) const noexcept {
+    return floatsUsed == other.floatsUsed && textureMatricesUsed == other.textureMatricesUsed &&
+           lights == other.lights && std::equal(floats.begin(), floats.begin() + floatsUsed, other.floats.begin()) &&
+           std::equal(textureMatrices.begin(), textureMatrices.begin() + textureMatricesUsed,
+                      other.textureMatrices.begin());
+  }
   void add_floats(size_t offset, size_t count) noexcept;
   // Several coordinates may go through one matrix.
   void add_texture_matrix(const TextureMatrix& matrix) noexcept;

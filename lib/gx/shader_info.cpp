@@ -763,7 +763,8 @@ gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config, Byt
                          BlendedFields& fields) noexcept {
   ZoneScoped;
   scratch.clear();
-  scratch.reserve_extra(info.uniformSize);
+  // fill_uniform overwrites every byte we stage. reserve_extra also clears the buffer.
+  if (scratch.capacity() < info.uniformSize) scratch.reserve_extra(info.uniformSize);
   fields = {};
   scratch.append_uninitialized(fill_uniform(scratch.data(), info, &config, &fields));
   return gfx::push_uniform(scratch.data(), scratch.size());

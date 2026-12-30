@@ -77,10 +77,10 @@ if (AURORA_ENABLE_RMLUI)
     )
 endif ()
 
-# Frame interpolation's NaN/Inf guards are load-bearing; never let finite-math assumptions fold them.
+# frame interpolation must give the same picture however it is compiled, and its nan/inf guards have to stay.
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/../lib/gx/blended_fields.cpp
       ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
       ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/scene_motion.cpp
-      PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
+      PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif ()

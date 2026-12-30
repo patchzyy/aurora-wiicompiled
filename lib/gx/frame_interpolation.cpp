@@ -8,7 +8,7 @@
 #include "turning_drum.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
-// out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
+// out of the matching. Built without fast math, see cmake/aurora_gx.cmake.
 #if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
 #error "frame_interpolation.cpp must be compiled with -fno-finite-math-only; its NaN filtering is load-bearing for memory safety (see comment above)."
 #endif
@@ -18,12 +18,10 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <thread>
@@ -79,45 +77,35 @@ public:
     return *pool;
   }
 
-  // Runs fn(index) for every index in [0, count). Returns once every index has
-  // been processed. Not reentrant; only the producer/seal thread dispatches.
+  // a single producer keeps fn alive until finish. tickets continue across jobs so a late
+  // worker can never claim a chunk of the next job with the previous job's end.
   template <typename Fn>
-  void run(size_t count, const Fn& fn) {
-    if (count == 0) {
-      return;
-    }
-    if (m_workers.empty()) {
-      for (size_t i = 0; i < count; ++i) {
-        fn(i);
+  void start(size_t count, const Fn& fn) {
+    const auto base = m_end.load(std::memory_order_relaxed);
+    m_invoke = [base, &fn](uint64_t begin, uint64_t end) { fn(begin - base, end - base); };
+    m_end.store(base + count, std::memory_order_release);
+    m_end.notify_all();
+  }
+
+  void finish() {
+    const auto end = m_end.load(std::memory_order_relaxed);
+    consume(end);
+    // wait only for claimed work. give the last chunks a chance to finish before yielding.
+    unsigned spins = 0;
+    while (m_done.load(std::memory_order_acquire) != end) {
+      if (++spins == 2048) {
+        spins = 0;
+        std::this_thread::yield();
       }
-      return;
     }
-    {
-      // Job state and the generation bump publish under one lock, so a late worker
-      // can never observe a half-written job.
-      std::lock_guard lock(m_mutex);
-      m_invoke = [&fn](size_t index) { fn(index); };
-      m_count.store(count, std::memory_order_relaxed);
-      m_next.store(0, std::memory_order_relaxed);
-      m_remaining.store(count, std::memory_order_relaxed);
-      ++m_generation;
-    }
-    m_wake.notify_all();
-    consume();
-    while (m_remaining.load(std::memory_order_acquire) != 0) std::this_thread::yield();
-    // close this generation before a late worker can start consuming it
-    std::lock_guard lock(m_mutex);
-    while (m_active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     m_invoke = nullptr;
   }
 
 private:
-  static constexpr size_t kChunk = 16;
+  static constexpr uint64_t kChunk = 16;
 
   InterpolationWorkerPool() {
     const unsigned hardware = std::thread::hardware_concurrency();
-    // The caller helps too. Cap the helpers: tasks are short memcpy+math, so dispatch
-    // overhead and memory bandwidth dominate past a few threads.
     const unsigned helpers = hardware > 2 ? std::min(hardware - 1, 6u) : 0;
     m_workers.reserve(helpers);
     for (unsigned i = 0; i < helpers; ++i) {
@@ -125,52 +113,34 @@ private:
     }
   }
 
-  void consume() {
-    const size_t count = m_count.load(std::memory_order_relaxed);
-    while (true) {
-      const size_t begin = m_next.fetch_add(kChunk, std::memory_order_relaxed);
-      if (begin >= count) {
-        return;
-      }
-      const size_t end = std::min(begin + kChunk, count);
-      for (size_t index = begin; index < end; ++index) {
-        m_invoke(index);
-      }
-      m_remaining.fetch_sub(end - begin, std::memory_order_release);
+  void consume(uint64_t end) {
+    auto begin = m_next.load(std::memory_order_relaxed);
+    while (begin < end) {
+      const auto limit = std::min(begin + kChunk, end);
+      if (!m_next.compare_exchange_weak(begin, limit, std::memory_order_relaxed)) continue;
+      m_invoke(begin, limit);
+      // finish acquires the release sequence before replacing the callback or reusing its data.
+      m_done.fetch_add(limit - begin, std::memory_order_release);
+      begin = m_next.load(std::memory_order_relaxed);
     }
   }
 
   void worker_loop() {
-    uint64_t seenGeneration = 0;
+    uint64_t end = 0;
     while (true) {
-      {
-        std::unique_lock lock(m_mutex);
-        m_wake.wait(lock, [&] { return m_generation != seenGeneration; });
-        seenGeneration = m_generation;
-        if (!m_invoke) continue;
-        m_active.fetch_add(1, std::memory_order_relaxed);
-      }
-      consume();
-      m_active.fetch_sub(1, std::memory_order_release);
+      m_end.wait(end, std::memory_order_relaxed);
+      end = m_end.load(std::memory_order_acquire);
+      consume(end);
     }
   }
 
   std::vector<std::thread> m_workers;
-  std::mutex m_mutex;
-  std::condition_variable m_wake;
-  uint64_t m_generation = 0;
-  std::function<void(size_t)> m_invoke;
-  std::atomic_size_t m_count{0};
-  std::atomic_size_t m_next{0};
-  std::atomic_size_t m_remaining{0};
-  std::atomic_size_t m_active{0};
+  std::function<void(uint64_t, uint64_t)> m_invoke;
+  alignas(64) std::atomic_uint64_t m_end{0};
+  alignas(64) std::atomic_uint64_t m_next{0};
+  alignas(64) std::atomic_uint64_t m_done{0};
 };
 struct FrameTransformSnapshot {
-  Mat4x4<float> projection{};
-  HashType viewportIdentity = 0;
-  Mat3x4<float> position{};
-  Mat3x4<float> normal{};
-  uint16_t usedMatrixMask = 1;
   struct IndexedMatrices {
     std::array<Mat3x4<float>, MaxPnMtx> position{};
     std::array<Mat3x4<float>, MaxPnMtx> normal{};
@@ -178,21 +148,16 @@ struct FrameTransformSnapshot {
     // repeats bone matrices byte for byte, so the seal can pair slots across draws.
     std::array<HashType, MaxPnMtx> slotHash{};
   };
+  Mat3x4<float> position{};
   std::unique_ptr<IndexedMatrices> indexedMatrices;
+  HashType viewportIdentity = 0;
+  Mat4x4<float> projection{};
+  Mat3x4<float> normal{};
+  uint16_t usedMatrixMask = 1;
 };
 
 struct FrameTransformEntry {
   FrameInterpolationDrawIdentity identity;
-  FrameTransformSnapshot transform;
-  // Constant-velocity prediction of a non-indexed transform, so repeated meshes match
-  // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
-  Mat3x4<float> predictedPosition{};
-  // the accepted predecessor carries this track forward, in units per retrace
-  std::array<float, 3> velocity{};
-  uint8_t confidence = 0;
-  bool relative = false;
-  float travelSquared = 0.f;
-  float turnSquared = 0.f;
   // Where its (first) matrix was loaded from, 0 if that is not known, and how many draws used it before.
   uint64_t source = 0;
   uint32_t sourceDraw = 0;
@@ -204,7 +169,99 @@ struct FrameTransformEntry {
   // The draw's vertices with those merged into it, and whether it takes part in the vote on the camera's movement.
   uint32_t vertices = 0;
   bool solid = false;
+  uint8_t confidence = 0;
+  bool relative = false;
+  FrameTransformSnapshot transform;
+  // Constant-velocity prediction of a non-indexed transform, so repeated meshes match
+  // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
+  Mat3x4<float> predictedPosition{};
+  // the accepted predecessor carries this track forward, in units per retrace
+  std::array<float, 3> velocity{};
+  float travelSquared = 0.f;
+  float turnSquared = 0.f;
   WGPUBindGroup textures = nullptr;
+};
+
+// What the search for predecessors reads of every draw. An entry is too large to look into each of them for it.
+struct DrawSummary {
+  // The hashes that look-alikes share, and those of one material.
+  HashType look = 0;
+  HashType stable = 0;
+  HashType texture = 0;
+  uint64_t source = 0;
+  bool flat = false;
+  bool owned = false;
+  bool kept = false;
+  bool solid = false;
+  bool indexed = false;
+  // Its only matrix is that of the view.
+  bool attached = false;
+};
+
+// The draws of a frame that share a hash, in the order they were drawn. The groups are numbered in that order as well.
+class DrawGroups {
+public:
+  static constexpr uint32_t None = UINT32_MAX;
+
+  // `accepts` tells by its number whether a draw takes part.
+  template <typename Accepts>
+  void build(const std::vector<DrawSummary>& draws, HashType DrawSummary::* key, const Accepts& accepts) {
+    m_groups.clear();
+    m_numbers.clear();
+    m_slots.assign(std::bit_ceil(draws.size() * 2 + 1), None);
+    for (uint32_t draw = 0; draw < draws.size(); ++draw) {
+      if (!accepts(draw)) {
+        m_numbers.push_back(None);
+        continue;
+      }
+      auto& number = m_slots[slot_of(draws[draw].*key)];
+      if (number == None) {
+        number = static_cast<uint32_t>(m_groups.size());
+        m_groups.push_back({.key = draws[draw].*key});
+      }
+      ++m_groups[number].count;
+      m_numbers.push_back(number);
+    }
+    uint32_t begin = 0;
+    for (auto& group : m_groups) {
+      group.end = begin;
+      begin += group.count;
+    }
+    m_draws.resize(begin);
+    for (uint32_t draw = 0; draw < m_numbers.size(); ++draw) {
+      if (m_numbers[draw] != None) {
+        m_draws[m_groups[m_numbers[draw]].end++] = draw;
+      }
+    }
+  }
+  [[nodiscard]] uint32_t find(HashType key) const noexcept { return m_slots[slot_of(key)]; }
+  [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(m_groups.size()); }
+  [[nodiscard]] HashType key(uint32_t number) const noexcept { return m_groups[number].key; }
+  [[nodiscard]] std::span<const uint32_t> operator[](uint32_t number) const noexcept {
+    const auto& group = m_groups[number];
+    return std::span{m_draws}.subspan(group.end - group.count, group.count);
+  }
+
+private:
+  struct Group {
+    HashType key = 0;
+    uint32_t count = 0;
+    uint32_t end = 0;
+  };
+  // Where the number of that group is, or belongs. At least half of the slots are empty.
+  [[nodiscard]] size_t slot_of(HashType key) const noexcept {
+    const size_t mask = m_slots.size() - 1;
+    size_t slot = static_cast<size_t>(key) & mask;
+    while (m_slots[slot] != None && m_groups[m_slots[slot]].key != key) {
+      slot = (slot + 1) & mask;
+    }
+    return slot;
+  }
+
+  std::vector<Group> m_groups;
+  std::vector<uint32_t> m_slots = std::vector<uint32_t>(1, None);
+  std::vector<uint32_t> m_numbers;
+  std::vector<uint32_t> m_draws;
 };
 
 struct Quaternion {
@@ -298,14 +355,18 @@ u32 s_skinCount = 0;
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
+// Number for number like the transforms.
+std::vector<DrawSummary> s_previousDraws;
+std::vector<DrawSummary> s_currentDraws;
 // first unprotected draw still in the framebuffer.
 size_t s_firstSinceCopy = 0;
 bool s_needsNativePose = false;
 std::atomic_bool s_paneHandover{false};
-std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_currentStableTransformIndices;
+DrawGroups s_previousLooks;
+DrawGroups s_currentLooks;
+// The number that each look had when it was last drawn. scenery_views goes through the looks in the order of this map,
+// which decides between cameras that explain a frame equally well.
+std::unordered_map<HashType, uint32_t> s_lookOrder;
 
 // Free list for the indexed-matrix snapshots; per-draw heap allocation was the
 // hottest cost in this path. Unused slots keep stale data, consumers mask first.
@@ -321,7 +382,7 @@ std::unique_ptr<FrameTransformSnapshot::IndexedMatrices> acquire_indexed_matrice
   return block;
 }
 
-void recycle_transform_entries(std::vector<FrameTransformEntry>& entries) noexcept {
+void recycle_transform_entries(std::vector<FrameTransformEntry>& entries, std::vector<DrawSummary>& draws) noexcept {
   for (auto& entry : entries) {
     if (entry.transform.indexedMatrices &&
         s_indexedMatricesPool.size() < kMaximumPooledIndexedMatrices) {
@@ -329,6 +390,7 @@ void recycle_transform_entries(std::vector<FrameTransformEntry>& entries) noexce
     }
   }
   entries.clear();
+  draws.clear();
 }
 
 // The blocks of the frame being recorded, and those of the one before.
@@ -340,22 +402,20 @@ RecordedBlocks s_previousBlocks;
 void retire_frame_transforms() noexcept {
   s_previousVertices.swap(s_currentVertices);
   s_previousFrameTransforms.swap(s_currentFrameTransforms);
-  recycle_transform_entries(s_currentFrameTransforms);
+  s_previousDraws.swap(s_currentDraws);
+  recycle_transform_entries(s_currentFrameTransforms, s_currentDraws);
   std::swap(s_previousBlocks, s_blocks);
 }
 
-// clear() destroys every node, so empty the vectors in place and let a stable scene
-// reuse them. Fall back to a real clear once the map outgrows the live set.
-void clear_index_map_keep_nodes(std::unordered_map<HashType, std::vector<size_t>>& map,
-                                size_t liveEntries) {
-  if (map.size() > liveEntries + 256) {
-    map.clear();
-    return;
-  }
-  for (auto& entry : map) {
-    entry.second.clear();
-  }
-}
+// What scenery_views found out about single draws, for find_cameras to vote with once more.
+struct KnownMotion {
+  size_t partner = 0;
+  CameraMotionVote::Known motion;
+};
+std::vector<KnownMotion> s_knownMotions;
+// Where a draw's is in there, or UINT32_MAX. Empty until scenery_views was asked.
+std::vector<uint32_t> s_knownMotionOf;
+
 uint32_t s_perspectiveCandidates = 0;
 // Candidates that also existed last frame. Freshly spawned effects have no partner
 // by definition, so counting them measured spawn churn instead of matcher health.
@@ -654,34 +714,95 @@ struct PreparedAffinePair {
 PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                                          MotionSpace space = MotionSpace::World) noexcept;
 
+struct DrawChanges {
+  bool block = false;
+  bool comparable = false;
+  bool spins = false;
+  bool vertices = false;
+};
+
 struct PreparedTransformInterpolation {
   size_t nonIndexedPairOffset = kNoPreparedPair;
-  std::array<size_t, MaxPnMtx> indexedPairOffsets{};
+  // One for each palette slot. Only a draw with a palette has them.
+  std::span<size_t> indexedPairOffsets;
   // Previous-frame entry the projection interpolates from. For a draw that borrowed
   // its matrices from a sibling, that is the sibling's partner.
   size_t previousProjectionEntry = kNoPreparedPair;
   bool indexedValid = false;
-
-  PreparedTransformInterpolation() {
-    indexedPairOffsets.fill(kNoPreparedPair);
-  }
+  bool reset = false;
+  std::optional<DrawChanges> changes;
 };
 
-PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
-                                       const Mat3x4<float>& current, MotionSpace space = MotionSpace::World) noexcept {
-  PreparedAffinePair pair{.previous = previous, .current = current};
-  if (std::memcmp(&previous, &current, sizeof(current)) == 0) {
-    pair.identical = true;
-    pair.valid = true;
-    return pair;
-  }
+bool same_matrix(const Mat3x4<float>& a, const Mat3x4<float>& b) noexcept { return same_bits(a, b); }
 
-  std::array<std::array<float, 3>, 3> previousRotation{};
-  std::array<std::array<float, 3>, 3> currentRotation{};
-  if (!decompose_affine(previous, previousRotation, pair.previousScale,
-                        pair.previousTranslation, pair.previousQuaternion) ||
-      !decompose_affine(current, currentRotation, pair.currentScale,
-                        pair.currentTranslation, pair.currentQuaternion)) {
+bool same_basis(const Mat3x4<float>& a, const Mat3x4<float>& b) noexcept {
+  constexpr size_t Size = 3 * sizeof(float);
+  return std::memcmp(&a.m0, &b.m0, Size) == 0 && std::memcmp(&a.m1, &b.m1, Size) == 0 &&
+         std::memcmp(&a.m2, &b.m2, Size) == 0;
+}
+
+// A matrix as decompose_affine takes it apart.
+struct DecomposedPose {
+  Rotation3 rotation{};
+  std::array<float, 3> scale{};
+  std::array<float, 3> translation{};
+  Quaternion quaternion{};
+  bool valid = false;
+};
+
+DecomposedPose decompose(const Mat3x4<float>& matrix) noexcept {
+  DecomposedPose pose;
+  pose.valid = decompose_affine(matrix, pose.rotation, pose.scale, pose.translation, pose.quaternion);
+  return pose;
+}
+
+// The matrices of a frame's draws taken apart, as far as something asked for them. Number for number like their
+// transforms, two each: the position matrix and the normal matrix.
+struct DecomposedPoses {
+  std::vector<DecomposedPose> poses;
+  std::vector<uint8_t> known;
+
+  void reset(size_t draws) {
+    poses.resize(draws * 2);
+    known.assign(draws * 2, 0);
+  }
+  // `parts` are those of `like`. A matrix with the same basis has them too, all but the translation.
+  static void fill(DecomposedPose& pose, const Mat3x4<float>& matrix, const Mat3x4<float>& like,
+                   const DecomposedPose& parts) noexcept {
+    const std::array<float, 3> translation{matrix.m0.w(), matrix.m1.w(), matrix.m2.w()};
+    if (parts.valid && same_basis(matrix, like) &&
+        std::ranges::all_of(translation, [](float value) { return std::isfinite(value); })) {
+      pose = parts;
+      pose.translation = translation;
+    } else {
+      pose = decompose(matrix);
+    }
+  }
+  // several draws can inherit one predecessor. keep misses private to the caller.
+  const DecomposedPose& previous(size_t number, const Mat3x4<float>& matrix, DecomposedPose& scratch,
+                                 const Mat3x4<float>* like = nullptr, const DecomposedPose* parts = nullptr) const noexcept {
+    if (known[number]) return poses[number];
+    if (like) fill(scratch, matrix, *like, *parts);
+    else scratch = decompose(matrix);
+    return scratch;
+  }
+  const DecomposedPose& record(size_t number, const Mat3x4<float>& matrix, const Mat3x4<float>& like,
+                               const DecomposedPose& parts) noexcept {
+    fill(poses[number], matrix, like, parts);
+    known[number] = 1;
+    return poses[number];
+  }
+};
+// This frame's are the previous ones of the next.
+DecomposedPoses s_poses;
+DecomposedPoses s_previousPoses;
+
+// For two matrices that are not the same.
+PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current,
+                                       const DecomposedPose& before, const DecomposedPose& after,
+                                       MotionSpace space) noexcept {
+  PreparedAffinePair pair{.previous = previous, .current = current};
+  if (!before.valid || !after.valid) {
     // Sheared or flattened matrices (projected shadows, squashed effects) have no rigid
     // decomposition. Blend their coefficients like palette matrices instead of freezing them, but
     // let a matrix collapsed to a point (hidden) snap rather than shrink and drift from picture to picture.
@@ -694,6 +815,12 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     pair.reject = PreparedAffinePair::Reject::Malformed;
     return pair;
   }
+  pair.previousScale = before.scale;
+  pair.currentScale = after.scale;
+  pair.previousTranslation = before.translation;
+  pair.currentTranslation = after.translation;
+  pair.previousQuaternion = before.quaternion;
+  pair.currentQuaternion = after.quaternion;
 
   float translationDeltaSquared = 0.0f;
   for (size_t i = 0; i < 3; ++i) {
@@ -704,12 +831,6 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     pair.reject = PreparedAffinePair::Reject::Malformed;
     return pair;
   }
-  // Pick whichever motion model explains the change better: a straight line, or the rotation
-  // change carrying the translation around the camera plus a small residual. A turning camera makes
-  // the second one fit static scenery almost exactly; an object spinning in place keeps the first.
-  const float residualSquared =
-      rotation_compensated_residual(previousRotation, currentRotation, pair.previousTranslation,
-                                    pair.currentTranslation, pair.deltaQuaternion, pair.residual);
   float quaternionDot = pair.previousQuaternion.x * pair.currentQuaternion.x +
                         pair.previousQuaternion.y * pair.currentQuaternion.y +
                         pair.previousQuaternion.z * pair.currentQuaternion.z +
@@ -729,6 +850,15 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
   // Unless the whole view does (see finalize_frame_interpolation), what turns that far does it in place.
   pair.turned = quaternionDot < kMinimumQuaternionDot;
   const float gate = travel_limit_squared(previous, current, space);
+  // Pick whichever motion model explains the change better: a straight line, or the rotation
+  // change carrying the translation around the camera plus a small residual. A turning camera makes
+  // the second one fit static scenery almost exactly; an object spinning in place keeps the first.
+  // Nothing is better than a translation that stays, as that of a normal matrix does.
+  const float residualSquared =
+      pair.turned || translationDeltaSquared == 0.0f
+          ? std::numeric_limits<float>::infinity()
+          : rotation_compensated_residual(before.rotation, after.rotation, pair.previousTranslation,
+                                          pair.currentTranslation, pair.deltaQuaternion, pair.residual);
   if (!pair.turned && std::isfinite(residualSquared) && residualSquared < translationDeltaSquared) {
     if (residualSquared > gate) {
       pair.reject = PreparedAffinePair::Reject::Moved;
@@ -741,6 +871,42 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
   }
   pair.valid = true;
   return pair;
+}
+
+PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current,
+                                       MotionSpace space = MotionSpace::World) noexcept {
+  if (same_matrix(previous, current)) {
+    return {.previous = previous, .current = current, .identical = true, .valid = true};
+  }
+  return prepare_affine_pair(previous, current, decompose(previous), decompose(current), space);
+}
+
+// the position and normal share the position's decomposition when their bases match.
+void prepare_rigid_pair(size_t partner, size_t draw, MotionSpace space, PreparedAffinePair* out,
+                        const PreparedAffinePair* last) noexcept {
+  const auto& from = s_previousFrameTransforms[partner].transform;
+  const auto& to = s_currentFrameTransforms[draw].transform;
+  if (last && same_matrix(last[0].current, to.position) && same_matrix(last[0].previous, from.position) &&
+      same_matrix(last[1].current, to.normal) && same_matrix(last[1].previous, from.normal)) {
+    out[0] = last[0];
+    out[1] = last[1];
+    return;
+  }
+  const bool samePosition = same_matrix(from.position, to.position);
+  const bool sameNormal = same_matrix(from.normal, to.normal);
+  if (samePosition) out[0] = {.previous = from.position, .current = to.position, .identical = true, .valid = true};
+  if (sameNormal) out[1] = {.previous = from.normal, .current = to.normal, .identical = true, .valid = true};
+  if (samePosition && sameNormal) return;
+  DecomposedPose position;
+  const auto& before = s_previousPoses.previous(partner * 2, from.position, position);
+  const auto& after = s_poses.record(draw * 2, to.position, from.position, before);
+  if (!samePosition) out[0] = prepare_affine_pair(from.position, to.position, before, after, space);
+  if (!sameNormal) {
+    DecomposedPose normal;
+    out[1] = prepare_affine_pair(from.normal, to.normal,
+                                 s_previousPoses.previous(partner * 2 + 1, from.normal, normal, &from.position, &before),
+                                 s_poses.record(draw * 2 + 1, to.normal, to.position, after), space);
+  }
 }
 
 // Indexed matrices are final palette transforms, so interpolate coefficients instead
@@ -1104,7 +1270,7 @@ void begin_frame_interpolation(bool recording) noexcept {
   s_skinCount = 0;
   const uint32_t targetFps = frame_interpolation_fps();
   if (!recording || s_frameOpen || targetFps != s_previousInterpolationFps) {
-    recycle_transform_entries(s_previousFrameTransforms);
+    recycle_transform_entries(s_previousFrameTransforms, s_previousDraws);
     s_previousVertices.clear();
     s_previousInterpolationFps = targetFps;
   }
@@ -1112,24 +1278,20 @@ void begin_frame_interpolation(bool recording) noexcept {
   detail::g_frameInterpolationRecording.store(recording && targetFps != 0, std::memory_order_release);
   // Normally empty (finalize swapped and recycled); an aborted frame can leave
   // entries behind, whose matrix blocks go back to the pool here.
-  recycle_transform_entries(s_currentFrameTransforms);
-  // Keep buckets, nodes and capacities across frames so a stable race scene does not
-  // pay thousands of small allocations every frame.
-  clear_index_map_keep_nodes(s_previousTransformIndices, s_previousFrameTransforms.size());
-  clear_index_map_keep_nodes(s_previousStableTransformIndices, s_previousFrameTransforms.size());
-  for (size_t i = 0; i < s_previousFrameTransforms.size(); ++i) {
-    const auto& identity = s_previousFrameTransforms[i].identity;
-    if (s_previousFrameTransforms[i].owned || s_previousFrameTransforms[i].kept) {
-      continue;
-    }
-    s_previousTransformIndices[identity.combined].push_back(i);
-    if (!s_previousFrameTransforms[i].flat) {
-      s_previousStableTransformIndices[stable_identity(identity)].push_back(i);
+  for (const auto& draw : s_currentDraws) {
+    if (!draw.owned) {
+      s_lookOrder.try_emplace(draw.look);
     }
   }
-  clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
-  clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
+  recycle_transform_entries(s_currentFrameTransforms, s_currentDraws);
+  s_previousLooks.build(s_previousDraws, &DrawSummary::look,
+                        [](uint32_t draw) { return !s_previousDraws[draw].owned && !s_previousDraws[draw].kept; });
+  // Looks that are gone stay in there until they are too many, so that a stable scene does not allocate.
+  if (s_lookOrder.size() > s_previousDraws.size() + 256) {
+    s_lookOrder.clear();
+  }
   s_blocks.clear();
+  s_knownMotionOf.clear();
   s_firstSinceCopy = 0;
   s_needsNativePose = false;
   // A matrix that stays loaded gives its draws the same numbers in every frame.
@@ -1146,6 +1308,8 @@ namespace {
 struct ResolvedSlot {
   const Mat3x4<float>* position = nullptr;
   const Mat3x4<float>* normal = nullptr;
+  // Which matrix it is, among those that are resolved.
+  uint32_t bone = 0;
 };
 
 size_t first_slot(uint16_t mask) noexcept { return static_cast<size_t>(std::countr_zero(mask)); }
@@ -1192,9 +1356,9 @@ bool continues(const FrameTransformEntry& previous, const FrameTransformEntry& c
 bool has_name(uint64_t source) noexcept { return (source & ObjectMatrix) != 0; }
 
 // Whether two draws are known not to belong to the same object.
-bool different_objects(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
+bool different_objects(const DrawSummary& previous, const DrawSummary& current) noexcept {
   return (has_name(previous.source) && has_name(current.source) && previous.source != current.source) ||
-         different_spaces(previous, current);
+         (!current.flat && !previous.indexed && !current.indexed && previous.attached != current.attached);
 }
 
 // A draw whose matrix has a name or a known place in memory.
@@ -1205,18 +1369,20 @@ struct PlacedDraw {
 
   auto operator<=>(const PlacedDraw&) const = default;
 };
+
 enum class Sources : uint8_t { Names, Places, Any };
 
 // Lists such draws without a partner, in the order of their group and that name or place.
 template <typename GroupOf>
-void list_placed_draws(const std::vector<FrameTransformEntry>& entries, const std::vector<uint8_t>& matched, bool flat,
-                       Sources sources, const GroupOf& groupOf, std::vector<PlacedDraw>& placed) {
+void list_placed_draws(const std::vector<DrawSummary>& draws, const std::vector<FrameTransformEntry>& entries,
+                       const std::vector<uint8_t>& matched, bool flat, Sources sources, const GroupOf& groupOf,
+                       std::vector<PlacedDraw>& placed) {
   placed.clear();
-  for (size_t i = 0; i < entries.size(); ++i) {
-    const auto& entry = entries[i];
-    if (entry.source != 0 && entry.flat == flat && !entry.kept && matched[i] == 0 &&
-        (sources == Sources::Any || has_name(entry.source) == (sources == Sources::Names))) {
-      placed.push_back({.group = groupOf(entry), .source = entry.source, .draw = i});
+  for (size_t i = 0; i < draws.size(); ++i) {
+    const auto& draw = draws[i];
+    if (draw.source != 0 && draw.flat == flat && !draw.kept && matched[i] == 0 &&
+        (sources == Sources::Any || has_name(draw.source) == (sources == Sources::Names))) {
+      placed.push_back({.group = groupOf(entries[i]), .source = draw.source, .draw = i});
     }
   }
   std::ranges::sort(placed);
@@ -1229,8 +1395,12 @@ void pair_objects(const std::vector<uint8_t>& currentMatched, const std::vector<
                   const GroupOf& groupOf, const Accept& accept, const Reject& reject) {
   static std::vector<PlacedDraw> current;
   static std::vector<PlacedDraw> previous;
-  list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Names, groupOf, current);
-  list_placed_draws(s_previousFrameTransforms, previousMatched, false, Sources::Names, groupOf, previous);
+  list_placed_draws(s_currentDraws, s_currentFrameTransforms, currentMatched, false, Sources::Names, groupOf, current);
+  if (current.empty()) {
+    return;
+  }
+  list_placed_draws(s_previousDraws, s_previousFrameTransforms, previousMatched, false, Sources::Names, groupOf,
+                    previous);
   const auto key = [](const PlacedDraw& draw) { return std::pair{draw.group, draw.source}; };
   for (size_t c = 0, p = 0; c < current.size() && p < previous.size();) {
     if (key(current[c]) < key(previous[p])) {
@@ -1251,15 +1421,18 @@ void pair_objects(const std::vector<uint8_t>& currentMatched, const std::vector<
 
 // Pairs the 2D draws. A pane of a layout has its matrix in the same place for as long as it exists, whatever it shows.
 template <typename Accept>
-void pair_panes(const std::vector<uint8_t>& currentMatched, const std::vector<uint8_t>& previousMatched,
-                const Accept& accept) {
+void pair_panes(const std::vector<uint8_t>& currentMatched, const Accept& accept) {
   static std::vector<PlacedDraw> current;
   static std::vector<PlacedDraw> previous;
+  // Nothing is matched yet, so the last frame's list still holds, if that frame does.
+  previous.swap(current);
+  if (s_previousDraws.empty()) {
+    previous.clear();
+  }
   const auto number = [](const FrameTransformEntry& entry) {
     return combine_identity(xxh3_hash(entry.sourceDraw), entry.transform.viewportIdentity);
   };
-  list_placed_draws(s_currentFrameTransforms, currentMatched, true, Sources::Any, number, current);
-  list_placed_draws(s_previousFrameTransforms, previousMatched, true, Sources::Any, number, previous);
+  list_placed_draws(s_currentDraws, s_currentFrameTransforms, currentMatched, true, Sources::Any, number, current);
   const auto same = [](const PlacedDraw& a, const PlacedDraw& b) { return a.group == b.group && a.source == b.source; };
   const auto before = [](const PlacedDraw& a, const PlacedDraw& b) {
     return a.group != b.group ? a.group < b.group : a.source < b.source;
@@ -1503,18 +1676,21 @@ struct ViewCamera {
   size_t previousEntry = kNoPreparedPair;
   // How far the camera went.
   double step = 0.0;
-  // The camera was put elsewhere, and nothing between here and there was ever to be seen.
+  // The camera was put elsewhere, and nothing between here and there was ever to be seen. Of the views before the
+  // pairing: hardly anything in the picture was in the previous one.
   bool cut = false;
 };
 std::vector<ViewCamera> s_cameras;
 std::vector<ViewCamera> s_previousCameras;
 
-bool same_projection(const Mat4x4<float>& a, const Mat4x4<float>& b) noexcept {
-  return std::memcmp(&a, &b, sizeof(a)) == 0;
-}
+bool same_projection(const Mat4x4<float>& a, const Mat4x4<float>& b) noexcept { return same_bits(a, b); }
 
 // The camera that a draw was seen by. Its own if the scenery tells how that one moved, or else another one of the view.
 const ViewCamera* camera_of(const FrameTransformSnapshot& transform) noexcept {
+  if (s_cameras.size() == 1) {
+    const auto& camera = s_cameras.front();
+    return camera.viewport == transform.viewportIdentity ? &camera : nullptr;
+  }
   const ViewCamera* found = nullptr;
   for (const auto& camera : s_cameras) {
     if (camera.viewport != transform.viewportIdentity) {
@@ -1530,32 +1706,45 @@ const ViewCamera* camera_of(const FrameTransformSnapshot& transform) noexcept {
   return found;
 }
 
-// estimate the view from unambiguous scenery before assigning repeated instances
-std::vector<ViewCamera> scenery_views() {
+// estimate the view from unambiguous scenery before assigning repeated instances. `before` has the number of each look
+// in the previous frame.
+std::vector<ViewCamera> scenery_views(std::span<const uint32_t> before) {
   std::vector<ViewCamera> views;
-  for (const auto& [key, group] : s_currentTransformIndices) {
-    if (group.size() != 1) continue;
+  s_knownMotions.clear();
+  s_knownMotionOf.assign(s_currentDraws.size(), UINT32_MAX);
+  for (const auto& [key, number] : s_lookOrder) {
+    // what is left of an earlier frame does not count
+    if (number >= s_currentLooks.size() || s_currentLooks.key(number) != key) continue;
+    if (before[number] == DrawGroups::None) continue;
+    const auto group = s_currentLooks[number];
+    const auto previousGroup = s_previousLooks[before[number]];
+    if (group.size() != 1 || previousGroup.size() != 1) continue;
+    const auto& draw = s_currentDraws[group.front()];
+    if (!draw.solid || draw.flat || draw.kept || draw.indexed) continue;
+    const auto& previousDraw = s_previousDraws[previousGroup.front()];
+    if (!previousDraw.solid || previousDraw.indexed || different_objects(previousDraw, draw)) continue;
     const auto& now = s_currentFrameTransforms[group.front()];
-    if (!now.solid || now.flat || now.kept || now.transform.indexedMatrices) continue;
-    const auto prev = s_previousTransformIndices.find(key);
-    if (prev == s_previousTransformIndices.end() || prev->second.size() != 1) continue;
-    const auto& old = s_previousFrameTransforms[prev->second.front()];
-    if (!old.solid || old.transform.indexedMatrices || different_objects(old, now)) continue;
+    const auto& old = s_previousFrameTransforms[previousGroup.front()];
     const auto& t = now.transform;
     auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
       return v.viewport == t.viewportIdentity && same_projection(v.projection, t.projection);
     });
     if (view == views.end()) {
-      views.push_back({.viewport = t.viewportIdentity, .projection = t.projection, .previousEntry = prev->second.front()});
+      views.push_back(
+          {.viewport = t.viewportIdentity, .projection = t.projection, .previousEntry = previousGroup.front()});
       view = views.end() - 1;
     }
-    view->vote.add(old.transform.position, t.position, now.vertices);
+    s_knownMotionOf[group.front()] = static_cast<uint32_t>(s_knownMotions.size());
+    auto& known = s_knownMotions.emplace_back(KnownMotion{.partner = previousGroup.front()});
+    view->vote.add(old.transform.position, t.position, now.vertices, &known.motion);
   }
   for (auto& view : views) {
     CameraMotionVote::Support support;
     view.toPrevious = view.vote.decide(1, &support);
     if (support.votes < 2) view.toPrevious.reset();
-    if (view.toPrevious) view.toCurrent = view.toPrevious->inverse();
+    if (!view.toPrevious) continue;
+    view.toCurrent = view.toPrevious->inverse();
+    view.cut = looks_elsewhere(view.projection, *view.toPrevious);
   }
   return views;
 }
@@ -1569,8 +1758,9 @@ void continue_track(FrameTransformEntry& now, const FrameTransformEntry& old, co
   now.relative = camera && camera->toCurrent && same_projection(camera->projection, now.transform.projection) &&
                  same_projection(old.transform.projection,
                                  s_previousFrameTransforms[camera->previousEntry].transform.projection);
-  const auto origin = now.relative ? camera->toCurrent->after(Affine::from(from)) : Affine::from(from);
-  const auto current = Affine::from(to);
+  const auto origin = now.relative ? camera->toCurrent->origin_after(from)
+                                   : std::array<double, 3>{from.m0.w(), from.m1.w(), from.m2.w()};
+  const std::array<double, 3> current{to.m0.w(), to.m1.w(), to.m2.w()};
   double error = 0., speed = 0.;
   std::array<float, 3> carried{};
   for (size_t i = 0; i < 3; ++i) {
@@ -1579,7 +1769,7 @@ void continue_track(FrameTransformEntry& now, const FrameTransformEntry& old, co
       const auto& row = camera->toCurrent->rows[i];
       carried[i] = static_cast<float>(row[0] * old.velocity[0] + row[1] * old.velocity[1] + row[2] * old.velocity[2]);
     }
-    now.velocity[i] = static_cast<float>((current.rows[i][3] - origin.rows[i][3]) / s_stepRetraces);
+    now.velocity[i] = static_cast<float>((current[i] - origin[i]) / s_stepRetraces);
     const double change = now.velocity[i] - carried[i];
     error += change * change;
     speed += carried[i] * carried[i];
@@ -1602,56 +1792,72 @@ std::array<float, 3> move_point(const std::array<float, 3>& point, const Affine&
   return result;
 }
 
-// all matching passes use the same predicted position, even when the frame rate changes
-void predict_tracks(const std::vector<ViewCamera>& views) {
-  for (auto& old : s_previousFrameTransforms) {
-    if (!old.confidence) continue;
-    const auto& transform = old.transform;
-    const auto& p = transform.position;
-    std::array<float, 3> place{p.m0.w(), p.m1.w(), p.m2.w()};
-    for (size_t i = 0; i < 3; ++i) place[i] += old.velocity[i] * s_stepRetraces;
-    if (old.relative) {
-      const auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
-        return v.toCurrent && v.viewport == transform.viewportIdentity &&
-               same_projection(s_previousFrameTransforms[v.previousEntry].transform.projection, transform.projection);
-      });
-      if (view == views.end()) continue;
-      place = move_point(place, *view->toCurrent);
-    }
-    old.predictedPosition.m0.w() = place[0];
-    old.predictedPosition.m1.w() = place[1];
-    old.predictedPosition.m2.w() = place[2];
+// all matching passes use the same predicted position, even when the frame rate changes. asking again changes nothing
+void predict_track(const std::vector<ViewCamera>& views, FrameTransformEntry& old) {
+  if (!old.confidence) return;
+  const auto& transform = old.transform;
+  const auto& p = transform.position;
+  std::array<float, 3> place{p.m0.w(), p.m1.w(), p.m2.w()};
+  for (size_t i = 0; i < 3; ++i) place[i] += old.velocity[i] * s_stepRetraces;
+  if (old.relative) {
+    const auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
+      return v.toCurrent && v.viewport == transform.viewportIdentity &&
+             same_projection(s_previousFrameTransforms[v.previousEntry].transform.projection, transform.projection);
+    });
+    if (view == views.end()) return;
+    place = move_point(place, *view->toCurrent);
   }
+  old.predictedPosition.m0.w() = place[0];
+  old.predictedPosition.m1.w() = place[1];
+  old.predictedPosition.m2.w() = place[2];
 }
 
-bool outside_view(const Mat4x4<float>& lens, const Affine& pose) noexcept {
+bool outside_view(const Mat4x4<float>& lens, const std::array<double, 3>& place) noexcept {
   const auto clip = [&](const Vec4<float>& row) {
-    return row[0] * pose.rows[0][3] + row[1] * pose.rows[1][3] + row[2] * pose.rows[2][3] + row[3];
+    return row[0] * place[0] + row[1] * place[1] + row[2] * place[2] + row[3];
   };
   const auto w = clip(lens.m3);
   return std::abs(clip(lens.m0)) > w || std::abs(clip(lens.m1)) > w;
 }
 
-void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> current,
-                  std::span<const size_t> previous, std::vector<uint8_t>& currentMatched,
+void pair_scenery(const std::vector<ViewCamera>& views, std::span<const uint32_t> current,
+                  std::span<const uint32_t> previous, std::vector<uint8_t>& currentMatched,
                   std::vector<uint8_t>& previousMatched, std::vector<size_t>& partners) {
   constexpr size_t MaxInstances = 256;
-  if (current.empty() || current.size() > MaxInstances || previous.size() > MaxInstances)
-    return;
+  if (current.empty() || current.size() > MaxInstances || previous.size() > MaxInstances) return;
+  // one or two arrivals are no group
+  if (previous.empty() && current.size() < 3) return;
+  const auto& look = s_currentDraws[current.front()];
+  if (look.flat || look.indexed) return;
+  const auto unfit = [&look](const std::vector<DrawSummary>& draws, const std::vector<uint8_t>& matched) {
+    return [&draws, &matched, &look](uint32_t index) {
+      const auto& draw = draws[index];
+      return matched[index] || draw.indexed || has_name(draw.source) || draw.texture != look.texture || draw.attached;
+    };
+  };
+  if (std::ranges::any_of(current, unfit(s_currentDraws, currentMatched)) ||
+      std::ranges::any_of(previous, unfit(s_previousDraws, previousMatched))) return;
   const auto& first = s_currentFrameTransforms[current.front()];
-  if (first.flat || first.transform.indexedMatrices) return;
   const auto view = std::ranges::find_if(views, [&](const ViewCamera& v) {
     return v.viewport == first.transform.viewportIdentity && same_projection(v.projection, first.transform.projection);
   });
-  if (view == views.end() || !view->toPrevious || looks_elsewhere(view->projection, *view->toPrevious)) return;
-  const auto eligible = [&](const FrameTransformEntry& e) {
-    return !e.transform.indexedMatrices && !has_name(e.source) && e.identity.texture == first.identity.texture &&
-           !in_view_space(e.transform.position);
-  };
+  if (view == views.end() || !view->toPrevious || view->cut) return;
   const auto& oldLens = s_previousFrameTransforms[view->previousEntry].transform.projection;
-  for (const auto index : previous) {
-    const auto& e = s_previousFrameTransforms[index];
-    if (previousMatched[index] || !eligible(e) || !same_projection(oldLens, e.transform.projection)) return;
+  struct Known {
+    std::array<double, 3> place;
+    double tolerance;
+    bool tracked;
+  };
+  std::array<Known, MaxInstances> known;
+  for (size_t j = 0; j < previous.size(); ++j) {
+    auto& old = s_previousFrameTransforms[previous[j]];
+    if (!same_projection(oldLens, old.transform.projection)) return;
+    const bool tracking = old.relative && old.confidence == 2;
+    if (tracking) predict_track(views, old);
+    const auto& reference = tracking ? old.predictedPosition : old.transform.position;
+    known[j] = {{reference.m0.w(), reference.m1.w(), reference.m2.w()},
+                tracking && old.travelSquared > 1e-6f ? 0.01 : 0.001,
+                tracking};
   }
   std::array<size_t, MaxInstances> matches;
   std::array<bool, MaxInstances> used{};
@@ -1660,36 +1866,34 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
   size_t count = 0;
   for (size_t i = 0; i < current.size(); ++i) {
     const auto& e = s_currentFrameTransforms[current[i]];
-    if (currentMatched[current[i]] || !eligible(e) || !same_projection(view->projection, e.transform.projection))
-      return;
-    const auto predicted = view->toPrevious->after(Affine::from(e.transform.position));
-    const auto& rows = predicted.rows;
-    const double depth = std::abs(rows[2][3]);
+    if (!same_projection(view->projection, e.transform.projection)) return;
+    const auto& pose = e.transform.position;
+    const std::array<double, 3> fixed = view->toPrevious->origin_after(pose);
+    const std::array<double, 3> seen{pose.m0.w(), pose.m1.w(), pose.m2.w()};
+    const double depth = std::abs(fixed[2]);
     matches[i] = SIZE_MAX;
     for (size_t j = 0; j < previous.size(); ++j) {
-      const auto& old = s_previousFrameTransforms[previous[j]];
-      const auto& before = old.transform.position;
-      const bool tracking = old.relative && old.confidence == 2;
-      const auto& reference = tracking ? old.predictedPosition : before;
-      const auto& pose = e.transform.position;
-      const double dx = (tracking ? pose.m0.w() : rows[0][3]) - reference.m0.w();
-      const double dy = (tracking ? pose.m1.w() : rows[1][3]) - reference.m1.w();
-      const double dz = (tracking ? pose.m2.w() : rows[2][3]) - reference.m2.w();
-      const double tolerance = (tracking && old.travelSquared > 1e-6f ? 0.01 : 0.001) * depth;
+      const auto& old = known[j];
+      const auto& place = old.tracked ? seen : fixed;
+      const double tolerance = old.tolerance * depth;
+      const double dx = place[0] - old.place[0];
+      // nearly all of them are too far away in one direction already
+      if (std::abs(dx) > tolerance * 1.001) continue;
+      const double dy = place[1] - old.place[1];
+      const double dz = place[2] - old.place[2];
       if (!(dx * dx + dy * dy + dz * dz < tolerance * tolerance)) continue;
       if (matches[i] != SIZE_MAX || used[j]) return;
       matches[i] = previous[j];
-      tracked[i] = tracking;
+      tracked[i] = old.tracked;
       used[j] = true;
       ++count;
     }
     if (matches[i] == SIZE_MAX) {
-      arrivals[i] = outside_view(oldLens, predicted);
+      arrivals[i] = outside_view(oldLens, fixed);
       if (previous.empty() && !arrivals[i]) return;
     }
   }
   if (previous.empty()) {
-    if (current.size() < 3) return;
     // a whole group can enter the view at once
     for (const auto index : current) s_currentFrameTransforms[index].followsCamera = true;
     return;
@@ -1711,10 +1915,613 @@ void pair_scenery(const std::vector<ViewCamera>& views, std::span<const size_t> 
   const auto& forward = view->toCurrent;
   for (size_t j = 0; j < previous.size(); ++j) {
     const auto& pose = s_previousFrameTransforms[previous[j]].transform.position;
-    if (!used[j] && forward && outside_view(view->projection, forward->after(Affine::from(pose)))) {
+    if (!used[j] && forward && outside_view(view->projection, forward->origin_after(pose))) {
       previousMatched[previous[j]] = 1;
     }
   }
+}
+
+// A draw of a crowd of look-alikes. Those of the previous frame are where they are expected by now.
+struct CrowdDraw {
+  Mat3x4<float> pose{};
+  HashType texture = 0;
+  uint32_t draw = 0;
+};
+
+// Those of a crowd that are still looked at, in the order of their place on the axis of the search. Every value has an
+// array of its own, so that the compiler can compare several draws at once.
+struct CrowdLane {
+  static constexpr size_t Block = 64;
+
+  std::array<std::vector<float>, 3> place;
+  // the square of how far off its expected place it can be, infinity if that is not known
+  std::vector<float> stray;
+  std::vector<uint32_t> draw;
+  // Where it is in its crowd.
+  std::vector<uint32_t> number;
+
+  [[nodiscard]] size_t size() const noexcept { return draw.size(); }
+  void resize(size_t size) {
+    for (auto& axis : place) axis.resize(size);
+    stray.resize(size);
+    draw.resize(size);
+    number.resize(size);
+  }
+  void drop_matched(const std::vector<uint8_t>& matched) {
+    size_t kept = 0;
+    for (size_t i = 0; i < draw.size(); ++i) {
+      const bool keep = matched[draw[i]] == 0;
+      for (auto& axis : place) axis[kept] = axis[i];
+      stray[kept] = stray[i];
+      draw[kept] = draw[i];
+      number[kept] = number[i];
+      kept += keep ? 1 : 0;
+    }
+    resize(kept);
+  }
+  // Marks which draws of a block are not known to be too far from there, or gone. False if there are none.
+  bool mark_close(size_t begin, size_t count, const std::array<float, 3>& from, float tooFar, bool settled,
+                  std::array<uint32_t, Block>& marks) const noexcept {
+    const float* x = place[0].data() + begin;
+    const float* y = place[1].data() + begin;
+    const float* z = place[2].data() + begin;
+    const float* gone = stray.data() + begin;
+    const auto [fromX, fromY, fromZ] = from;
+    const uint32_t anywhere = settled ? 0 : 1;
+    uint32_t any = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const float dx = fromX - x[i];
+      const float dy = fromY - y[i];
+      const float dz = fromZ - z[i];
+      const float off = dx * dx + dy * dy + dz * dz;
+      // A NaN is not known to be anything.
+      const uint32_t mark = static_cast<uint32_t>(!(off > tooFar)) &
+                            (anywhere | static_cast<uint32_t>(!(off > gone[i])));
+      marks[i] = mark;
+      any |= mark;
+    }
+    return any != 0;
+  }
+};
+
+// transform_match_distance_squared, but only as exact as a float, for the compiler to vectorize.
+float rough_match_distance_squared(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
+  std::array<float, 4> sums{};
+  for (size_t column = 0; column < 4; ++column) {
+    const float x = current.m0[column] - previous.m0[column];
+    const float y = current.m1[column] - previous.m1[column];
+    const float z = current.m2[column] - previous.m2[column];
+    sums[column] = x * x + y * y + z * z;
+  }
+  return (sums[0] + sums[1]) + (sums[2] + sums[3]);
+}
+
+// A number that sorts like that finite place.
+uint32_t sortable(float place) noexcept {
+  const auto bits = std::bit_cast<uint32_t>(place == 0.f ? 0.f : place);
+  return (bits >> 31) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+// What is known to move is about where it was expected, even if it turned back, or gone.
+double stray_limit(const FrameTransformEntry& previous, double nearby) noexcept {
+  if (!previous.confidence) return std::numeric_limits<double>::infinity();
+  return std::max(nearby, 2.0 * std::sqrt(dot3(previous.velocity, previous.velocity)) * s_stepRetraces);
+}
+
+bool is_gone(const FrameTransformEntry& previous, const FrameTransformEntry& current, double nearby) noexcept {
+  const auto& expected = previous.predictedPosition;
+  const auto& found = current.transform.position;
+  const std::array<float, 3> off{found.m0.w() - expected.m0.w(), found.m1.w() - expected.m1.w(),
+                                 found.m2.w() - expected.m2.w()};
+  return std::sqrt(dot3(off, off)) > stray_limit(previous, nearby);
+}
+
+// Pairs those of two groups of look-alikes that have no partner yet.
+void match_look_alikes(const std::vector<ViewCamera>& views, std::span<const uint32_t> currentGroup,
+                       std::span<const uint32_t> previousGroup, bool allowOrderedFallback,
+                       std::vector<uint8_t>& currentMatched, std::vector<uint8_t>& previousMatched,
+                       std::vector<size_t>& partners) {
+  // Up to this many pairs are simply all compared, and up to this many are listed without a look at their places.
+  constexpr size_t AllPairsLimit = 1024;
+  constexpr size_t UnplacedPairsLimit = 64;
+  // Bounds the comparisons for indexed groups, which have no single translation to search by.
+  constexpr size_t MaximumAssignmentEdges = 16384;
+  // Bounds a step of the search for the others. Only a swarm in one place reaches it, which is the CPU-deformed shape
+  // the ordered fallback exists for.
+  constexpr size_t MaximumStepEdges = 65536;
+  constexpr size_t MaximumStepPairs = 4 * MaximumStepEdges;
+  constexpr double Everywhere = std::numeric_limits<double>::infinity();
+
+  static std::vector<uint32_t> currentAlone;
+  static std::vector<uint32_t> previousAlone;
+  const auto list_alone = [](std::span<const uint32_t> group, const std::vector<uint8_t>& matched,
+                             std::vector<uint32_t>& alone) {
+    alone.clear();
+    for (const uint32_t draw : group) {
+      if (!matched[draw]) alone.push_back(draw);
+    }
+    return !alone.empty();
+  };
+  if (!list_alone(currentGroup, currentMatched, currentAlone) ||
+      !list_alone(previousGroup, previousMatched, previousAlone)) {
+    return;
+  }
+  const auto pair = [&](uint32_t previous, uint32_t current) {
+    partners[current] = previous;
+    previousMatched[previous] = 1;
+    currentMatched[current] = 1;
+  };
+
+  // A unique draw has no identity ambiguity. Keep the conservative
+  // interpolation fallback for malformed/non-finite matrices.
+  if (previousAlone.size() == 1 && currentAlone.size() == 1) {
+    if (!different_objects(s_previousDraws[previousAlone.front()], s_currentDraws[currentAlone.front()])) {
+      pair(previousAlone.front(), currentAlone.front());
+    }
+    return;
+  }
+
+  const auto orderedFallback = [&] {
+    // a changed batch size shifts draw indices across unrelated objects
+    if (!allowOrderedFallback || previousAlone.size() != currentAlone.size()) {
+      return;
+    }
+    for (size_t i = 0; i < currentAlone.size(); ++i) {
+      // Submission order shifts when the transparent sort reorders or culling drops an
+      // instance; leave over-gate pairs unmatched so they snap instead of sweeping.
+      if (different_objects(s_previousDraws[previousAlone[i]], s_currentDraws[currentAlone[i]])) {
+        continue;
+      }
+      const auto& previousEntry = s_previousFrameTransforms[previousAlone[i]];
+      const auto& currentEntry = s_currentFrameTransforms[currentAlone[i]];
+      if (currentEntry.flat ? !continues(previousEntry, currentEntry)
+                            : !previousEntry.transform.indexedMatrices && !currentEntry.transform.indexedMatrices &&
+                                  !within_raw_motion_gate(previousEntry.transform.position,
+                                                          currentEntry.transform.position)) {
+        continue;
+      }
+      pair(previousAlone[i], currentAlone[i]);
+    }
+  };
+
+  const size_t allPairs = previousAlone.size() * currentAlone.size();
+  const auto indexed = [](const std::vector<DrawSummary>& draws) {
+    return [&draws](uint32_t draw) { return draws[draw].indexed; };
+  };
+  const bool anyIndexed = std::ranges::any_of(currentAlone, indexed(s_currentDraws)) ||
+                          std::ranges::any_of(previousAlone, indexed(s_previousDraws));
+  const bool searches = !anyIndexed && allPairs > AllPairsLimit;
+  if (!searches && allPairs > MaximumAssignmentEdges) {
+    orderedFallback();
+    return;
+  }
+
+  // Previous entries are matched against their predicted position, so look for them there
+  // (see snapshot_match_distance_squared), along the axis that spreads them the most.
+  static std::vector<CrowdDraw> currentCrowd;
+  static std::vector<CrowdDraw> previousCrowd;
+  currentCrowd.clear();
+  previousCrowd.clear();
+  for (const uint32_t draw : currentAlone) {
+    currentCrowd.push_back({.pose = s_currentFrameTransforms[draw].transform.position,
+                            .texture = s_currentDraws[draw].texture,
+                            .draw = draw});
+  }
+  for (const uint32_t draw : previousAlone) {
+    auto& entry = s_previousFrameTransforms[draw];
+    predict_track(views, entry);
+    previousCrowd.push_back({.pose = entry.confidence ? entry.predictedPosition : entry.transform.position,
+                             .texture = s_previousDraws[draw].texture,
+                             .draw = draw});
+  }
+  const bool placed = !anyIndexed && allPairs > UnplacedPairsLimit;
+  const auto place = [placed](const CrowdDraw& draw) {
+    return placed ? std::array{draw.pose.m0.w(), draw.pose.m1.w(), draw.pose.m2.w()} : std::array<float, 3>{};
+  };
+  size_t axis = 0;
+  double spread = 0.0;
+  if (placed) {
+    std::array<double, 3> low{Everywhere, Everywhere, Everywhere};
+    std::array<double, 3> high{-Everywhere, -Everywhere, -Everywhere};
+    for (const auto& old : previousCrowd) {
+      const auto at = place(old);
+      for (size_t i = 0; i < 3; ++i) {
+        if (!std::isfinite(at[i])) continue;
+        low[i] = std::min(low[i], static_cast<double>(at[i]));
+        high[i] = std::max(high[i], static_cast<double>(at[i]));
+      }
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      if (high[i] - low[i] > spread) {
+        spread = high[i] - low[i];
+        axis = i;
+      }
+    }
+  }
+  static CrowdLane currentLane;
+  static CrowdLane previousLane;
+  // Without those that are nowhere on that axis.
+  const auto line_up = [&](const std::vector<CrowdDraw>& crowd, CrowdLane& lane) {
+    static std::vector<uint64_t> order;
+    order.clear();
+    for (uint32_t i = 0; i < crowd.size(); ++i) {
+      const float at = place(crowd[i])[axis];
+      if (std::isfinite(at)) order.push_back(uint64_t{sortable(at)} << 32 | i);
+    }
+    if (placed) std::sort(order.begin(), order.end());
+    lane.resize(order.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      const auto number = static_cast<uint32_t>(order[i]);
+      const auto at = place(crowd[number]);
+      for (size_t j = 0; j < 3; ++j) lane.place[j][i] = at[j];
+      lane.stray[i] = std::numeric_limits<float>::infinity();
+      lane.draw[i] = crowd[number].draw;
+      lane.number[i] = number;
+    }
+    return !order.empty();
+  };
+  if (!line_up(currentCrowd, currentLane) || !line_up(previousCrowd, previousLane)) {
+    return;
+  }
+  const double spacing = spread / static_cast<double>(previousLane.size());
+  const double nearby = spacing * 4.0;
+  if (searches) {
+    for (size_t i = 0; i < previousLane.size(); ++i) {
+      const double limit = stray_limit(s_previousFrameTransforms[previousLane.draw[i]], nearby);
+      previousLane.stray[i] = static_cast<float>(limit * limit * 1.001);
+    }
+  }
+  const size_t most = std::min(currentAlone.size(), previousAlone.size());
+  const auto mostFound = [&](size_t pairs) { return searches && pairs * 2 >= most; };
+
+  // Those that a step still looks at.
+  static CrowdLane waiting;
+  static CrowdLane available;
+  // The pairs that a step found, and their order: the bits of the distance, whether the textures differ, and which of
+  // the pairs it is.
+  static std::vector<uint64_t> edges;
+  static std::vector<uint64_t> nearestFirst;
+  constexpr uint64_t OtherTexture = uint64_t{1} << 31;
+  static_assert(MaximumStepEdges + 1 < OtherTexture);
+  const auto pair_key = [](uint32_t previous, uint32_t current) { return uint64_t{current} << 32 | previous; };
+  // The draws of a lane that are within reach of a place. It only moves on, as those places are in order as well.
+  struct Window {
+    size_t begin = 0;
+    size_t end = 0;
+
+    void move_to(const std::vector<float>& places, double at, double reach) noexcept {
+      while (begin < places.size() && places[begin] < at - reach) ++begin;
+      while (end < places.size() && places[end] <= at + reach) ++end;
+    }
+  };
+  // Lists the pairs of draws still alone whose distance is in that range. False if there are too many.
+  const auto gather = [&](float nearer, double reach, bool sameTextureOnly, bool settled) {
+    edges.clear();
+    nearestFirst.clear();
+    // The distance has the translation in it. A little more for how it was rounded.
+    const double window = reach * 1.001;
+    const float farthest = static_cast<float>(reach * reach);
+    const float tooFar = farthest * 1.001f + 1e-37f;
+    const auto& places = waiting.place[axis];
+    // The limits count all pairs within the window, also those with a previous draw that has a partner. The edges
+    // are only too many if another such pair comes after them, by the order of the draws and then of the lane.
+    uint64_t lastPair = 0;
+    if (waiting.size() * previousLane.size() > MaximumStepEdges) {
+      size_t pairs = 0;
+      Window all;
+      for (size_t w = 0; w < waiting.size(); ++w) {
+        all.move_to(previousLane.place[axis], places[w], window);
+        if (all.begin == all.end) continue;
+        pairs += all.end - all.begin;
+        if (pairs > MaximumStepPairs) return false;
+        lastPair = std::max(lastPair, pair_key(previousLane.draw[all.end - 1], waiting.draw[w]));
+      }
+    }
+    Window looked;
+    std::array<uint32_t, CrowdLane::Block> marks;
+    for (size_t w = 0; w < waiting.size(); ++w) {
+      looked.move_to(available.place[axis], places[w], window);
+      const std::array<float, 3> from{waiting.place[0][w], waiting.place[1][w], waiting.place[2][w]};
+      const auto& now = currentCrowd[waiting.number[w]];
+      const auto& currentEntry = s_currentFrameTransforms[now.draw];
+      for (size_t begin = looked.begin; begin < looked.end; begin += CrowdLane::Block) {
+        const size_t count = std::min(CrowdLane::Block, looked.end - begin);
+        if (!available.mark_close(begin, count, from, tooFar, settled, marks)) continue;
+        for (size_t i = 0; i < count; ++i) {
+          if (marks[i] == 0) continue;
+          const auto& old = previousCrowd[available.number[begin + i]];
+          const bool sameTexture = old.texture == now.texture;
+          if (sameTextureOnly && !sameTexture) continue;
+          if (!anyIndexed && rough_match_distance_squared(old.pose, now.pose) > tooFar) continue;
+          const auto& previousEntry = s_previousFrameTransforms[old.draw];
+          const float distance = anyIndexed ? snapshot_match_distance_squared(previousEntry, currentEntry.transform)
+                                            : transform_match_distance_squared(old.pose, now.pose);
+          if (!std::isfinite(distance) || distance <= nearer || distance > farthest) continue;
+          if (settled && is_gone(previousEntry, currentEntry, nearby)) continue;
+          // Drop pairs past the translation gate (`<=` also drops a NaN delta): they can only
+          // render as a snap, and matching them steals a neighbor's true partner.
+          if (!currentEntry.flat && !previousEntry.transform.indexedMatrices &&
+              !currentEntry.transform.indexedMatrices &&
+              !within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
+            continue;
+          }
+          if (different_objects(s_previousDraws[old.draw], s_currentDraws[now.draw]) ||
+              (currentEntry.flat && !continues(previousEntry, currentEntry))) {
+            continue;
+          }
+          nearestFirst.push_back(uint64_t{std::bit_cast<uint32_t>(distance)} << 32 |
+                                 (sameTexture ? 0 : OtherTexture) | edges.size());
+          edges.push_back(pair_key(old.draw, now.draw));
+          if (edges.size() > MaximumStepEdges + 1) return false;
+        }
+      }
+    }
+    return edges.size() <= MaximumStepEdges || std::ranges::find(edges, lastPair) != edges.end();
+  };
+
+  // Draws that are closer together than this are listed at once, as the square of a step would be no normal float.
+  const bool steps = spread > (searches ? 0.0 : 1e-12);
+  static std::vector<uint64_t> ties;
+  struct Assignment {
+    size_t pairs = 0;
+    double cost = 0.0;
+    bool sameTextures = true;
+    bool tooMany = false;
+  };
+  // Pairs the nearest draws first. Nearly all of them are close to where they are expected, so look there, and
+  // further away only for those that are left. Gives up once it costs as much as `worth`.
+  const auto assign = [&](bool sameTextureFirst, double worth) {
+    Assignment done;
+    for (int pass = sameTextureFirst ? 0 : 1; pass < 2; ++pass) {
+      waiting = currentLane;
+      available = previousLane;
+      size_t dropped = 0;
+      float nearer = -1.f;
+      double reach = steps ? spacing / 16.0 : Everywhere;
+      while (done.pairs < most) {
+        if (dropped != done.pairs) {
+          waiting.drop_matched(currentMatched);
+          available.drop_matched(previousMatched);
+          dropped = done.pairs;
+        }
+        if (!gather(nearer, reach, pass == 0, reach > nearby && mostFound(done.pairs))) {
+          done.tooMany = true;
+          return done;
+        }
+        std::sort(nearestFirst.begin(), nearestFirst.end());
+        for (size_t i = 0; i < nearestFirst.size();) {
+          const uint64_t rank = nearestFirst[i] / OtherTexture;
+          // Co-located layers tie on distance; keep each on the texture it had, and those in the order of their draws.
+          ties.clear();
+          for (; i < nearestFirst.size() && nearestFirst[i] / OtherTexture == rank; ++i) {
+            const uint64_t edge = edges[nearestFirst[i] % OtherTexture];
+            if (!previousMatched[static_cast<uint32_t>(edge)] && !currentMatched[edge >> 32]) ties.push_back(edge);
+          }
+          if (ties.size() > 1) std::sort(ties.begin(), ties.end());
+          for (const uint64_t edge : ties) {
+            const auto previous = static_cast<uint32_t>(edge);
+            const auto current = static_cast<uint32_t>(edge >> 32);
+            if (previousMatched[previous] || currentMatched[current]) continue;
+            pair(previous, current);
+            done.cost += std::bit_cast<float>(static_cast<uint32_t>(rank >> 1));
+            done.sameTextures = done.sameTextures && (rank & 1) == 0;
+            ++done.pairs;
+            if (done.cost >= worth || done.pairs == most) return done;
+          }
+        }
+        if (reach == Everywhere) break;
+        nearer = static_cast<float>(reach * reach);
+        reach = reach < spread ? reach * 4.0 : Everywhere;
+      }
+    }
+    return done;
+  };
+  const auto unassign = [&] {
+    for (const uint32_t current : currentAlone) {
+      if (currentMatched[current]) {
+        previousMatched[partners[current]] = 0;
+        currentMatched[current] = 0;
+        partners[current] = SIZE_MAX;
+      }
+    }
+  };
+  const auto nearest = assign(false, Everywhere);
+  if (nearest.tooMany) {
+    unassign();
+    orderedFallback();
+    return;
+  }
+  // Nearest-first lets a flashing look-alike keep its own history, but look-alikes that keep
+  // their textures are told apart better by texture when that explains the motion with less.
+  // Draws left over after the texture pass must pair as nearest-first paired them.
+  // Where nearest-first kept all textures, the texture pass would only repeat it.
+  if (!nearest.sameTextures) {
+    static std::vector<size_t> nearestPrevious;
+    nearestPrevious.clear();
+    for (const uint32_t current : currentAlone) {
+      nearestPrevious.push_back(partners[current]);
+    }
+    unassign();
+    const auto textured = assign(true, nearest.cost);
+    bool better = !textured.tooMany && textured.pairs >= nearest.pairs && textured.cost < nearest.cost;
+    for (size_t i = 0; i < currentAlone.size() && better; ++i) {
+      const uint32_t current = currentAlone[i];
+      better = !currentMatched[current] || partners[current] == nearestPrevious[i] ||
+               s_previousDraws[partners[current]].texture == s_currentDraws[current].texture;
+    }
+    if (!better) {
+      unassign();
+      for (size_t i = 0; i < currentAlone.size(); ++i) {
+        if (nearestPrevious[i] != SIZE_MAX) pair(static_cast<uint32_t>(nearestPrevious[i]), currentAlone[i]);
+      }
+    }
+  }
+  if (mostFound(nearest.pairs)) {
+    // What is left is new, and no later guess may pair it with what is gone.
+    for (const uint32_t current : currentAlone) {
+      if (!has_name(s_currentDraws[current].source)) currentMatched[current] = 1;
+    }
+  }
+}
+
+// Finds out for each draw which one of the previous frame it was, or SIZE_MAX.
+void find_partners(std::vector<size_t>& partners) {
+  // Frame-persistent matching scratch: sized to the frame's draw count, so a
+  // stable scene performs no matching allocations at all after warm-up.
+  static std::vector<uint8_t> previousMatched;
+  static std::vector<uint8_t> currentMatched;
+  partners.assign(s_currentDraws.size(), SIZE_MAX);
+  previousMatched.assign(s_previousDraws.size(), 0);
+  // A draw that the guest keeps a picture of has no past.
+  currentMatched.clear();
+  for (const auto& draw : s_currentDraws) {
+    currentMatched.push_back(draw.kept ? 1 : 0);
+  }
+  s_currentLooks.build(s_currentDraws, &DrawSummary::look, [](uint32_t draw) { return !s_currentDraws[draw].owned; });
+  // The number of each look in the previous frame.
+  static std::vector<uint32_t> before;
+  before.clear();
+  for (uint32_t number = 0; number < s_currentLooks.size(); ++number) {
+    const HashType key = s_currentLooks.key(number);
+    s_lookOrder[key] = number;
+    before.push_back(s_previousLooks.find(key));
+  }
+
+  uint32_t placedDraws = 0;
+  const auto accept = [&](size_t previousIndex, size_t currentIndex) {
+    partners[currentIndex] = previousIndex;
+    previousMatched[previousIndex] = 1;
+    currentMatched[currentIndex] = 1;
+    ++placedDraws;
+  };
+  const auto reject = [&](size_t previousIndex, size_t currentIndex) {
+    previousMatched[previousIndex] = 1;
+    currentMatched[currentIndex] = 1;
+  };
+  static std::vector<PlacedDraw> currentPlaced;
+  static std::vector<PlacedDraw> previousPlaced;
+  // First what the names of the matrices tell, or their places in memory. A draw that has no look-alike needs no
+  // telling by its place.
+  const auto look = [](const FrameTransformEntry& entry) { return entry.identity.combined; };
+  const auto shape = [](const FrameTransformEntry& entry) {
+    return combine_identity(entry.identity.shape, entry.transform.viewportIdentity);
+  };
+  pair_panes(currentMatched, accept);
+  pair_objects(currentMatched, previousMatched, look, accept, reject);
+  const auto views = frame_interpolation_active() ? scenery_views(before) : std::vector<ViewCamera>{};
+  // Lists the draws that are known by a place in memory. False if that tells nothing: there are none, or several with
+  // one place.
+  const auto list_places = [](std::span<const uint32_t> group, const std::vector<DrawSummary>& draws,
+                              const std::vector<uint8_t>& matched, std::vector<PlacedDraw>& placed) {
+    placed.clear();
+    for (const uint32_t index : group) {
+      const uint64_t source = draws[index].source;
+      if (source != 0 && !has_name(source) && matched[index] == 0) {
+        if (!placed.empty() && placed.back().source == source) return false;
+        placed.push_back({.source = source, .draw = index});
+      }
+    }
+    std::ranges::sort(placed, {}, &PlacedDraw::source);
+    return !placed.empty();
+  };
+  // Draws of the scene whose look is new.
+  static std::vector<uint32_t> newLooks;
+  newLooks.clear();
+  // The groups have no draws in common, so each is done before the next one.
+  for (uint32_t number = 0; number < s_currentLooks.size(); ++number) {
+    const auto current = s_currentLooks[number];
+    if (before[number] == DrawGroups::None) {
+      pair_scenery(views, current, {}, currentMatched, previousMatched, partners);
+      for (const uint32_t draw : current) {
+        if (!s_currentDraws[draw].flat) newLooks.push_back(draw);
+      }
+      continue;
+    }
+    const auto previous = s_previousLooks[before[number]];
+    if (current.size() + previous.size() > 2) {
+      pair_scenery(views, current, previous, currentMatched, previousMatched, partners);
+      if (list_places(current, s_currentDraws, currentMatched, currentPlaced) &&
+          list_places(previous, s_previousDraws, previousMatched, previousPlaced)) {
+        pair_nearest_places(currentPlaced, previousPlaced, accept);
+      }
+    }
+    match_look_alikes(views, current, previous, false, currentMatched, previousMatched, partners);
+  }
+  // An object that changes its material (a star, a fade) is still the same.
+  pair_objects(currentMatched, previousMatched, shape, accept, reject);
+  list_placed_draws(s_currentDraws, s_currentFrameTransforms, currentMatched, false, Sources::Places, shape,
+                    currentPlaced);
+  previousPlaced.clear();
+  if (!currentPlaced.empty()) {
+    list_placed_draws(s_previousDraws, s_previousFrameTransforms, previousMatched, false, Sources::Places, shape,
+                      previousPlaced);
+  }
+  for (size_t c = 0, p = 0; c < currentPlaced.size() && p < previousPlaced.size();) {
+    const HashType group = std::max(currentPlaced[c].group, previousPlaced[p].group);
+    const auto run = [group](const std::vector<PlacedDraw>& placed, size_t& at) {
+      while (at < placed.size() && placed[at].group < group) {
+        ++at;
+      }
+      const size_t begin = at;
+      while (at < placed.size() && placed[at].group == group) {
+        ++at;
+      }
+      return std::span{placed}.subspan(begin, at - begin);
+    };
+    const auto currentRun = run(currentPlaced, c);
+    const auto previousRun = run(previousPlaced, p);
+    pair_nearest_places(currentRun, previousRun, accept);
+  }
+  // And so is one that changes its geometry, for another level of detail or an animation of its vertices. Any draw with
+  // its matrix knows where it was.
+  const auto view = [](const FrameTransformEntry& entry) { return entry.transform.viewportIdentity; };
+  list_placed_draws(s_currentDraws, s_currentFrameTransforms, currentMatched, false, Sources::Names, view,
+                    currentPlaced);
+  if (!currentPlaced.empty()) {
+    static std::vector<uint8_t> none;
+    none.assign(s_previousDraws.size(), 0);
+    list_placed_draws(s_previousDraws, s_previousFrameTransforms, none, false, Sources::Names, view, previousPlaced);
+  }
+  for (const auto& draw : currentPlaced) {
+    const auto place = [](const PlacedDraw& placed) { return std::pair{placed.group, placed.source}; };
+    for (const auto& known : std::ranges::equal_range(previousPlaced, place(draw), {}, place)) {
+      const auto& old = s_previousFrameTransforms[known.draw];
+      if (old.transform.indexedMatrices || !continues(old, s_currentFrameTransforms[draw.draw])) {
+        continue;
+      }
+      partners[draw.draw] = known.draw;
+      currentMatched[draw.draw] = 1;
+      ++placedDraws;
+      break;
+    }
+  }
+  s_diagPlaced.store(placedDraws, std::memory_order_relaxed);
+
+  // The rest by their material alone.
+  static DrawGroups currentStable;
+  static DrawGroups previousStable;
+  currentStable.build(s_currentDraws, &DrawSummary::stable, [](uint32_t draw) {
+    return !s_currentDraws[draw].flat && !s_currentDraws[draw].owned && currentMatched[draw] == 0;
+  });
+  if (currentStable.size() != 0 || !newLooks.empty()) {
+    previousStable.build(s_previousDraws, &DrawSummary::stable, [](uint32_t draw) {
+      return !s_previousDraws[draw].flat && !s_previousDraws[draw].owned && !s_previousDraws[draw].kept;
+    });
+  }
+  for (uint32_t number = 0; number < currentStable.size(); ++number) {
+    const uint32_t known = previousStable.find(currentStable.key(number));
+    if (known != DrawGroups::None) {
+      match_look_alikes(views, currentStable[number], previousStable[known], true, currentMatched, previousMatched,
+                        partners);
+    }
+  }
+
+  s_perspectiveCandidates = static_cast<uint32_t>(
+      std::ranges::count_if(s_currentDraws, [](const DrawSummary& draw) { return !draw.flat && !draw.owned; }));
+  s_perspectiveMatchable =
+      s_perspectiveCandidates - static_cast<uint32_t>(std::ranges::count_if(newLooks, [](uint32_t draw) {
+        return previousStable.find(s_currentDraws[draw].stable) == DrawGroups::None;
+      }));
 }
 
 void find_cameras(const std::vector<size_t>& partners) {
@@ -1725,10 +2532,10 @@ void find_cameras(const std::vector<size_t>& partners) {
   if (s_previousFrameTransforms.empty()) s_previousCameras.clear();
   s_cameras.clear();
   for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
-    const auto& entry = s_currentFrameTransforms[i];
-    if (entry.flat || partners[i] >= s_previousFrameTransforms.size()) {
+    if (s_currentDraws[i].flat || partners[i] >= s_previousFrameTransforms.size()) {
       continue;
     }
+    const auto& entry = s_currentFrameTransforms[i];
     const auto& current = entry.transform;
     const auto& previous = s_previousFrameTransforms[partners[i]].transform;
     auto camera = std::ranges::find_if(s_cameras, [&current](const ViewCamera& known) {
@@ -1743,7 +2550,10 @@ void find_cameras(const std::vector<size_t>& partners) {
       camera = s_cameras.end() - 1;
     }
     if (entry.solid && !current.indexedMatrices && !previous.indexedMatrices) {
-      camera->vote.add(previous.position, current.position, entry.vertices);
+      const uint32_t number = s_knownMotionOf.empty() ? UINT32_MAX : s_knownMotionOf[i];
+      const bool known = number != UINT32_MAX && s_knownMotions[number].partner == partners[i];
+      camera->vote.add(previous.position, current.position, entry.vertices,
+                       known ? &s_knownMotions[number].motion : nullptr);
     }
   }
   for (auto& camera : s_cameras) {
@@ -1774,18 +2584,14 @@ bool animation_reset(FrameTransformEntry& now, const FrameTransformEntry& old, c
   const auto raw = Affine::from(now.transform.position);
   const auto pose = toPrevious.after(raw);
   const auto before = Affine::from(old.transform.position);
-  double travel = 0., turn = 0., rawTravel = 0., rawTurn = 0., size = 0.;
+  double travel = 0., turn = 0., size = 0.;
   for (size_t i = 0; i < 3; ++i) {
     const auto delta = pose.rows[i][3] - before.rows[i][3];
     travel += delta * delta;
-    const auto fixed = raw.rows[i][3] - before.rows[i][3];
-    rawTravel += fixed * fixed;
     for (size_t j = 0; j < 3; ++j) {
       const auto axis = before.rows[i][j];
       const auto change = pose.rows[i][j] - axis;
       turn += change * change;
-      const auto rawChange = raw.rows[i][j] - axis;
-      rawTurn += rawChange * rawChange;
       size += axis * axis;
     }
   }
@@ -1796,8 +2602,19 @@ bool animation_reset(FrameTransformEntry& now, const FrameTransformEntry& old, c
   const auto jumped = [](float previous, float current, float minimum) {
     return previous > 1e-10f && current > minimum && current > 64.f * 64.f * previous;
   };
-  return (rawTravel > depth * depth / 9. && jumped(old.travelSquared, now.travelSquared, 1.f / 9.f)) ||
-         (rawTurn > size / 6. && jumped(old.turnSquared, now.turnSquared, 1.f / 6.f));
+  const bool traveled = jumped(old.travelSquared, now.travelSquared, 1.f / 9.f);
+  const bool turned = jumped(old.turnSquared, now.turnSquared, 1.f / 6.f);
+  if (!traveled && !turned) return false;
+  double rawTravel = 0., rawTurn = 0.;
+  for (size_t i = 0; i < 3; ++i) {
+    const auto fixed = raw.rows[i][3] - before.rows[i][3];
+    rawTravel += fixed * fixed;
+    for (size_t j = 0; j < 3; ++j) {
+      const auto rawChange = raw.rows[i][j] - before.rows[i][j];
+      rawTurn += rawChange * rawChange;
+    }
+  }
+  return (traveled && rawTravel > depth * depth / 9.) || (turned && rawTurn > size / 6.);
 }
 
 constexpr uint32_t NoQuad = UINT32_MAX;
@@ -1851,8 +2668,6 @@ struct QuadKey {
       error = score;
     }
   }
-
-  auto operator<=>(const QuadKey&) const = default;
 };
 
 void pair_billboards(std::span<QuadKey> current, std::span<QuadKey> previous) {
@@ -1948,22 +2763,28 @@ void pair_quads(std::vector<size_t>& partners) {
   const auto list = [](const std::vector<RecordedQuad>& quads, const std::vector<FrameTransformEntry>& entries,
                        std::vector<QuadKey>& keys, bool isCurrent) {
     keys.clear();
+    const RecordedQuad* last = nullptr;
+    HashType lastKey = 0;
     for (uint32_t i = 0; i < quads.size(); ++i) {
       const auto& quad = quads[i];
       const auto& entry = entries[quad.draw];
       if (entry.kept) continue;
       auto key = quad.key;
-      if (quad.billboard) {
+      if (quad.billboard && last != nullptr && last->draw == quad.draw && last->key == quad.key) {
+        key = lastKey;
+      } else if (quad.billboard) {
         const auto* lens = &entry.transform.projection;
         const auto* camera = isCurrent ? camera_of(entry.transform) : nullptr;
         if (camera && same_projection(camera->projection, *lens)) {
           lens = &s_previousFrameTransforms[camera->previousEntry].transform.projection;
         }
         key = xxh3_hash_s(lens, sizeof(*lens), key);
+        last = &quad;
+        lastKey = key;
       }
       keys.push_back({.key = key, .quad = i});
     }
-    std::ranges::sort(keys);
+    std::ranges::sort(keys, {}, [](const QuadKey& quad) { return std::pair{quad.key, quad.quad}; });
   };
   list(s_blocks.quads, s_currentFrameTransforms, current, true);
   list(s_previousBlocks.quads, s_previousFrameTransforms, previous, false);
@@ -2026,8 +2847,8 @@ Corners blend_corners(const Corners& from, const Corners& to, float weight) noex
 bool moves(const FrameTransformSnapshot& current, const PreparedTransformInterpolation& prepared,
            const std::vector<PreparedAffinePair>& pairs) noexcept {
   if (prepared.previousProjectionEntry < s_previousFrameTransforms.size() &&
-      std::memcmp(&s_previousFrameTransforms[prepared.previousProjectionEntry].transform.projection,
-                  &current.projection, sizeof(current.projection)) != 0) {
+      !same_projection(s_previousFrameTransforms[prepared.previousProjectionEntry].transform.projection,
+                       current.projection)) {
     return true;
   }
   const auto differs = [&](size_t pair) {
@@ -2122,12 +2943,15 @@ void blend_direct(const RecordedBlock& block, const RecordedBlock& before, float
       for (size_t axis = 0; axis < 3; ++axis) {
         const auto offset = i + axis * sizeof(T);
         const float a = read_bits<T>(old + start + offset), b = read_bits<T>(now + start + offset);
-        float value = std::lerp(a, b, weight);
+        const float value = std::lerp(a, b, weight);
+        T encoded;
         if constexpr (std::is_integral_v<T>) {
-          value = std::clamp(std::nearbyint(value), float(std::numeric_limits<T>::lowest()),
-                             float(std::numeric_limits<T>::max()));
+          // lrint is an instruction everywhere, and nearbyint a slow call without sse4
+          encoded = static_cast<T>(std::lrint(std::clamp(value, float(std::numeric_limits<T>::lowest()),
+                                                         float(std::numeric_limits<T>::max()))));
+        } else {
+          encoded = value;
         }
-        auto encoded = static_cast<T>(value);
         if constexpr (sizeof(T) > 1) encoded = bswap(encoded);
         std::memcpy(bytes.data() + offset, &encoded, sizeof(encoded));
       }
@@ -2147,14 +2971,7 @@ bool same_direct_layout(const RecordedBlock& block, const RecordedBlock& before)
 // A draw that looks different between the two frames.
 struct BlendedDraw {
   uint32_t draw = 0;
-  // Something in its block changes: its transforms, or the rest.
-  bool block = false;
-  FieldBlender::Changes fields;
-  // Its reflections in the list of those that spin along with it.
-  uint32_t firstReflection = 0;
-  uint32_t reflections = 0;
-  // its vertices move
-  bool vertices = false;
+  DrawChanges changes;
   // Leads back from what the camera sees to the numbers in them.
   Mat3x4<float> toVertices{};
 };
@@ -2162,6 +2979,48 @@ struct BlendedDraw {
 struct SpinningReflection {
   uint16_t offset = 0;
   PreparedAffinePair pair;
+};
+// What changes in the block of a draw besides its transforms, found once for all pictures. Several threads may do so
+// at once, each with its own and for its own draw.
+struct ChangedFields {
+  FieldBlender blender;
+  FieldBlender::Changes fields;
+  std::vector<SpinningReflection> reflections;
+
+  void clear() noexcept {
+    blender.clear();
+    fields = {};
+    reflections.clear();
+  }
+  // Returns whether there is anything.
+  bool compare(size_t draw, size_t partner, bool spins) {
+    clear();
+    const auto& block = s_blocks.draws[draw];
+    const auto& before = s_previousBlocks.draws[partner];
+    const auto& description = s_blocks.fields[block.fields];
+    const uint8_t* const previousBytes = s_previousBlocks.bytes.data() + before.offset;
+    const uint8_t* const currentBytes = s_blocks.bytes.data() + block.offset;
+    const bool sameTextures = s_previousFrameTransforms[partner].identity.texture ==
+                              s_currentFrameTransforms[draw].identity.texture;
+    fields = blender.compare(description, previousBytes, currentBytes, s_previousBlocks.steps_of(before),
+                             s_blocks.steps_of(block), !spins, sameTextures);
+    const bool rigid = !s_currentFrameTransforms[draw].transform.indexedMatrices;
+    for (size_t i = 0; spins && rigid && i < description.textureMatricesUsed; ++i) {
+      const auto& matrix = description.textureMatrices[i];
+      if (matrix.coordinates) {
+        continue;
+      }
+      Mat3x4<float> from{};
+      Mat3x4<float> to{};
+      std::memcpy(static_cast<void*>(&from), previousBytes + matrix.offset, sizeof(from));
+      std::memcpy(static_cast<void*>(&to), currentBytes + matrix.offset, sizeof(to));
+      const auto pair = prepare_affine_pair(from, to);
+      if (pair.valid && !pair.identical) {
+        reflections.push_back({.offset = matrix.offset, .pair = pair});
+      }
+    }
+    return fields.count != 0 || !reflections.empty();
+  }
 };
 
 // Whether the bases of a draw's valid transforms turned past 90 degrees.
@@ -2173,6 +3032,47 @@ bool turned(const FrameTransformSnapshot& current, const PreparedTransformInterp
              : pairs[prepared.nonIndexedPairOffset].turned;
 }
 
+ChangedFields& field_scratch() {
+  static thread_local ChangedFields fields;
+  return fields;
+}
+
+DrawChanges draw_changes(size_t draw, size_t partner, const PreparedTransformInterpolation& prepared,
+                         const std::vector<PreparedAffinePair>& preparedPairs) {
+  const auto& entry = s_currentFrameTransforms[draw];
+  const auto& current = entry.transform;
+  const auto& block = s_blocks.draws[draw];
+  const bool knowsPrevious = s_previousBlocks.draws.size() == s_previousFrameTransforms.size();
+  DrawChanges moving;
+  const bool valid = current.indexedMatrices ? prepared.indexedValid
+                     : entry.owned           ? prepared.previousProjectionEntry != kNoPreparedPair
+                                             : (prepared.nonIndexedPairOffset != kNoPreparedPair &&
+                                                preparedPairs[prepared.nonIndexedPairOffset].valid);
+  if (valid && knowsPrevious && partner < s_previousFrameTransforms.size() &&
+      s_previousFrameTransforms[partner].identity.pipeline == entry.identity.pipeline &&
+      s_previousBlocks.draws[partner].size == block.size) {
+    const auto& before = s_previousBlocks.draws[partner];
+    if (block.commands && !entry.kept && !entry.flat && !current.indexedMatrices &&
+        size_t{entry.vertices} * block.vertexStride == block.directBytes &&
+        s_previousFrameTransforms[partner].vertices == entry.vertices && same_direct_layout(block, before) &&
+        std::memcmp(s_blocks.vertices.data() + block.vertices, s_previousBlocks.vertices.data() + before.vertices,
+                    block.directBytes) != 0) {
+      const auto* camera = in_view_space(current.position) ? camera_of(current) : nullptr;
+      const auto* view = camera && camera->toPrevious && same_projection(camera->projection, current.projection)
+                             ? &*camera->toPrevious : nullptr;
+      with_position_type(block.position.compType, [&](auto type) {
+        moving.vertices = direct_motion<decltype(type)>(block, before, view);
+      });
+    }
+    moving.spins = !entry.owned && turned(current, prepared, preparedPairs);
+    moving.comparable = true;
+  }
+  // a moving transform already needs a block. the writer will compare the rest.
+  moving.block = (!(current.indexedMatrices && !prepared.indexedValid) && moves(current, prepared, preparedPairs)) ||
+                 (moving.comparable && field_scratch().compare(draw, partner, moving.spins));
+  return moving;
+}
+
 // `origins` has where each quad was in the previous frame, or where it is if it does not move. Returns whether anything
 // differs from the previous frame.
 bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, bool changesFrame,
@@ -2182,14 +3082,9 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
                           gfx::StagedBytes& uniforms, size_t alignment, std::vector<uint32_t>& copies,
                           gfx::StagedBytes& vertices, std::vector<uint32_t>& vertexCopies) {
   static std::vector<BlendedDraw> movingDraws;
-  static std::vector<SpinningReflection> reflections;
-  static FieldBlender fields;
   movingDraws.clear();
-  reflections.clear();
-  fields.clear();
   uint32_t changedDraws = 0;
   const size_t draws = s_blocks.draws.size();
-  const bool knowsPrevious = s_previousBlocks.draws.size() == s_previousFrameTransforms.size();
   copies.assign(draws * extraPictures, NoBlendedCopy);
   vertexCopies.assign(s_blocks.vertices.empty() ? 0 : draws * extraPictures, NoBlendedCopy);
   for (size_t draw = 0; draw < draws; ++draw) {
@@ -2198,61 +3093,18 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
     const auto& prepared = preparedTransforms[draw];
     const auto& block = s_blocks.draws[draw];
     BlendedDraw moving{.draw = static_cast<uint32_t>(draw)};
-    const bool valid = current.indexedMatrices ? prepared.indexedValid
-                       : entry.owned           ? prepared.previousProjectionEntry != kNoPreparedPair
-                                               : prepared.nonIndexedPairOffset != kNoPreparedPair &&
-                                           preparedPairs[prepared.nonIndexedPairOffset].valid;
     const size_t partner = partners[draw];
-    if (valid && knowsPrevious && partner < s_previousFrameTransforms.size() &&
-        s_previousFrameTransforms[partner].identity.pipeline == entry.identity.pipeline &&
-        s_previousBlocks.draws[partner].size == block.size) {
-      const auto& description = s_blocks.fields[block.fields];
-      const auto& before = s_previousBlocks.draws[partner];
-      if (block.commands && !entry.kept && !entry.flat && !current.indexedMatrices &&
-          size_t{entry.vertices} * block.vertexStride == block.directBytes &&
-          s_previousFrameTransforms[partner].vertices == entry.vertices && same_direct_layout(block, before) &&
-          std::memcmp(s_blocks.vertices.data() + block.vertices, s_previousBlocks.vertices.data() + before.vertices,
-                      block.directBytes) != 0) {
-        const auto* camera = in_view_space(current.position) ? camera_of(current) : nullptr;
-        const auto* view = camera && camera->toPrevious && same_projection(camera->projection, current.projection)
-                               ? &*camera->toPrevious : nullptr;
-        with_position_type(block.position.compType, [&](auto type) {
-          moving.vertices = direct_motion<decltype(type)>(block, before, view);
-        });
-      }
-      const uint8_t* const previousBytes = s_previousBlocks.bytes.data() + before.offset;
-      const uint8_t* const currentBytes = s_blocks.bytes.data() + block.offset;
-      const bool spins = !entry.owned && turned(current, prepared, preparedPairs);
-      const bool sameTextures = s_previousFrameTransforms[partner].identity.texture == entry.identity.texture;
-      moving.fields = fields.compare(description, previousBytes, currentBytes, s_previousBlocks.steps_of(before),
-                                     s_blocks.steps_of(block), !spins, sameTextures);
-      moving.firstReflection = static_cast<uint32_t>(reflections.size());
-      for (size_t i = 0; spins && !current.indexedMatrices && i < description.textureMatricesUsed; ++i) {
-        const auto& matrix = description.textureMatrices[i];
-        if (matrix.coordinates) {
-          continue;
-        }
-        Mat3x4<float> from{};
-        Mat3x4<float> to{};
-        std::memcpy(static_cast<void*>(&from), previousBytes + matrix.offset, sizeof(from));
-        std::memcpy(static_cast<void*>(&to), currentBytes + matrix.offset, sizeof(to));
-        const auto pair = prepare_affine_pair(from, to);
-        if (pair.valid && !pair.identical) {
-          reflections.push_back({.offset = matrix.offset, .pair = pair});
-        }
-      }
-      moving.reflections = static_cast<uint32_t>(reflections.size()) - moving.firstReflection;
-      changedDraws += moving.fields.count + moving.reflections != 0 ? 1u : 0u;
-    }
+    auto& change = moving.changes;
+    change = prepared.changes ? *prepared.changes : draw_changes(draw, partner, prepared, preparedPairs);
     if (entry.owned) {
       const std::span recordedQuads{s_blocks.quads.data() + block.firstQuad, block.quads};
       const bool moved = !std::ranges::equal(recordedQuads, std::span{origins}.subspan(block.firstQuad, block.quads),
                                              {}, &RecordedQuad::corners);
       const auto back = moved ? Affine::from(current.position).inverse() : std::nullopt;
-      moving.vertices = back.has_value();
+      change.vertices = back.has_value();
       if (back) moving.toVertices = back->to_float();
     }
-    if (moving.vertices && extraPictures) {
+    if (change.vertices && extraPictures) {
       const size_t each = block.commands ? AURORA_ALIGN(size_t{block.directBytes}, size_t{4})
                                          : size_t{block.quads} * 4 * block.vertexStride;
       if (const auto begin = vertices.reserve(each * extraPictures, 4, 0)) {
@@ -2260,13 +3112,11 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
           vertexCopies[picture * draws + draw] = static_cast<uint32_t>(*begin + picture * each);
         }
       } else {
-        moving.vertices = false;
+        change.vertices = false;
       }
     }
-    moving.block = moving.fields.count + moving.reflections != 0 ||
-                   (!(current.indexedMatrices && !prepared.indexedValid) && moves(current, prepared, preparedPairs));
-    if (!moving.block) {
-      if (moving.vertices) {
+    if (!change.block) {
+      if (change.vertices) {
         movingDraws.push_back(moving);
       }
       continue;
@@ -2277,8 +3127,10 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
       // draw does not move in between.
       const auto begin = uniforms.reserve(each * extraPictures, alignment, MaxUniformSize);
       if (!begin) {
-        moving.block = false;
-        if (moving.vertices) {
+        change.block = false;
+        // the next frame still wants to know how its textures moved
+        changedDraws += change.comparable && field_scratch().compare(draw, partner, change.spins) ? 1u : 0u;
+        if (change.vertices) {
           movingDraws.push_back(moving);
         }
         continue;
@@ -2289,9 +3141,8 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
     }
     movingDraws.push_back(moving);
   }
-  s_diagChanged.store(changedDraws, std::memory_order_relaxed);
 
-  const auto blend = [&](size_t index) {
+  const auto blend = [&](size_t index, ChangedFields& changes) {
     const auto& moving = movingDraws[index];
     const uint32_t draw = moving.draw;
     const auto& block = s_blocks.draws[draw];
@@ -2327,7 +3178,7 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
         vertices.write(offset + i * quadSize, quad.data(), quadSize);
       }
     };
-    if (moving.vertices) {
+    if (moving.changes.vertices) {
       for (size_t picture = 0; picture < extraPictures; ++picture) {
         write_vertices(weights[picture], vertexCopies[picture * draws + draw]);
       }
@@ -2335,8 +3186,14 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
         write_vertices(weights.back(), block.stagedVertices);
       }
     }
-    if (!moving.block) {
-      return;
+    if (!moving.changes.block) {
+      return false;
+    }
+    bool changed = false;
+    if (moving.changes.comparable) {
+      changed = changes.compare(draw, partners[draw], moving.changes.spins);
+    } else {
+      changes.clear();
     }
     const uint8_t* const recorded = s_blocks.bytes.data() + block.offset;
     // Complete in ordinary memory first: the staging is written once and in order.
@@ -2369,12 +3226,12 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
           write_slot(slot, prepared.indexedPairOffsets[slot]);
         }
       }
-      for (const auto& reflection : std::span{reflections}.subspan(moving.firstReflection, moving.reflections)) {
+      for (const auto& reflection : changes.reflections) {
         Mat3x4<float> matrix{};
         evaluate_affine_pair(reflection.pair, weight, matrix);
         put(reflection.offset, matrix);
       }
-      fields.write(moving.fields, recorded, weight, scratch.data());
+      changes.blender.write(changes.fields, recorded, weight, scratch.data());
       uniforms.write(offset, scratch.data(), block.size);
     };
     for (size_t picture = 0; picture < extraPictures; ++picture) {
@@ -2383,17 +3240,26 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
     if (changesFrame) {
       write_block(weights.back(), block.stagedOffset);
     }
+    return changed;
   };
-  // A handful of draws costs more to schedule than to blend. The pool stands in for std::execution::par, which libc++
-  // does not provide at all.
-  constexpr size_t FewDraws = 64;
-  if (movingDraws.size() < FewDraws) {
-    for (size_t i = 0; i < movingDraws.size(); ++i) {
-      blend(i);
-    }
+  std::atomic_uint32_t changedBlocks{0};
+  const auto write = [&](size_t begin, size_t end) {
+    auto& changes = field_scratch();
+    uint32_t count = 0;
+    for (size_t i = begin; i < end; ++i) count += blend(i, changes);
+    if (count) changedBlocks.fetch_add(count, std::memory_order_relaxed);
+  };
+  // waking the workers has to pay off, and it does so later if each draw only has one block to write
+  const bool light = extraPictures + changesFrame == 1 && s_blocks.vertices.empty();
+  if (movingDraws.size() < (light ? 128u : 64u)) {
+    if (!movingDraws.empty()) write(0, movingDraws.size());
   } else {
-    InterpolationWorkerPool::instance().run(movingDraws.size(), blend);
+    auto& pool = InterpolationWorkerPool::instance();
+    pool.start(movingDraws.size(), write);
+    pool.finish();
   }
+  changedDraws += changedBlocks.load(std::memory_order_relaxed);
+  s_diagChanged.store(changedDraws, std::memory_order_relaxed);
   return !movingDraws.empty();
 }
 
@@ -2508,402 +3374,15 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   const bool changesFrame = !weights.empty() && std::abs(weights.back() - 1.0f) > 1.0f - EndWeight;
   const bool blending = extraPictures != 0 || changesFrame;
   bool moves = false;
-  // Up to this many pairs are simply all compared.
-  constexpr size_t kAllPairsEdgeLimit = 1024;
-  // Bounds the comparisons for indexed groups, which have no single translation to search by.
-  constexpr size_t kMaximumAssignmentEdges = 16384;
-  // Bounds a step of the search for the others. Only a swarm in one place reaches it, which is the CPU-deformed shape
-  // the ordered fallback exists for.
-  constexpr size_t kMaximumStepEdges = 65536;
-  constexpr size_t kMaximumStepPairs = 4 * kMaximumStepEdges;
-
-  struct MatchEdge {
-    float distance = std::numeric_limits<float>::infinity();
-    bool sameTexture = false;
-    size_t previous = SIZE_MAX;
-    size_t current = SIZE_MAX;
-  };
-
-  // Frame-persistent matching scratch: sized to the frame's draw count, so a
-  // stable scene performs no matching allocations at all after warm-up.
   static std::vector<size_t> currentToPrevious;
-  static std::vector<uint8_t> previousMatched;
-  static std::vector<uint8_t> currentMatched;
-  static std::vector<size_t> groupCurrentIndices;
-  static std::vector<size_t> groupPreviousIndices;
-  static std::vector<MatchEdge> edges;
-  // The previous draws of a group by their place along one axis.
-  static std::vector<std::pair<double, size_t>> lane;
-  currentToPrevious.assign(s_currentFrameTransforms.size(), SIZE_MAX);
-  previousMatched.assign(s_previousFrameTransforms.size(), 0);
-  // A draw that the guest keeps a picture of has no past.
-  currentMatched.clear();
-  for (const auto& entry : s_currentFrameTransforms) {
-    currentMatched.push_back(entry.kept ? 1 : 0);
-  }
-
-  const auto matchGroups =
-      [&](const auto& currentGroups, const auto& previousGroups,
-          bool allowOrderedFallback) {
-    for (const auto& [signature, allCurrentIndices] : currentGroups) {
-      if (allCurrentIndices.empty()) {
-        continue;
-      }
-      const auto previousIt = previousGroups.find(signature);
-      if (previousIt == previousGroups.end() || previousIt->second.empty()) {
-        continue;
-      }
-      groupCurrentIndices.clear();
-      groupPreviousIndices.clear();
-      for (const size_t index : allCurrentIndices) {
-        if (!currentMatched[index]) {
-          groupCurrentIndices.push_back(index);
-        }
-      }
-      for (const size_t index : previousIt->second) {
-        if (!previousMatched[index]) {
-          groupPreviousIndices.push_back(index);
-        }
-      }
-      if (groupCurrentIndices.empty() || groupPreviousIndices.empty()) {
-        continue;
-      }
-
-      // A unique draw has no identity ambiguity. Keep the conservative
-      // interpolation fallback for malformed/non-finite matrices.
-      if (groupPreviousIndices.size() == 1 && groupCurrentIndices.size() == 1) {
-        if (different_objects(s_previousFrameTransforms[groupPreviousIndices.front()],
-                              s_currentFrameTransforms[groupCurrentIndices.front()])) {
-          continue;
-        }
-        currentToPrevious[groupCurrentIndices.front()] = groupPreviousIndices.front();
-        previousMatched[groupPreviousIndices.front()] = 1;
-        currentMatched[groupCurrentIndices.front()] = 1;
-        continue;
-      }
-
-      // Drop pairs past the translation gate (`<=` also drops a NaN delta): they can only
-      // render as a snap, and matching them steals a neighbor's true partner.
-      const auto appendEdge = [&](size_t previousIndex, size_t currentIndex, float nearer, float reach) {
-        const auto& previousEntry = s_previousFrameTransforms[previousIndex];
-        const auto& currentEntry = s_currentFrameTransforms[currentIndex];
-        const auto& currentSnapshot = currentEntry.transform;
-        const float distance = snapshot_match_distance_squared(previousEntry, currentSnapshot);
-        if (!std::isfinite(distance) || distance <= nearer || distance > reach) {
-          return;
-        }
-        if (!currentEntry.flat && !previousEntry.transform.indexedMatrices && !currentSnapshot.indexedMatrices &&
-            !within_raw_motion_gate(previousEntry.transform.position, currentSnapshot.position)) {
-          return;
-        }
-        if (different_objects(previousEntry, currentEntry) ||
-            (currentEntry.flat && !continues(previousEntry, currentEntry))) {
-          return;
-        }
-        edges.push_back({
-            .distance = distance,
-            .sameTexture = previousEntry.identity.texture == currentEntry.identity.texture,
-            .previous = previousIndex,
-            .current = currentIndex,
-        });
-      };
-
-      const auto orderedFallback = [&] {
-        // a changed batch size shifts draw indices across unrelated objects
-        if (!allowOrderedFallback || groupPreviousIndices.size() != groupCurrentIndices.size()) {
-          return;
-        }
-        for (size_t i = 0; i < groupCurrentIndices.size(); ++i) {
-          // Submission order shifts when the transparent sort reorders or culling drops an
-          // instance; leave over-gate pairs unmatched so they snap instead of sweeping.
-          const auto& previousEntry = s_previousFrameTransforms[groupPreviousIndices[i]];
-          const auto& currentEntry = s_currentFrameTransforms[groupCurrentIndices[i]];
-          if (different_objects(previousEntry, currentEntry)) {
-            continue;
-          }
-          if (currentEntry.flat ? !continues(previousEntry, currentEntry)
-                                : !previousEntry.transform.indexedMatrices && !currentEntry.transform.indexedMatrices &&
-                                      !within_raw_motion_gate(previousEntry.transform.position,
-                                                              currentEntry.transform.position)) {
-            continue;
-          }
-          currentToPrevious[groupCurrentIndices[i]] = groupPreviousIndices[i];
-          previousMatched[groupPreviousIndices[i]] = 1;
-          currentMatched[groupCurrentIndices[i]] = 1;
-        }
-      };
-
-      const size_t allPairs = groupPreviousIndices.size() * groupCurrentIndices.size();
-      const auto indexed = [](const std::vector<FrameTransformEntry>& entries) {
-        return [&entries](size_t index) { return entries[index].transform.indexedMatrices != nullptr; };
-      };
-      const bool searches = allPairs > kAllPairsEdgeLimit &&
-                            std::ranges::none_of(groupCurrentIndices, indexed(s_currentFrameTransforms)) &&
-                            std::ranges::none_of(groupPreviousIndices, indexed(s_previousFrameTransforms));
-      if (!searches && allPairs > kMaximumAssignmentEdges) {
-        orderedFallback();
-        continue;
-      }
-      // Previous entries are matched against their predicted position, so look for them there
-      // (see snapshot_match_distance_squared), along the axis that spreads them the most.
-      size_t axis = 0;
-      double spread = 0.0;
-      const auto place = [&](const Mat3x4<float>& pose) {
-        return searches ? static_cast<double>(std::array{pose.m0.w(), pose.m1.w(), pose.m2.w()}[axis]) : 0.0;
-      };
-      const auto fillLane = [&] {
-        lane.clear();
-        for (const size_t index : groupPreviousIndices) {
-          const auto& entry = s_previousFrameTransforms[index];
-          const double at = place(entry.confidence ? entry.predictedPosition : entry.transform.position);
-          if (std::isfinite(at)) lane.emplace_back(at, index);
-        }
-        std::ranges::sort(lane);
-        return lane.empty() ? 0.0 : lane.back().first - lane.front().first;
-      };
-      if (searches) {
-        size_t widest = 0;
-        for (axis = 0; axis < 3; ++axis) {
-          if (const double width = fillLane(); width > spread) {
-            spread = width;
-            widest = axis;
-          }
-        }
-        axis = widest;
-      }
-      fillLane();
-      const double spacing = spread / static_cast<double>(lane.size());
-      const double nearby = spacing * 4.0;
-      const size_t most = std::min(groupCurrentIndices.size(), groupPreviousIndices.size());
-      const auto mostFound = [&](size_t pairs) { return searches && pairs * 2 >= most; };
-      // What is known to move is about where it was expected, even if it turned back, or gone.
-      const auto isGone = [&](const FrameTransformEntry& previous, const FrameTransformEntry& current) {
-        if (!previous.confidence) return false;
-        const auto& expected = previous.predictedPosition;
-        const auto& found = current.transform.position;
-        const std::array<float, 3> off{found.m0.w() - expected.m0.w(), found.m1.w() - expected.m1.w(),
-                                       found.m2.w() - expected.m2.w()};
-        const double turn = 2.0 * std::sqrt(dot3(previous.velocity, previous.velocity)) * s_stepRetraces;
-        return std::sqrt(dot3(off, off)) > std::max(nearby, turn);
-      };
-
-      // Lists the pairs of draws still alone whose distance is in that range. False if there are too many.
-      const auto gather = [&](float nearer, double reach, bool sameTextureOnly, bool settled) {
-        edges.clear();
-        size_t pairs = 0;
-        // The distance has the translation in it. A little more for how it was rounded.
-        const double window = reach * 1.001;
-        for (const size_t currentIndex : groupCurrentIndices) {
-          const auto& entry = s_currentFrameTransforms[currentIndex];
-          const double at = place(entry.transform.position);
-          if (currentMatched[currentIndex] || !std::isfinite(at)) continue;
-          for (auto it = std::ranges::lower_bound(lane, at - window, {}, &std::pair<double, size_t>::first);
-               it != lane.end() && it->first <= at + window; ++it) {
-            if (++pairs > kMaximumStepPairs || edges.size() > kMaximumStepEdges) return false;
-            const auto& previousEntry = s_previousFrameTransforms[it->second];
-            if (previousMatched[it->second] || (settled && isGone(previousEntry, entry)) ||
-                (sameTextureOnly && previousEntry.identity.texture != entry.identity.texture)) {
-              continue;
-            }
-            appendEdge(it->second, currentIndex, nearer, static_cast<float>(reach * reach));
-          }
-        }
-        return true;
-      };
-      bool tooMany = false;
-      // Pairs the nearest draws first. Nearly all of them are close to where they are expected, so look there, and
-      // further away only for those that are left.
-      const auto assign = [&](bool sameTextureFirst, double& cost) {
-        constexpr double Everywhere = std::numeric_limits<double>::infinity();
-        size_t pairs = 0;
-        cost = 0.0;
-        tooMany = false;
-        for (int pass = sameTextureFirst ? 0 : 1; pass < 2; ++pass) {
-          float nearer = -1.f;
-          double reach = spread > 0.0 ? spacing / 16.0 : Everywhere;
-          while (pairs < most) {
-            if (!gather(nearer, reach, pass == 0, reach > nearby && mostFound(pairs))) {
-              tooMany = true;
-              return pairs;
-            }
-            // Co-located layers tie on distance; keep each on the texture it had.
-            std::sort(edges.begin(), edges.end(), [](const MatchEdge& lhs, const MatchEdge& rhs) {
-              if (lhs.distance != rhs.distance) {
-                return lhs.distance < rhs.distance;
-              }
-              if (lhs.sameTexture != rhs.sameTexture) return lhs.sameTexture;
-              if (lhs.current != rhs.current) return lhs.current < rhs.current;
-              return lhs.previous < rhs.previous;
-            });
-            for (const auto& edge : edges) {
-              if (previousMatched[edge.previous] || currentMatched[edge.current]) {
-                continue;
-              }
-              currentToPrevious[edge.current] = edge.previous;
-              previousMatched[edge.previous] = 1;
-              currentMatched[edge.current] = 1;
-              cost += edge.distance;
-              ++pairs;
-            }
-            if (reach == Everywhere) break;
-            nearer = static_cast<float>(reach * reach);
-            reach = reach < spread ? reach * 4.0 : Everywhere;
-          }
-        }
-        return pairs;
-      };
-      const auto unassign = [&] {
-        for (const size_t currentIndex : groupCurrentIndices) {
-          if (currentMatched[currentIndex]) {
-            previousMatched[currentToPrevious[currentIndex]] = 0;
-            currentMatched[currentIndex] = 0;
-            currentToPrevious[currentIndex] = SIZE_MAX;
-          }
-        }
-      };
-      double nearestCost = 0.0;
-      const size_t nearestPairs = assign(false, nearestCost);
-      if (tooMany) {
-        unassign();
-        orderedFallback();
-        continue;
-      }
-      // Nearest-first lets a flashing look-alike keep its own history, but look-alikes that keep
-      // their textures are told apart better by texture when that explains the motion with less.
-      // Draws left over after the texture pass must pair as nearest-first paired them.
-      const auto otherTexture = [&](const std::vector<FrameTransformEntry>& entries) {
-        return [&](size_t index) {
-          return entries[index].identity.texture !=
-                 s_currentFrameTransforms[groupCurrentIndices.front()].identity.texture;
-        };
-      };
-      if (std::ranges::any_of(groupCurrentIndices, otherTexture(s_currentFrameTransforms)) ||
-          std::ranges::any_of(groupPreviousIndices, otherTexture(s_previousFrameTransforms))) {
-        static std::vector<size_t> nearestPrevious;
-        nearestPrevious.clear();
-        for (const size_t currentIndex : groupCurrentIndices) {
-          nearestPrevious.push_back(currentToPrevious[currentIndex]);
-        }
-        unassign();
-        double sameTextureCost = 0.0;
-        const size_t sameTexturePairs = assign(true, sameTextureCost);
-        bool leftoversAgree = true;
-        for (size_t i = 0; i < groupCurrentIndices.size() && leftoversAgree; ++i) {
-          const size_t currentIndex = groupCurrentIndices[i];
-          const size_t previousIndex = currentToPrevious[currentIndex];
-          leftoversAgree = !currentMatched[currentIndex] || previousIndex == nearestPrevious[i] ||
-                           s_previousFrameTransforms[previousIndex].identity.texture ==
-                               s_currentFrameTransforms[currentIndex].identity.texture;
-        }
-        if (tooMany || !leftoversAgree || sameTexturePairs < nearestPairs || sameTextureCost >= nearestCost) {
-          unassign();
-          assign(false, nearestCost);
-        }
-      }
-      if (mostFound(nearestPairs)) {
-        // What is left is new, and no later guess may pair it with what is gone.
-        for (const size_t currentIndex : groupCurrentIndices) {
-          if (!has_name(s_currentFrameTransforms[currentIndex].source)) currentMatched[currentIndex] = 1;
-        }
-      }
-    }
-  };
-  uint32_t placedDraws = 0;
-  const auto accept = [&](size_t previousIndex, size_t currentIndex) {
-    currentToPrevious[currentIndex] = previousIndex;
-    previousMatched[previousIndex] = 1;
-    currentMatched[currentIndex] = 1;
-    ++placedDraws;
-  };
-  const auto reject = [&](size_t previousIndex, size_t currentIndex) {
-    previousMatched[previousIndex] = 1;
-    currentMatched[currentIndex] = 1;
-  };
-  static std::vector<PlacedDraw> currentPlaced;
-  static std::vector<PlacedDraw> previousPlaced;
-  // First what the names of the matrices tell, or their places in memory. A draw that has no look-alike needs no
-  // telling by its place.
-  const auto look = [](const FrameTransformEntry& entry) { return entry.identity.combined; };
-  const auto shape = [](const FrameTransformEntry& entry) { return entry.identity.shape; };
-  pair_panes(currentMatched, previousMatched, accept);
-  pair_objects(currentMatched, previousMatched, look, accept, reject);
-  const auto views = frame_interpolation_active() ? scenery_views() : std::vector<ViewCamera>{};
-  predict_tracks(views);
-  for (const auto& [signature, currentIndices] : s_currentTransformIndices) {
-    if (currentIndices.empty()) {
-      continue;
-    }
-    const auto previousIndices = s_previousTransformIndices.find(signature);
-    if (previousIndices == s_previousTransformIndices.end() || previousIndices->second.empty()) {
-      pair_scenery(views, currentIndices, {}, currentMatched, previousMatched, currentToPrevious);
-      continue;
-    }
-    if (currentIndices.size() + previousIndices->second.size() == 2) continue;
-    pair_scenery(views, currentIndices, previousIndices->second, currentMatched, previousMatched, currentToPrevious);
-    const auto list = [](const std::vector<size_t>& indices, const std::vector<FrameTransformEntry>& entries,
-                         const std::vector<uint8_t>& matched, std::vector<PlacedDraw>& placed) {
-      placed.clear();
-      for (const size_t index : indices) {
-        if (entries[index].source != 0 && !has_name(entries[index].source) && matched[index] == 0) {
-          placed.push_back({.source = entries[index].source, .draw = index});
-        }
-      }
-      std::ranges::sort(placed, {}, &PlacedDraw::source);
-    };
-    list(currentIndices, s_currentFrameTransforms, currentMatched, currentPlaced);
-    list(previousIndices->second, s_previousFrameTransforms, previousMatched, previousPlaced);
-    pair_nearest_places(currentPlaced, previousPlaced, accept);
-  }
-  matchGroups(s_currentTransformIndices, s_previousTransformIndices, false);
-  // An object that changes its material (a star, a fade) is still the same.
-  pair_objects(currentMatched, previousMatched, shape, accept, reject);
-  list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Places, shape, currentPlaced);
-  list_placed_draws(s_previousFrameTransforms, previousMatched, false, Sources::Places, shape, previousPlaced);
-  for (size_t c = 0, p = 0; c < currentPlaced.size() && p < previousPlaced.size();) {
-    const HashType group = std::max(currentPlaced[c].group, previousPlaced[p].group);
-    const auto run = [group](const std::vector<PlacedDraw>& placed, size_t& at) {
-      while (at < placed.size() && placed[at].group < group) {
-        ++at;
-      }
-      const size_t begin = at;
-      while (at < placed.size() && placed[at].group == group) {
-        ++at;
-      }
-      return std::span{placed}.subspan(begin, at - begin);
-    };
-    const auto currentRun = run(currentPlaced, c);
-    const auto previousRun = run(previousPlaced, p);
-    pair_nearest_places(currentRun, previousRun, accept);
-  }
-  // And so is one that changes its geometry, for another level of detail or an animation of its vertices. Any draw with
-  // its matrix knows where it was.
-  const auto view = [](const FrameTransformEntry& entry) { return entry.transform.viewportIdentity; };
-  static std::vector<uint8_t> none;
-  none.assign(s_previousFrameTransforms.size(), 0);
-  list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Names, view, currentPlaced);
-  list_placed_draws(s_previousFrameTransforms, none, false, Sources::Names, view, previousPlaced);
-  for (const auto& draw : currentPlaced) {
-    const auto place = [](const PlacedDraw& placed) { return std::pair{placed.group, placed.source}; };
-    for (const auto& known : std::ranges::equal_range(previousPlaced, place(draw), {}, place)) {
-      const auto& before = s_previousFrameTransforms[known.draw];
-      if (before.transform.indexedMatrices || !continues(before, s_currentFrameTransforms[draw.draw])) {
-        continue;
-      }
-      currentToPrevious[draw.draw] = known.draw;
-      currentMatched[draw.draw] = 1;
-      ++placedDraws;
-      break;
-    }
-  }
-  matchGroups(s_currentStableTransformIndices, s_previousStableTransformIndices, true);
+  find_partners(currentToPrevious);
   if (blending && s_paneHandover.load(std::memory_order_relaxed)) {
     find_turning_drums(currentToPrevious);
   }
-  s_diagPlaced.store(placedDraws, std::memory_order_relaxed);
 
   s_perspectiveMatches = 0;
   for (size_t i = 0; i < currentToPrevious.size(); ++i) {
-    s_perspectiveMatches += currentToPrevious[i] != SIZE_MAX && !s_currentFrameTransforms[i].flat ? 1u : 0u;
+    s_perspectiveMatches += currentToPrevious[i] != SIZE_MAX && !s_currentDraws[i].flat ? 1u : 0u;
   }
   // Interpolation never pauses on match quality: an unmatched draw just renders its
   // end-frame state, while a ratio gate flapped the whole output cadence instead.
@@ -2938,52 +3417,84 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
   s_diagCarried.store(0, std::memory_order_relaxed);
   s_diagQuads.store(0, std::memory_order_relaxed);
   s_diagNewQuads.store(0, std::memory_order_relaxed);
+  s_poses.reset(s_currentFrameTransforms.size());
   if (eligible) {
     // Prepare each matched pair once: every sample of a draw shares the same
     // previous/current matrices. A flat vector keeps the sample tasks parallel.
-    std::vector<PreparedTransformInterpolation> preparedTransforms(s_currentFrameTransforms.size());
-    std::vector<PreparedAffinePair> preparedPairs;
-    preparedPairs.reserve(s_currentFrameTransforms.size() * 2);
+    static std::vector<PreparedTransformInterpolation> preparedTransforms;
+    static std::vector<PreparedAffinePair> preparedPairs;
+    preparedTransforms.assign(s_currentFrameTransforms.size(), PreparedTransformInterpolation{});
+    size_t usedPairs = 0;
+    const auto allocatePair = [&] {
+      const auto offset = usedPairs;
+      usedPairs += 2;
+      if (usedPairs > preparedPairs.size()) preparedPairs.resize(usedPairs);
+      return offset;
+    };
 
     uint32_t frozenPairs = 0;
     uint32_t frozenMoved = 0;
     uint32_t frozenTurned = 0;
     uint32_t arcPairs = 0;
+    const auto countPair = [&](const PreparedAffinePair& positionPair) {
+      frozenPairs += positionPair.valid ? 0u : 1u;
+      frozenMoved += positionPair.reject == PreparedAffinePair::Reject::Moved ? 1u : 0u;
+      arcPairs += positionPair.valid && positionPair.arc ? 1u : 0u;
+    };
+    // Each draw has pairs of its own, as some are changed later on.
+    const auto appendCopy = [&](size_t known) {
+      const size_t pairOffset = allocatePair();
+      preparedPairs[pairOffset] = preparedPairs[known];
+      preparedPairs[pairOffset + 1] = preparedPairs[known + 1];
+      return pairOffset;
+    };
+    const auto prepareWorld = [&](size_t draw, const ViewCamera* camera, size_t offset, size_t& last) {
+      auto& entry = s_currentFrameTransforms[draw];
+      const auto& current = entry.transform;
+      const size_t partner = currentToPrevious[draw];
+      const auto& old = s_previousFrameTransforms[partner];
+      auto& prepared = preparedTransforms[draw];
+      if (camera && camera->toPrevious && same_projection(camera->projection, current.projection) &&
+          !has_name(entry.source) && !in_view_space(current.position) && animation_reset(entry, old, *camera->toPrevious)) {
+        entry.followsCamera = true;
+        prepared.reset = true;
+        return;
+      }
+      prepared.previousProjectionEntry = partner;
+      prepared.nonIndexedPairOffset = offset;
+      prepare_rigid_pair(partner, draw, MotionSpace::World, &preparedPairs[offset],
+                         last == kNoPreparedPair ? nullptr : &preparedPairs[last]);
+      last = offset;
+      // only a turned pair can still be frozen by the viewport vote.
+      const auto& position = preparedPairs[offset];
+      if (position.valid && !position.turned && preparedPairs[offset + 1].valid && !in_view_space(position.current)) {
+        continue_track(entry, old, camera);
+      }
+    };
     const auto appendPreparedPair = [&](const Mat3x4<float>& previousPosition,
                                         const Mat3x4<float>& currentPosition,
                                         const Mat3x4<float>& previousNormal,
                                         const Mat3x4<float>& currentNormal,
                                         bool indexed, MotionSpace space = MotionSpace::World) {
-      const size_t pairOffset = preparedPairs.size();
-      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousPosition, currentPosition, space)
-                                      : prepare_affine_pair(previousPosition, currentPosition, space));
-      const auto& positionPair = preparedPairs.back();
-      frozenPairs += positionPair.valid ? 0u : 1u;
-      frozenMoved += positionPair.reject == PreparedAffinePair::Reject::Moved ? 1u : 0u;
-      arcPairs += positionPair.valid && positionPair.arc ? 1u : 0u;
-      preparedPairs.push_back(indexed ? prepare_indexed_pair(previousNormal, currentNormal, space)
-                                      : prepare_affine_pair(previousNormal, currentNormal, space));
+      const size_t pairOffset = allocatePair();
+      auto& position = preparedPairs[pairOffset];
+      auto& normal = preparedPairs[pairOffset + 1];
+      position = indexed ? prepare_indexed_pair(previousPosition, currentPosition, space)
+                         : prepare_affine_pair(previousPosition, currentPosition, space);
+      countPair(position);
+      normal = indexed ? prepare_indexed_pair(previousNormal, currentNormal, space)
+                       : prepare_affine_pair(previousNormal, currentNormal, space);
       if (indexed) {
         // Lighting follows whichever way the mesh itself is drawn.
-        preparedPairs.back().turned = preparedPairs[pairOffset].turned;
+        normal.turned = position.turned;
       }
       return pairOffset;
     };
 
     // Content-keyed palette pairing: a mesh split across draws repeats bone matrices byte
     // for byte, so a chunk with no partner of its own can borrow a sibling's.
-    static std::vector<int32_t> paletteDrawIndex; // draw -> compact palette index
-    static std::vector<uint32_t> paletteDraws;    // compact palette index -> draw
-    paletteDrawIndex.assign(s_currentFrameTransforms.size(), -1);
+    static std::vector<uint32_t> paletteDraws;
     paletteDraws.clear();
-    for (size_t drawIndex = 0; drawIndex < s_currentFrameTransforms.size(); ++drawIndex) {
-      const auto& transform = s_currentFrameTransforms[drawIndex].transform;
-      if (!transform.indexedMatrices || transform.usedMatrixMask == 0) {
-        continue;
-      }
-      paletteDrawIndex[drawIndex] = static_cast<int32_t>(paletteDraws.size());
-      paletteDraws.push_back(static_cast<uint32_t>(drawIndex));
-    }
 
     struct PaletteSlotKey {
       HashType hash = 0;
@@ -2993,12 +3504,33 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     static std::vector<PaletteSlotKey> paletteSlotKeys;
     static std::vector<ResolvedSlot> resolvedSlots;
     static std::vector<size_t> resolvedProjectionEntry;
+    // The first pair that was prepared for each resolved bone.
+    static std::vector<size_t> bonePairs;
     paletteSlotKeys.clear();
-    resolvedSlots.assign(paletteDraws.size() * MaxPnMtx, ResolvedSlot{});
-    resolvedProjectionEntry.assign(paletteDraws.size(), kNoPreparedPair);
-
-    for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
-      const auto& transform = s_currentFrameTransforms[paletteDraws[palette]].transform;
+    bonePairs.clear();
+    find_cameras(currentToPrevious);
+    constexpr size_t MinRigidDraws = 256;
+    const bool collectRigid = s_perspectiveMatches >= MinRigidDraws;
+    struct RigidDraw {
+      size_t draw;
+      const ViewCamera* camera;
+    };
+    static std::vector<RigidDraw> rigidDraws;
+    rigidDraws.clear();
+    for (size_t draw = 0; (blending || collectRigid) && draw < s_currentDraws.size(); ++draw) {
+      const auto& summary = s_currentDraws[draw];
+      const auto& transform = s_currentFrameTransforms[draw].transform;
+      if (!summary.indexed) {
+        if (collectRigid && !summary.kept && !summary.flat && !summary.owned &&
+            currentToPrevious[draw] < s_previousFrameTransforms.size()) {
+          const auto* camera = camera_of(transform);
+          if (!camera || !camera->cut) rigidDraws.push_back({draw, camera});
+        }
+        continue;
+      }
+      if (!blending || transform.usedMatrixMask == 0) continue;
+      const auto palette = static_cast<uint32_t>(paletteDraws.size());
+      paletteDraws.push_back(static_cast<uint32_t>(draw));
       for (uint32_t slot = 0; slot < MaxPnMtx; ++slot) {
         if ((transform.usedMatrixMask & (1u << slot)) == 0) {
           continue;
@@ -3007,6 +3539,35 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                                                    transform.viewportIdentity), palette, slot});
       }
     }
+    static std::vector<size_t> palettePairs;
+    palettePairs.assign(paletteDraws.size() * MaxPnMtx, kNoPreparedPair);
+    for (size_t palette = 0; palette < paletteDraws.size(); ++palette) {
+      preparedTransforms[paletteDraws[palette]].indexedPairOffsets =
+          std::span{palettePairs}.subspan(palette * MaxPnMtx, MaxPnMtx);
+    }
+    // workers own two pair slots and both pose-cache entries for each draw. the producer
+    // resolves palettes against the same immutable match list while they work.
+    const auto prepareRigid = [&](size_t begin, size_t end) {
+      size_t last = kNoPreparedPair;
+      for (size_t i = begin; i < end; ++i) {
+        const auto& job = rigidDraws[i];
+        prepareWorld(job.draw, job.camera, i * 2, last);
+        auto& prepared = preparedTransforms[job.draw];
+        if (!blending || prepared.reset) continue;
+        const auto& position = preparedPairs[i * 2];
+        if (position.valid && !position.turned) {
+          prepared.changes = draw_changes(job.draw, currentToPrevious[job.draw], prepared, preparedPairs);
+        }
+      }
+    };
+    const bool parallel = rigidDraws.size() >= MinRigidDraws;
+    if (parallel) {
+      usedPairs = rigidDraws.size() * 2;
+      if (usedPairs > preparedPairs.size()) preparedPairs.resize(usedPairs);
+      InterpolationWorkerPool::instance().start(rigidDraws.size(), prepareRigid);
+    }
+    resolvedSlots.assign(paletteDraws.size() * MaxPnMtx, ResolvedSlot{});
+    resolvedProjectionEntry.assign(paletteDraws.size(), kNoPreparedPair);
     std::sort(paletteSlotKeys.begin(), paletteSlotKeys.end(),
               [](const PaletteSlotKey& lhs, const PaletteSlotKey& rhs) {
                 if (lhs.hash != rhs.hash) {
@@ -3061,26 +3622,53 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       }
       for (size_t keyIndex = runStart; keyIndex < runEnd; ++keyIndex) {
         const auto& key = paletteSlotKeys[keyIndex];
-        resolvedSlots[static_cast<size_t>(key.palette) * MaxPnMtx + key.slot] = {sourcePosition,
-                                                                                sourceNormal};
+        resolvedSlots[static_cast<size_t>(key.palette) * MaxPnMtx + key.slot] = {
+            sourcePosition, sourceNormal, static_cast<uint32_t>(bonePairs.size())};
         if (resolvedProjectionEntry[key.palette] == kNoPreparedPair) {
           resolvedProjectionEntry[key.palette] = sourceEntry;
         }
       }
+      bonePairs.push_back(kNoPreparedPair);
       runStart = runEnd;
     }
 
-    find_cameras(currentToPrevious);
+    // quad matching only fills missing partners. all scheduled draws already have one.
     pair_quads(currentToPrevious);
+    if (parallel) InterpolationWorkerPool::instance().finish();
+
+    // a few spinning parts are normal, but most of a view turning at once means the camera flipped.
+    struct ViewTurn {
+      HashType viewport = 0;
+      uint32_t judged = 0;
+      uint32_t turned = 0;
+
+      [[nodiscard]] bool flipped() const noexcept { return turned * 4 > judged * 3; }
+    };
+    static std::vector<ViewTurn> viewTurns;
+    viewTurns.clear();
+    const auto viewTurnOfDraw = [&](size_t draw) {
+      const HashType viewport = s_currentFrameTransforms[draw].transform.viewportIdentity;
+      auto viewTurn = std::find_if(viewTurns.begin(), viewTurns.end(),
+                                   [&](const ViewTurn& turn) { return turn.viewport == viewport; });
+      if (viewTurn == viewTurns.end()) {
+        viewTurn = viewTurns.insert(viewTurns.end(), ViewTurn{.viewport = viewport});
+      }
+      return viewTurn;
+    };
 
     // Draws that nothing is known about, or that were put elsewhere.
     static std::vector<size_t> strangers;
     strangers.clear();
     uint32_t flatDraws = 0;
+    size_t nextPalette = 0;
+    size_t lastWorld = kNoPreparedPair;
+    size_t lastScreen = kNoPreparedPair;
     for (size_t draw = 0; draw < s_currentFrameTransforms.size(); ++draw) {
       auto& entry = s_currentFrameTransforms[draw];
       const auto& current = entry.transform;
       auto& prepared = preparedTransforms[draw];
+      // kept and cut draws still occupy their place in the palette list.
+      const size_t palette = current.indexedMatrices && current.usedMatrixMask ? nextPalette++ : kNoPreparedPair;
       if (entry.kept || (!blending && (entry.owned || current.indexedMatrices))) {
         continue;
       }
@@ -3089,16 +3677,16 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         if (partner < s_previousFrameTransforms.size() && continues(s_previousFrameTransforms[partner], entry)) {
           continue_track(entry, s_previousFrameTransforms[partner], nullptr);
           if (!blending) continue;
-          const auto& previous = s_previousFrameTransforms[partner].transform;
           prepared.previousProjectionEntry = partner;
-          prepared.nonIndexedPairOffset = preparedPairs.size();
-          preparedPairs.push_back(prepare_affine_pair(previous.position, current.position, MotionSpace::Screen));
-          preparedPairs.push_back(prepare_affine_pair(previous.normal, current.normal, MotionSpace::Screen));
+          prepared.nonIndexedPairOffset = allocatePair();
+          prepare_rigid_pair(partner, draw, MotionSpace::Screen, &preparedPairs[prepared.nonIndexedPairOffset],
+                             lastScreen == kNoPreparedPair ? nullptr : &preparedPairs[lastScreen]);
+          lastScreen = prepared.nonIndexedPairOffset;
           flatDraws += preparedPairs[prepared.nonIndexedPairOffset].identical ? 0u : 1u;
         }
         continue;
       }
-      const auto* camera = entry.flat ? nullptr : camera_of(current);
+      const auto* camera = entry.flat || prepared.nonIndexedPairOffset != kNoPreparedPair ? nullptr : camera_of(current);
       if (camera != nullptr && camera->cut) {
         continue;
       }
@@ -3114,8 +3702,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         continue;
       }
       if (current.indexedMatrices) {
-        const int32_t palette = paletteDrawIndex[draw];
-        if (palette < 0) {
+        if (palette == kNoPreparedPair) {
           continue;
         }
         prepared.previousProjectionEntry = resolvedProjectionEntry[palette];
@@ -3132,9 +3719,17 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
             strangers.push_back(draw);
             break;
           }
-          const size_t pairOffset =
-              appendPreparedPair(*resolved.position, current.indexedMatrices->position[slot],
-                                 *resolved.normal, current.indexedMatrices->normal[slot], true);
+          const auto& position = current.indexedMatrices->position[slot];
+          const auto& normal = current.indexedMatrices->normal[slot];
+          size_t& known = bonePairs[resolved.bone];
+          size_t pairOffset;
+          if (known != kNoPreparedPair && same_matrix(preparedPairs[known].current, position) &&
+              same_matrix(preparedPairs[known + 1].current, normal)) {
+            pairOffset = appendCopy(known);
+            countPair(preparedPairs[pairOffset]);
+          } else {
+            known = pairOffset = appendPreparedPair(*resolved.position, position, *resolved.normal, normal, true);
+          }
           prepared.indexedPairOffsets[slot] = pairOffset;
           if (!preparedPairs[pairOffset].valid || !preparedPairs[pairOffset + 1].valid) {
             allSlotsValid = false;
@@ -3151,57 +3746,32 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
           strangers.push_back(draw);
           continue;
         }
-        const auto& old = s_previousFrameTransforms[previousTransformIndex];
-        const auto& previous = old.transform;
-        if (camera && camera->toPrevious && same_projection(camera->projection, current.projection) &&
-            !has_name(entry.source) && !in_view_space(current.position) && animation_reset(entry, old, *camera->toPrevious)) {
-          entry.followsCamera = true;
+        if (prepared.nonIndexedPairOffset == kNoPreparedPair && !prepared.reset) {
+          prepareWorld(draw, camera, allocatePair(), lastWorld);
+        }
+        if (prepared.reset) {
           strangers.push_back(draw);
           continue;
         }
-        prepared.previousProjectionEntry = previousTransformIndex;
-        prepared.nonIndexedPairOffset = appendPreparedPair(
-            previous.position, current.position, previous.normal, current.normal, false);
-        if (preparedPairs[prepared.nonIndexedPairOffset].reject == PreparedAffinePair::Reject::Moved) {
+        countPair(preparedPairs[prepared.nonIndexedPairOffset]);
+        const auto& position = preparedPairs[prepared.nonIndexedPairOffset];
+        if (position.valid) {
+          const auto viewTurn = viewTurnOfDraw(draw);
+          ++viewTurn->judged;
+          viewTurn->turned += position.turned ? 1u : 0u;
+        }
+        if (position.reject == PreparedAffinePair::Reject::Moved) {
           strangers.push_back(draw);
         }
       }
     }
     s_diagFlat.store(flatDraws, std::memory_order_relaxed);
-    // Rigid draws and bones turned past 90 degrees, tallied per viewport, each bone once: a few are
-    // spinning parts, but most of them turning at once is the view flipping (the rear-view camera).
-    struct ViewTurn {
-      HashType viewport = 0;
-      uint32_t judged = 0;
-      uint32_t turned = 0;
-
-      [[nodiscard]] bool flipped() const noexcept { return turned * 4 > judged * 3; }
-    };
-    static std::vector<ViewTurn> viewTurns;
     static std::vector<uint8_t> resetPalettes;
-    viewTurns.clear();
     resetPalettes.assign(paletteDraws.size(), 0);
     const auto preparedPalette = [&](uint32_t palette) -> PreparedTransformInterpolation& {
       return preparedTransforms[paletteDraws[palette]];
     };
-    const auto viewTurnOfDraw = [&](size_t draw) {
-      const HashType viewport = s_currentFrameTransforms[draw].transform.viewportIdentity;
-      auto viewTurn = std::find_if(viewTurns.begin(), viewTurns.end(),
-                                   [&](const ViewTurn& turn) { return turn.viewport == viewport; });
-      if (viewTurn == viewTurns.end()) {
-        viewTurn = viewTurns.insert(viewTurns.end(), ViewTurn{.viewport = viewport});
-      }
-      return viewTurn;
-    };
     const auto viewTurnOf = [&](uint32_t palette) { return viewTurnOfDraw(paletteDraws[palette]); };
-    for (size_t draw = 0; draw < preparedTransforms.size(); ++draw) {
-      const size_t offset = preparedTransforms[draw].nonIndexedPairOffset;
-      if (offset != kNoPreparedPair && preparedPairs[offset].valid && !s_currentFrameTransforms[draw].flat) {
-        const auto viewTurn = viewTurnOfDraw(draw);
-        ++viewTurn->judged;
-        viewTurn->turned += preparedPairs[offset].turned ? 1u : 0u;
-      }
-    }
     // A bone is one run of equal slot hashes, shared by every chunk that uses it.
     const auto forEachBone = [&](const auto& visit) {
       for (size_t runStart = 0; runStart < paletteSlotKeys.size();) {
@@ -3241,6 +3811,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     });
     // Spreads a flag to every chunk joined to a flagged one through a visible bone.
     const auto spreadThroughBones = [&](std::vector<uint8_t>& flags) {
+      if (std::ranges::find(flags, 1) == flags.end()) return;
       for (bool spread = true; spread;) {
         spread = false;
         forEachBone([&](std::span<const PaletteSlotKey> bone) {
@@ -3272,23 +3843,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         resetPalettes[palette] = 0;
       }
     }
-    uint32_t spinning = 0;
-    for (size_t draw = 0; draw < preparedTransforms.size(); ++draw) {
-      const size_t offset = preparedTransforms[draw].nonIndexedPairOffset;
-      if (offset == kNoPreparedPair || !preparedPairs[offset].valid || !preparedPairs[offset].turned ||
-          s_currentFrameTransforms[draw].flat) {
-        continue;
-      }
-      if (viewTurnOfDraw(draw)->flipped()) {
-        preparedPairs[offset].valid = false;
-        preparedPairs[offset + 1].valid = false;
-        ++frozenPairs;
-        ++frozenTurned;
-      } else {
-        ++spinning;
-      }
-    }
-    s_diagSpinning.store(spinning, std::memory_order_relaxed);
     spreadThroughBones(frozenPalettes);
     for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
       if (frozenPalettes[palette] != 0) {
@@ -3322,6 +3876,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     const auto place_of = [](const Mat3x4<float>& pose) {
       return std::array<float, 3>{pose.m0.w(), pose.m1.w(), pose.m2.w()};
     };
+    uint32_t spinning = 0;
     for (size_t draw = 0; draw < preparedTransforms.size(); ++draw) {
       const auto& prepared = preparedTransforms[draw];
       const auto& entry = s_currentFrameTransforms[draw];
@@ -3330,24 +3885,29 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                                        ? prepared.indexedPairOffsets[first_slot(entry.transform.usedMatrixMask)]
                                        : kNoPreparedPair)
                                 : prepared.nonIndexedPairOffset;
-      if (!entry.flat && offset != kNoPreparedPair && preparedPairs[offset].valid &&
-          !in_view_space(preparedPairs[offset].current)) {
-        if (!entry.transform.indexedMatrices && preparedPairs[offset + 1].valid) {
+      if (entry.flat || offset == kNoPreparedPair || !preparedPairs[offset].valid) continue;
+      if (!entry.transform.indexedMatrices && preparedPairs[offset].turned) {
+        if (viewTurnOfDraw(draw)->flipped()) {
+          preparedPairs[offset].valid = false;
+          preparedPairs[offset + 1].valid = false;
+          ++frozenPairs;
+          ++frozenTurned;
+          continue;
+        }
+        ++spinning;
+      }
+      if (!in_view_space(preparedPairs[offset].current)) {
+        if (!entry.transform.indexedMatrices && preparedPairs[offset].turned && preparedPairs[offset + 1].valid) {
           continue_track(s_currentFrameTransforms[draw], s_previousFrameTransforms[currentToPrevious[draw]],
                          camera_of(entry.transform));
         }
         parts.add(entry.transform.viewportIdentity, preparedPairs[offset].previous, preparedPairs[offset].current);
       }
     }
-    struct Carried {
-      size_t draw = 0;
-      Affine toPrevious;
-      size_t projectionEntry = kNoPreparedPair;
-    };
+    s_diagSpinning.store(spinning, std::memory_order_relaxed);
     // What led something new at `place` there, from this view to the previous one.
-    const auto carried_from = [&](const FrameTransformSnapshot& transform,
+    const auto carried_from = [&](const FrameTransformSnapshot& transform, const ViewCamera* camera,
                                   const std::array<float, 3>& place) -> std::optional<Affine> {
-      const auto* camera = camera_of(transform);
       const auto* view = camera != nullptr && camera->toPrevious ? &*camera->toPrevious : nullptr;
       auto motion = parts.motion_at(transform.viewportIdentity, place, view);
       if (!motion) {
@@ -3357,27 +3917,64 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
       }
       return motion || view == nullptr ? motion : std::optional{*view};
     };
-    static std::vector<Carried> carried;
-    carried.clear();
+    uint32_t carried = 0;
     if (!blending) strangers.clear();
     for (const size_t draw : strangers) {
       if (viewTurnOfDraw(draw)->flipped()) continue;
-      const auto& transform = s_currentFrameTransforms[draw].transform;
-      const auto* camera = camera_of(transform);
-      if (camera == nullptr || (transform.indexedMatrices && transform.usedMatrixMask == 0)) {
+      const auto& current = s_currentFrameTransforms[draw].transform;
+      const auto* camera = camera_of(current);
+      if (camera == nullptr || (current.indexedMatrices && current.usedMatrixMask == 0)) continue;
+      const auto place =
+          place_of(current.indexedMatrices ? current.indexedMatrices->position[first_slot(current.usedMatrixMask)]
+                                           : current.position);
+      const auto toPrevious = s_currentFrameTransforms[draw].followsCamera ? camera->toPrevious
+                                                                         : carried_from(current, camera, place);
+      if (!toPrevious) continue;
+      ++carried;
+      auto& prepared = preparedTransforms[draw];
+      const auto before = [&toPrevious](const Mat3x4<float>& pose) {
+        return toPrevious->after(Affine::from(pose)).to_float();
+      };
+      const auto normal_before = [&before](const Mat3x4<float>& normal) {
+        auto turned = before(normal);
+        turned.m0.w() = normal.m0.w();
+        turned.m1.w() = normal.m1.w();
+        turned.m2.w() = normal.m2.w();
+        return turned;
+      };
+      prepared.previousProjectionEntry =
+          same_projection(camera->projection, current.projection) ? camera->previousEntry : kNoPreparedPair;
+      if (!current.indexedMatrices) {
+        const bool wasFrozen = prepared.nonIndexedPairOffset != kNoPreparedPair;
+        prepared.nonIndexedPairOffset = appendPreparedPair(before(current.position), current.position,
+                                                           normal_before(current.normal), current.normal, false,
+                                                           MotionSpace::Carried);
+        frozenPairs -= wasFrozen ? 1u : 0u;
+        frozenMoved -= wasFrozen ? 1u : 0u;
         continue;
       }
-      const auto place =
-          place_of(transform.indexedMatrices ? transform.indexedMatrices->position[first_slot(transform.usedMatrixMask)]
-                                             : transform.position);
-      if (const auto toPrevious = s_currentFrameTransforms[draw].followsCamera ? camera->toPrevious
-                                                                            : carried_from(transform, place)) {
-        carried.push_back({.draw = draw,
-                           .toPrevious = *toPrevious,
-                           .projectionEntry = same_projection(camera->projection, transform.projection)
-                                                  ? camera->previousEntry
-                                                  : kNoPreparedPair});
+      bool allSlotsValid = true;
+      for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
+        if ((current.usedMatrixMask & (1u << slot)) == 0) {
+          continue;
+        }
+        // Bones that other parts of the mesh know keep their own way.
+        const size_t known = prepared.indexedPairOffsets[slot];
+        if (known != kNoPreparedPair && preparedPairs[known].valid && preparedPairs[known + 1].valid) {
+          continue;
+        }
+        if (known != kNoPreparedPair && preparedPairs[known].reject == PreparedAffinePair::Reject::Moved) {
+          --frozenPairs;
+          --frozenMoved;
+        }
+        const auto& position = current.indexedMatrices->position[slot];
+        const auto& normal = current.indexedMatrices->normal[slot];
+        const size_t offset = appendPreparedPair(before(position), position, normal_before(normal), normal, true,
+                                                 MotionSpace::Carried);
+        prepared.indexedPairOffsets[slot] = offset;
+        allSlotsValid = allSlotsValid && preparedPairs[offset].valid && preparedPairs[offset + 1].valid;
       }
+      prepared.indexedValid = allSlotsValid;
     }
     // New particles appear with the frame that has them, all at once, so that a flame whose particles only last for a
     // frame does not flicker. Until its end they move with what they came out of.
@@ -3415,59 +4012,13 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
         if (camera && camera->toPrevious) origin = move_quad(quad.corners, *camera->toPrevious, true);
         continue;
       }
-      if (const auto toPrevious = flat ? std::nullopt : carried_from(transform, middle_of(quad.corners))) {
+      if (const auto toPrevious = flat ? std::nullopt : carried_from(transform, camera, middle_of(quad.corners))) {
         origin = move_quad(quad.corners, *toPrevious, quad.billboard);
       }
     }
     s_diagQuads.store(movedQuads, std::memory_order_relaxed);
     s_diagNewQuads.store(bornQuads, std::memory_order_relaxed);
-    for (const auto& [draw, toPrevious, projectionEntry] : carried) {
-      const auto& current = s_currentFrameTransforms[draw].transform;
-      auto& prepared = preparedTransforms[draw];
-      const auto before = [&toPrevious](const Mat3x4<float>& pose) {
-        return toPrevious.after(Affine::from(pose)).to_float();
-      };
-      const auto normal_before = [&before](const Mat3x4<float>& normal) {
-        auto turned = before(normal);
-        turned.m0.w() = normal.m0.w();
-        turned.m1.w() = normal.m1.w();
-        turned.m2.w() = normal.m2.w();
-        return turned;
-      };
-      prepared.previousProjectionEntry = projectionEntry;
-      if (!current.indexedMatrices) {
-        const bool wasFrozen = prepared.nonIndexedPairOffset != kNoPreparedPair;
-        prepared.nonIndexedPairOffset = appendPreparedPair(before(current.position), current.position,
-                                                           normal_before(current.normal), current.normal, false,
-                                                           MotionSpace::Carried);
-        frozenPairs -= wasFrozen ? 1u : 0u;
-        frozenMoved -= wasFrozen ? 1u : 0u;
-        continue;
-      }
-      bool allSlotsValid = true;
-      for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
-        if ((current.usedMatrixMask & (1u << slot)) == 0) {
-          continue;
-        }
-        // Bones that other parts of the mesh know keep their own way.
-        const size_t known = prepared.indexedPairOffsets[slot];
-        if (known != kNoPreparedPair && preparedPairs[known].valid && preparedPairs[known + 1].valid) {
-          continue;
-        }
-        if (known != kNoPreparedPair && preparedPairs[known].reject == PreparedAffinePair::Reject::Moved) {
-          --frozenPairs;
-          --frozenMoved;
-        }
-        const auto& position = current.indexedMatrices->position[slot];
-        const auto& normal = current.indexedMatrices->normal[slot];
-        const size_t offset = appendPreparedPair(before(position), position, normal_before(normal), normal, true,
-                                                 MotionSpace::Carried);
-        prepared.indexedPairOffsets[slot] = offset;
-        allSlotsValid = allSlotsValid && preparedPairs[offset].valid && preparedPairs[offset + 1].valid;
-      }
-      prepared.indexedValid = allSlotsValid;
-    }
-    s_diagCarried.store(static_cast<uint32_t>(carried.size()), std::memory_order_relaxed);
+    s_diagCarried.store(carried, std::memory_order_relaxed);
     s_diagFrozen.store(frozenPairs, std::memory_order_relaxed);
     s_diagFrozenMoved.store(frozenMoved, std::memory_order_relaxed);
     s_diagFrozenTurned.store(frozenTurned, std::memory_order_relaxed);
@@ -3480,13 +4031,12 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
           write_handed_panes(weights, extraPictures, changesFrame, uniforms, alignment, blockCopies, textures) || moves;
     }
   }
-  // The index maps are emptied node-preservingly by the next
-  // begin_frame_interpolation.
   if (skin.storage) {
     moves = stage_skinned_vertices(weights, *skin.storage, skin.base, *skin.offsets) || moves;
   }
   s_frameOpen = false;
   retire_frame_transforms();
+  std::swap(s_previousPoses, s_poses);
   return moves;
 }
 
@@ -3531,8 +4081,7 @@ InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept {
                                     pos.size, uintptr_t(attrs[GX_VA_POS].frac) * 2 + pos.le};
   const HashType id = xxh3_hash_s(key.data(), sizeof(key));
   const auto& identity = s_currentFrameTransforms.back().identity;
-  const auto match = s_previousTransformIndices.find(identity.combined);
-  const bool sameMesh = match != s_previousTransformIndices.end() && !match->second.empty();
+  const bool sameMesh = s_previousLooks.find(identity.combined) != DrawGroups::None;
   const auto found = s_currentVertices.find(id);
   if (found != s_currentVertices.end()) {
     const auto& cached = found->second;
@@ -3603,7 +4152,7 @@ bool stage_skinned_vertices(std::span<const float> weights, gfx::StagedBytes& st
       const auto t = weights[slot];
       if (slot == extra && t == 1.f) break;
       auto blend = [t](int x, int y, int limit) {
-        return std::clamp(static_cast<int>(std::nearbyint(x + (y - x) * t)), -limit, limit - 1);
+        return std::clamp(static_cast<int>(std::lrint(x + (y - x) * t)), -limit, limit - 1);
       };
       for (u32 i = 0; i < size; i += 2) {
         const auto v = static_cast<uint16_t>(blend(read(src + i), read(dst + i), 32768));
@@ -3651,26 +4200,49 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexce
   snapshot.usedMatrixMask |= addedSlots;
 }
 
+ByteBuffer map_interpolation_uniform(size_t capacity) noexcept {
+  auto& bytes = s_blocks.bytes;
+  if (capacity > bytes.capacity() - bytes.size()) {
+    bytes.reserve_extra(capacity);
+  }
+  return ByteBuffer{bytes.data() + bytes.size(), capacity};
+}
+
 uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
                                    const InterpolatedUniformLayout& uniformLayout) noexcept {
   // Split-screen cameras can draw identical meshes in unrelated view spaces.
   // Scope exact, material-only and sibling-palette history to the guest viewport.
   // Logical coordinates keep render-scale changes out of the camera identity.
+  struct View {
+    std::array<float, 6> values;
+    HashType identity;
+    // Of the scene, and of the 2D layers.
+    std::array<HashType, 2> kinds;
+  };
+  const auto identify = [](const std::array<float, 6>& values) {
+    const HashType identity = xxh3_hash_s(values.data(), sizeof(values));
+    return View{values, identity, {combine_identity(0, identity), combine_identity(1, identity)}};
+  };
   const auto& viewport = g_gxState.logicalViewport;
-  const std::array viewportValues{viewport.left, viewport.top, viewport.width,
-                                  viewport.height, viewport.znear, viewport.zfar};
-  const HashType viewportIdentity = xxh3_hash_s(viewportValues.data(), sizeof(viewportValues));
-  auto identity = draw.identity;
-  identity.combined = combine_identity(identity.combined, combine_identity(draw.flat ? 1 : 0, viewportIdentity));
-  identity.pipeline = combine_identity(identity.pipeline, viewportIdentity);
-  identity.shape = combine_identity(identity.shape, viewportIdentity);
+  const std::array<float, 6> viewportValues{viewport.left,   viewport.top,   viewport.width,
+                                            viewport.height, viewport.znear, viewport.zfar};
+  // Most draws share the viewport of the one before.
+  static View view = identify(viewportValues);
+  if (std::memcmp(view.values.data(), viewportValues.data(), sizeof(viewportValues)) != 0) {
+    view = identify(viewportValues);
+  }
+
+  const size_t currentTransformIndex = s_currentFrameTransforms.size();
+  auto& entry = s_currentFrameTransforms.emplace_back();
+  entry.identity = draw.identity;
+  entry.identity.combined = combine_identity(draw.identity.combined, view.kinds[draw.flat ? 1 : 0]);
+  entry.identity.pipeline = combine_identity(draw.identity.pipeline, view.identity);
   const uint16_t usedPnMtxMask = draw.usedPnMtxMask;
   size_t firstMatrix = std::min<size_t>(g_gxState.currentPnMtx, MaxPnMtx - 1);
-  FrameTransformSnapshot snapshot{
-      .projection = draw.projection,
-      .viewportIdentity = viewportIdentity,
-      .usedMatrixMask = usedPnMtxMask,
-  };
+  auto& snapshot = entry.transform;
+  snapshot.projection = draw.projection;
+  snapshot.viewportIdentity = view.identity;
+  snapshot.usedMatrixMask = usedPnMtxMask;
   if (uniformLayout.indexedMatrices) {
     snapshot.indexedMatrices = acquire_indexed_matrices();
     // Only the used slots are copied; consumers mask with usedMatrixMask, so the stale
@@ -3692,35 +4264,29 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
   }
 
   auto& source = g_gxState.pnMtxSources[firstMatrix];
-  const size_t currentTransformIndex = s_currentFrameTransforms.size();
-  s_currentFrameTransforms.emplace_back(FrameTransformEntry{
-      .identity = identity,
-      .transform = std::move(snapshot),
-      .source = draw.owned ? 0 : source.address,
-      .sourceDraw = source.draws++,
+  entry.source = draw.owned ? 0 : source.address;
+  entry.sourceDraw = source.draws++;
+  entry.flat = draw.flat;
+  entry.owned = draw.owned;
+  entry.vertices = draw.vertices;
+  entry.solid = draw.solid;
+  entry.textures = draw.textures;
+  s_currentDraws.push_back({
+      .look = entry.identity.combined,
+      .stable = draw.flat || draw.owned ? 0 : stable_identity(entry.identity),
+      .texture = entry.identity.texture,
+      .source = entry.source,
       .flat = draw.flat,
       .owned = draw.owned,
-      .vertices = draw.vertices,
       .solid = draw.solid,
-      .textures = draw.textures,
+      .indexed = uniformLayout.indexedMatrices,
+      .attached = !uniformLayout.indexedMatrices && in_view_space(snapshot.position),
   });
-  if (!draw.owned) {
-    s_currentTransformIndices[identity.combined].push_back(currentTransformIndex);
-  }
-  if (!draw.flat && !draw.owned) {
-    const HashType stableIdentity = stable_identity(identity);
-    s_currentStableTransformIndices[stableIdentity].push_back(currentTransformIndex);
-
-    ++s_perspectiveCandidates;
-    const auto exactPrevious = s_previousTransformIndices.find(identity.combined);
-    const auto stablePrevious = s_previousStableTransformIndices.find(stableIdentity);
-    if ((exactPrevious != s_previousTransformIndices.end() && !exactPrevious->second.empty()) ||
-        (stablePrevious != s_previousStableTransformIndices.end() && !stablePrevious->second.empty())) {
-      ++s_perspectiveMatchable;
-    }
-  }
-  const auto& fields = uniformLayout.fields != nullptr ? *uniformLayout.fields : BlendedFields{};
-  if (s_blocks.fields.empty() || s_blocks.fields.back() != fields) {
+  static const BlendedFields NoFields;
+  const auto& fields = uniformLayout.fields != nullptr ? *uniformLayout.fields : NoFields;
+  // The same bytes are the same fields, and quicker to compare.
+  if (s_blocks.fields.empty() || (std::memcmp(&s_blocks.fields.back(), &fields, sizeof(fields)) != 0 &&
+                                  s_blocks.fields.back() != fields)) {
     s_blocks.fields.push_back(fields);
   }
   s_blocks.draws.push_back({
@@ -3734,7 +4300,11 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
       .fields = static_cast<uint32_t>(s_blocks.fields.size() - 1),
       .textureSteps = static_cast<uint32_t>(s_blocks.textureSteps.size()),
   });
-  s_blocks.bytes.append(uniformLayout.sourceUniformData, uniformLayout.uniformSize);
+  if (uniformLayout.sourceUniformData) {
+    s_blocks.bytes.append(uniformLayout.sourceUniformData, uniformLayout.uniformSize);
+  } else {
+    s_blocks.bytes.append_uninitialized(uniformLayout.uniformSize);
+  }
   s_blocks.textureSteps.resize(s_blocks.textureSteps.size() + fields.textureMatricesUsed * FieldBlender::StepsPerMatrix,
                                std::numeric_limits<float>::quiet_NaN());
   return static_cast<uint32_t>(currentTransformIndex);
@@ -3779,9 +4349,16 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
     block.stagedVertices = stagedOffset;
     block.vertexStride = static_cast<uint32_t>(vertices.size() / 4);
   }
-  const auto key = owner ? xxh3_hash(owner) : combine_identity(entry.identity.pipeline, entry.identity.matrixTopology);
+  const auto key_of = [&] {
+    // The billboards of a draw all have the same.
+    if (owner == 0 && block.quads != 0 && s_blocks.quads.back().billboard) {
+      return s_blocks.quads.back().key;
+    }
+    const auto key = owner ? xxh3_hash(owner) : combine_identity(entry.identity.pipeline, entry.identity.matrixTopology);
+    return combine_identity(key, transform.viewportIdentity);
+  };
   RecordedQuad quad{
-      .key = combine_identity(key, transform.viewportIdentity),
+      .key = key_of(),
       .draw = static_cast<uint32_t>(s_blocks.draws.size() - 1),
       .billboard = owner == 0,
   };
@@ -3811,6 +4388,7 @@ void note_interpolation_copy(bool kept, bool depth, bool cleared) noexcept {
   s_needsNativePose |= depth;
   for (size_t i = s_firstSinceCopy; kept && i < s_currentFrameTransforms.size(); ++i) {
     s_currentFrameTransforms[i].kept = true;
+    s_currentDraws[i].kept = true;
   }
   if (kept || cleared) s_firstSinceCopy = s_currentFrameTransforms.size();
 }

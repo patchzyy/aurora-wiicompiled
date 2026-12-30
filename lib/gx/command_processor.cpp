@@ -231,8 +231,6 @@ void stage_array(AttrArray& array, u32 capacity) noexcept {
     sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, range});
   }
 }
-// Uniform block of the draw being recorded for interpolation, in memory it can read back, and what of it blends.
-ByteBuffer sInterpolationUniform;
 BlendedFields sBlendedFields;
 
 struct PnMtxUsage {
@@ -241,22 +239,27 @@ struct PnMtxUsage {
 };
 
 // Position matrix slots a draw reads, and a hash of its per-vertex matrix-index stream.
-PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtxStride) noexcept {
+PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtxStride, bool needTopology) noexcept {
   if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_DIRECT) {
     return {.mask = static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1))};
   }
-  Hasher topology;
-  topology.update(vtxCount);
+  // merged draws only extend the mask. hash the same row stream in batches for a new block.
+  std::optional<Hasher> topology;
+  if (needTopology) topology.emplace().update(vtxCount);
+  std::array<uint8_t, 256> rows;
   uint16_t mask = 0;
-  for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
-    // Matrix-index attributes come first in a vertex and are one byte each.
-    const uint8_t row = vertices[static_cast<size_t>(vertex) * vtxStride] & 0x3fu;
-    topology.update(row);
-    if (const uint32_t index = row / 3u; index < MaxPnMtx) {
-      mask |= static_cast<uint16_t>(1u << index);
+  for (size_t first = 0; first < vtxCount; first += rows.size()) {
+    const size_t count = std::min(rows.size(), vtxCount - first);
+    for (size_t i = 0; i < count; ++i) {
+      const uint8_t row = vertices[(first + i) * vtxStride] & 0x3fu;
+      rows[i] = row;
+      if (const uint32_t index = row / 3u; index < MaxPnMtx) {
+        mask |= static_cast<uint16_t>(1u << index);
+      }
     }
+    if (topology) topology->update(rows.data(), count);
   }
-  return {.mask = mask, .topologySignature = static_cast<HashType>(topology.digest())};
+  return {.mask = mask, .topologySignature = topology ? static_cast<HashType>(topology->digest()) : 0};
 }
 
 // Mesh identity: vertex data without the matrix-index bytes, which only select palette slots,
@@ -755,12 +758,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   if (interpolate && vtxCount != 0) {
     vertices = vertexData;
     vtxStride = vertRange.size / vtxCount;
-    usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
+    usage = pn_mtx_usage(vertices, vtxCount, vtxStride, !uniformValid);
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
+    auto uniform = recordInterpolation ? map_interpolation_uniform(shaderInfo.uniformSize) : ByteBuffer{};
     cache.uniformRange = recordInterpolation ? build_uniform(shaderInfo, cache.config.shaderConfig,
-                                                             sInterpolationUniform, sBlendedFields)
+                                                             uniform, sBlendedFields)
                                              : build_uniform(shaderInfo);
     state.dirty &= ~DirtyUniform;
     cache.texturesResolved = false;
@@ -772,9 +776,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       const size_t projectionOffset = 16 + (shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
-      const uint8_t* uniformData = sInterpolationUniform.data();
       Mat4x4<float> projection;
-      std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
+      std::memcpy(&projection, uniform.data() + projectionOffset, sizeof(projection));
 
       const HashType drawShape = static_cast<HashType>(owner ? 4 : vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
@@ -792,7 +795,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .textures = cache.bindGroups.textureBindGroupHandle,
           },
           InterpolatedUniformLayout{
-              .sourceUniformData = uniformData,
               .uniformSize = cache.uniformRange.size,
               .stagedOffset = cache.uniformRange.offset,
               .projectionOffset = projectionOffset,
@@ -1145,7 +1147,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     if (owned) {
       record_quads(owner, vertexData, vtxSize, vertRange.offset);
     } else if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
-      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask, vtxCount);
+      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize, false).mask, vtxCount);
     }
     gfx::detail::increment_merged_draw_count();
     return;

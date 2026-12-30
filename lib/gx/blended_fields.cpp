@@ -2,13 +2,14 @@
 
 #include "../internal.hpp"
 
-// The guest's numbers can be NaN or infinite, and the checks for that must not be compiled away. Needs
-// -fno-finite-math-only.
+// The guest's numbers can be NaN or infinite, and the checks for that must not be compiled away.
+// Built without fast math, see cmake/aurora_gx.cmake.
 #if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
 #error "blended_fields.cpp must be compiled with -fno-finite-math-only."
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -69,6 +70,23 @@ bool same_light(const Light& before, const Light& after) noexcept {
   return (movedSquared <= SameLightDistance * SameLightDistance || points_the_same_way(before.pos, after.pos)) &&
          points_the_same_way(before.dir, after.dir);
 }
+
+// Whether compare() finds no step and no change in a matrix that is the same in both frames. The numbers it could
+// not take a step between, or would write differently, are left to it.
+bool rests(const uint8_t* memory, bool coordinates) noexcept {
+  const auto matrix = read_matrix(memory);
+  for (size_t row = 0; row < FieldBlender::StepsPerMatrix; ++row) {
+    const float third = matrix[row * 4 + 2];
+    const float last = matrix[row * 4 + 3];
+    if (!std::isnormal(last) && std::bit_cast<uint32_t>(last) != 0) {
+      return false;
+    }
+    if (coordinates && (!std::isfinite(third) || (third != 0.f && last != 0.f))) {
+      return false;
+    }
+  }
+  return true;
+}
 } // namespace
 
 void BlendedFields::add_floats(size_t offset, size_t count) noexcept {
@@ -118,6 +136,9 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
   const auto first = static_cast<uint32_t>(m_changes.size());
   for (size_t i = 0; i < fields.floatsUsed; ++i) {
     const auto [offset, count] = fields.floats[i];
+    if (std::memcmp(previous + offset, current + offset, count * sizeof(float)) == 0) {
+      continue;
+    }
     std::array<float, MaxChange> before;
     std::array<float, MaxChange> after;
     std::memcpy(before.data(), previous + offset, count * sizeof(float));
@@ -128,6 +149,11 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
   for (size_t i = 0; i < fields.textureMatricesUsed; ++i) {
     const auto& matrix = fields.textureMatrices[i];
     if (!matrix.coordinates && !directions) {
+      continue;
+    }
+    if (std::memcmp(previous + matrix.offset, current + matrix.offset, sizeof(Mat3x4<float>)) == 0 &&
+        rests(current + matrix.offset, matrix.coordinates)) {
+      std::ranges::fill(steps.subspan(i * StepsPerMatrix, StepsPerMatrix), 0.f);
       continue;
     }
     auto before = read_matrix(previous + matrix.offset);

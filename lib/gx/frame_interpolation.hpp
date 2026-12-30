@@ -44,7 +44,7 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometr
 // relative to the start of the mapped range.
 struct InterpolatedUniformLayout {
   // The block as staged, read only during record_interpolation_draw; it must not point into the
-  // write-combined frame staging.
+  // write-combined frame staging. null if built in place with map_interpolation_uniform.
   const uint8_t* sourceUniformData = nullptr;
   size_t uniformSize = 0;
   // Where the block is in the frame's uniform staging.
@@ -134,6 +134,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
                                   SkinStorage skin = {}) noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
+
+// writable until the next record_interpolation_draw, which retains just uniformSize bytes.
+ByteBuffer map_interpolation_uniform(size_t capacity) noexcept;
 
 // Records one draw, with the matrices as they are loaded. Returns its number, which finds its blocks in
 // g_blendedBlocks.
