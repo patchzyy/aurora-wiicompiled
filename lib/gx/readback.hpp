@@ -13,6 +13,7 @@ inline constexpr u32 MaxPayloadBytes = 32u << 20;
 GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekRequest* requests, u32 count,
                      GXAlphaReadMode alphaMode);
 GXBool capture_copies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* srcs, u32 count);
+bool capture_display(AuroraReadbackStream stream, u32 address, u32 size);
 GXBool get(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count);
 
 // Command processor: GX_AURORA_READBACK_CAPTURE_PEEKS and GX_AURORA_READBACK_CAPTURE_COPIES

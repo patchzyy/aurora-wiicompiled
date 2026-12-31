@@ -395,6 +395,8 @@ GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraRead
 
 // submits without presenting and waits for the copy an earlier GXCopyTex made, in the layout the hardware writes.
 GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size);
+// fetch the display copy at a physical XFB address as packed Y0 Cb Y1 Cr rows
+GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size);
 
 /**
  * Retrieves results from the stream's most recent completed capture. A peek result is a u32, as GXPeekZ or GXPeekARGB

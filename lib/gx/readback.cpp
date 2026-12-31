@@ -249,6 +249,30 @@ void handle_capture_peeks(ByteReader& reader) {
   }
 }
 
+bool capture_display(AuroraReadbackStream stream, u32 address, u32 size) {
+  const auto& copies = g_gxState.displayCopies;
+  const auto copy = std::ranges::find(copies, address, &GXState::DisplayCopy::address);
+  if (copy == copies.end() || !copy->texture || !size || size > MaxPayloadBytes ||
+      size != copy->width * copy->lines * 2u || (copy->width & 1u)) {
+    return false;
+  }
+  const CopyPackParams params{
+      .encoding = static_cast<uint32_t>(Encoding::YUYV),
+      .width = copy->width,
+      .height = copy->lines,
+      .srcWidth = copy->texture->size.width,
+      .srcHeight = copy->texture->size.height,
+      .wordCount = size / 4,
+  };
+  auto job = create_job(stream, next_sequence(stream), JobKind::Copy, {{.payloadSize = size}}, size);
+  job->copies.push_back({
+      .texture = copy->texture,
+      .params = gfx::push_uniform(params),
+      .wordCount = params.wordCount,
+  });
+  return gfx::push_readback_op(job, false);
+}
+
 void handle_capture_copies(ByteReader& reader) {
   ZoneScoped;
   const auto header = read_header(reader);

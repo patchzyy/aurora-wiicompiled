@@ -1184,6 +1184,9 @@ void end_frame() noexcept {
 
 void shutdown() noexcept {
   clear_copy_texture_cache();
+  g_gxState.displayCopies = {};
+  g_gxState.displayCopyCount = 0;
+  g_gxState.splitDisplayCopy = {};
   g_gxState.shownDisplayCopy = {};
   s_copyCache.set_budget(gfx::RenderTextureCacheLimits.bytes);
   s_textureObjectCaches.clear();

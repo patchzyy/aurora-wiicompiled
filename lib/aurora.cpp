@@ -18,6 +18,7 @@
 #include "gx/fifo.hpp"
 #include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
+#include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "imgui.hpp"
 #include "webgpu/gpu.hpp"
@@ -1006,27 +1007,39 @@ void aurora_end_frame_gx(AuroraImguiFrame* frame) {
 }
 
 #ifdef AURORA_ENABLE_GX
-GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
+template <typename Record>
+static GXBool readback_to_ram(void* dest, u32 size, Record record) {
   using namespace aurora;
   const auto stream = AuroraReadbackCreateStream();
   if (!stream) return GX_FALSE;
-  const AuroraReadbackCopySrc source{.key = 0, .src = copy};
   AuroraReadbackDest result{.key = 0, .dest = dest, .size = size};
   GXBool copied = GX_FALSE;
   gx::fifo::drain();
   const auto capture = gfx::readback_capture();
-  if (capture.active && !capture.offscreen && gx::g_gxState.copyTextures.contains(copy) &&
-      AuroraReadbackCaptureCopies(stream, &source, 1)) {
+  if (capture.active && !capture.offscreen && record(stream)) {
     gx::fifo::drain();
     gx::fifo::end_frame();
     if (gfx::submit_readback(stream)) {
       copied = AuroraReadbackGet(stream, &result, 1);
     }
-    AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after texture copy");
+    AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after copy readback");
     gx::fifo::begin_frame();
   }
   AuroraReadbackDestroyStream(stream);
   return copied;
+}
+
+GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
+  return readback_to_ram(dest, size, [copy](AuroraReadbackStream stream) {
+    const AuroraReadbackCopySrc source{.key = 0, .src = copy};
+    return aurora::gx::g_gxState.copyTextures.contains(copy) && AuroraReadbackCaptureCopies(stream, &source, 1);
+  });
+}
+
+GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size) {
+  return readback_to_ram(dest, size, [=](AuroraReadbackStream stream) {
+    return aurora::gx::readback::capture_display(stream, address, size);
+  });
 }
 #endif
 

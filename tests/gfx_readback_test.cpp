@@ -15,6 +15,7 @@
 #include "gfx/texture.hpp"
 #include "gx/fifo.hpp"
 #include "gx/frame_interpolation.hpp"
+#include "gx/gx.hpp"
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
@@ -437,6 +438,38 @@ TEST_F(ReadbackGpuTest, PeekARGBReadsTheSceneBeforeDisplayCopyClearsIt) {
   GXPokeAlphaRead(GX_READ_00);
   EXPECT_EQ(peek(), 0x00c8227eu);
   GXPokeAlphaRead(GX_READ_FF);
+}
+
+TEST_F(ReadbackGpuTest, DisplayReadbackKeepsRotatingBuffersInLinearYuyvOrder) {
+  const auto display = [](u32 address, GXColor next) {
+    run_frame([&] {
+      GXSetColorUpdate(GX_TRUE);
+      GXSetDispCopySrc(0, 0, 16, 4);
+      GXSetDispCopyDst(16, 4);
+      GXSetDispCopyYScale(1.0f);
+      GXSetCopyClear(next, 0xffffff);
+      GXApplyBPReg(0x4b, address >> 5);
+      GXCopyDisp(nullptr, GX_TRUE);
+      AuroraGXSync();
+      EXPECT_TRUE(gx::take_display_copy());
+    });
+  };
+  run_frame([] { GXSetCopyClear({255, 0, 0, 255}, 0xffffff); });
+  display(0x1000, {0, 255, 0, 255});
+  display(0x2000, {0, 0, 0, 255});
+  run_frame([] {
+    std::array<u8, 16 * 4 * 2> bytes{};
+    EXPECT_FALSE(AuroraReadbackDisplayToRam(0x3000, bytes.data(), bytes.size()));
+    EXPECT_FALSE(AuroraReadbackDisplayToRam(0x1000, bytes.data(), bytes.size() - 4));
+    const auto check = [&](u32 address, std::array<u8, 4> expected) {
+      ASSERT_TRUE(AuroraReadbackDisplayToRam(address, bytes.data(), bytes.size()));
+      for (size_t i = 0; i < bytes.size(); ++i) {
+        ASSERT_EQ(bytes[i], expected[i % 4]) << i;
+      }
+    };
+    check(0x1000, {82, 90, 82, 240});
+    check(0x2000, {144, 54, 144, 34});
+  });
 }
 
 TEST_F(ReadbackGpuTest, CpuCopiesFinishInOrderAndResumeRendering) {

@@ -22,6 +22,7 @@ enum class Encoding : uint32_t {
   RGB565 = 4,       //
   RGB5A3 = 5,       //
   RGBA8 = 6,        // AR, then GB
+  YUYV = 7,         // linear display copy, two pixels per word
 };
 
 struct Format {

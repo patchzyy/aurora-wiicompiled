@@ -4766,7 +4766,7 @@ protected:
     GXApplyBPReg(0x4B, address >> 5);
     GXCopyDisp(nullptr, GX_TRUE);
     decode_fifo(capture_fifo());
-    auto& texture = g_gxState.displayCopies[g_gxState.newestDisplayCopy].texture;
+    auto& texture = g_gxState.displayCopies.back().texture;
     texture = std::make_shared<aurora::gfx::TextureRef>(wgpu::Texture{}, wgpu::TextureView{}, wgpu::TextureView{},
                                                         wgpu::Extent3D{640, lines, 1},
                                                         wgpu::TextureFormat::RGBA8Unorm, 1, GX_TF_RGBA8);

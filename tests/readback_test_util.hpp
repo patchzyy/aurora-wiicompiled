@@ -71,6 +71,8 @@ constexpr uint32_t encode_byte(const Format& f, Rgba8 c, Rgba8 next, uint32_t co
     c = {quantize_rgba6(c.r), quantize_rgba6(c.g), quantize_rgba6(c.b), quantize_rgba6(c.a)};
   }
   switch (f.encoding) {
+  case Encoding::YUYV:
+    break; // linear display copies do not use tiled formats
   case Encoding::Red:
     return c.r;
   case Encoding::Nibble:

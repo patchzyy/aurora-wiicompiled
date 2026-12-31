@@ -1,6 +1,7 @@
 #pragma once
 #include <dolphin/gx.h>
 #include <aurora/math.hpp>
+#include <aurora/xfb.hpp>
 
 #include "../internal.hpp"
 #include "../gfx/types.hpp"
@@ -476,16 +477,16 @@ struct GXState {
   bool texCopyDstWide = false;
   const void* texCopyDest = nullptr;
   absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
-  // display copies of this frame, one per destination, presented instead of the EFB.
+  // oldest first, with the current frame at the end in copy order
   struct DisplayCopy {
-    u32 address = 0;
+    u32 address = UINT32_MAX;
     u32 stride = 0;
+    u32 width = 0;
     u32 lines = 0;
     gfx::TextureHandle texture;
   };
-  std::array<DisplayCopy, 8> displayCopies;
+  std::array<DisplayCopy, xfb::MaxCopies> displayCopies;
   u32 displayCopyCount = 0;
-  u32 newestDisplayCopy = 0;
   gfx::TextureHandle splitDisplayCopy;
   gfx::TextureHandle shownDisplayCopy;
 

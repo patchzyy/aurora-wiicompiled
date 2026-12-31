@@ -121,10 +121,31 @@ fn encode_byte(offset: u32) -> u32 {
     }
 }
 
+fn xfb_yuv(x: u32, y: u32) -> vec3i {
+    let c = vec3i(load(x, y).rgb);
+    let yuv = c.r * vec3i(66, -38, 112) + c.g * vec3i(129, -74, -94) + c.b * vec3i(25, 112, -18);
+    return ((yuv + vec3i(128)) >> vec3u(8u)) + vec3i(16, 128, 128);
+}
+
+fn encode_xfb(word: u32) -> u32 {
+    let x = (word * 2u) % params.width;
+    let y = (word * 2u) / params.width;
+    let first = xfb_yuv(x, y);
+    let second = xfb_yuv(x + 1u, y);
+    // shared chroma is centered on the even pixel, with the left edge clamped
+    let left = xfb_yuv(max(x, 1u) - 1u, y);
+    let uv = vec2u(left.yz + 2 * first.yz + second.yz) >> vec2u(2u);
+    return u32(first.x) | (uv.x << 8u) | (u32(second.x) << 16u) | (uv.y << 24u);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     let word = id.y * groups.x * 64u + id.x;
     if (word >= params.wordCount) {
+        return;
+    }
+    if (params.encoding == 7u) {
+        outWords[params.outWord + word] = encode_xfb(word);
         return;
     }
     let base = word * 4u;
