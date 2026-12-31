@@ -177,7 +177,7 @@ struct FrameTransformEntry {
   // Constant-velocity prediction of a non-indexed transform, so repeated meshes match
   // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
   Mat3x4<float> predictedPosition{};
-  // the accepted predecessor carries this track forward, in units per retrace
+  // units per retrace. with no confidence a sprite's step can only confirm the next one.
   std::array<float, 3> velocity{};
   float travelSquared = 0.f;
   float turnSquared = 0.f;
@@ -2309,8 +2309,7 @@ void match_look_alikes(const std::vector<ViewCamera>& views, std::span<const uin
     currentMatched[current] = 1;
   };
 
-  // A unique draw has no identity ambiguity. Keep the conservative
-  // interpolation fallback for malformed/non-finite matrices.
+  // even a lone sprite can be a replacement. check its motion once the camera is known.
   if (previousAlone.size() == 1 && currentAlone.size() == 1) {
     if (!different_objects(s_previousDraws[previousAlone.front()], s_currentDraws[currentAlone.front()])) {
       pair(previousAlone.front(), currentAlone.front());
@@ -2835,6 +2834,65 @@ void find_cameras(const std::vector<size_t>& partners) {
       s_diagCuts.fetch_add(1, std::memory_order_relaxed);
     }
   }
+}
+
+// a matrix can be reused for a different sprite, even at the same address
+bool replacement_sprite(size_t draw, std::span<const size_t> partners) noexcept {
+  const auto sprite = [](const FrameTransformEntry& entry) {
+    return !entry.solid && (entry.vertices == 4 || entry.vertices == 6) && !entry.transform.indexedMatrices &&
+           !has_name(entry.source) && !entry.fillsView && entry.transform.position.m2.w() < 0.f;
+  };
+  auto& now = s_currentFrameTransforms[draw];
+  if (!sprite(now)) return false;
+  const auto& old = s_previousFrameTransforms[partners[draw]];
+  if (!sprite(old)) return false;
+
+  const auto& from = old.transform.position;
+  const auto& to = now.transform.position;
+  const auto& lens = old.transform.projection;
+  // allow an eighth of the view per retrace to start, then follow the measured velocity
+  const auto on_track = [&](const std::array<double, 3>& at, bool moving) {
+    const double reach = (moving || old.confidence ? 0.125 : 0.25) * s_stepRetraces;
+    const double step = moving ? s_stepRetraces : 0.;
+    const double x = from.m0.w() + step * old.velocity[0];
+    const double y = from.m1.w() + step * old.velocity[1];
+    const double z = from.m2.w() + step * old.velocity[2];
+    if (!(z < 0. && at[2] < 0.)) return false;
+    const double dx = lens.m0.x() * (at[0] * z - x * at[2]);
+    const double dy = lens.m1.y() * (at[1] * z - y * at[2]);
+    const double limit = reach * z * at[2];
+    return dx * dx + dy * dy <= limit * limit;
+  };
+  const std::array<double, 3> seen{to.m0.w(), to.m1.w(), to.m2.w()};
+  if (on_track(seen, false) || (!old.relative && on_track(seen, true))) return false;
+  const auto* camera = camera_of(now.transform);
+  if (camera && camera->cut) return false;
+  if (camera && camera->toPrevious && same_projection(camera->projection, now.transform.projection) &&
+      same_projection(s_previousFrameTransforms[camera->previousEntry].transform.projection, lens)) {
+    const auto world = camera->toPrevious->origin_after(to);
+    if (on_track(world, false) || (old.relative && on_track(world, true))) return false;
+  }
+  // a glow drawn with a model can start as fast as the model does
+  const auto moves_with = [&](size_t other) {
+    const auto& part = s_currentDraws[other];
+    if (partners[other] == SIZE_MAX || part.flat || part.indexed || (!part.solid && !has_name(part.source))) {
+      return false;
+    }
+    const auto together = [](const FrameTransformSnapshot& a, const FrameTransformSnapshot& b) {
+      return a.viewportIdentity == b.viewportIdentity && same_projection(a.projection, b.projection) &&
+             a.position.m0.w() == b.position.m0.w() && a.position.m1.w() == b.position.m1.w() &&
+             a.position.m2.w() == b.position.m2.w();
+    };
+    return together(now.transform, s_currentFrameTransforms[other].transform) &&
+           together(old.transform, s_previousFrameTransforms[partners[other]].transform);
+  };
+  if ((draw && moves_with(draw - 1)) || (draw + 1 < partners.size() && moves_with(draw + 1))) return false;
+
+  // a second step can confirm a fast projectile. never use this guess to assign a partner.
+  continue_track(now, old, camera);
+  now.confidence = 0;
+  now.followsCamera = true;
+  return true;
 }
 
 // a looping animation can jump back to an equivalent pose in a single step
@@ -3646,14 +3704,21 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     find_turning_drums(currentToPrevious);
   }
 
-  s_perspectiveMatches = 0;
-  for (size_t i = 0; i < currentToPrevious.size(); ++i) {
-    s_perspectiveMatches += currentToPrevious[i] != SIZE_MAX && !s_currentDraws[i].flat ? 1u : 0u;
-  }
   // Interpolation never pauses on match quality: an unmatched draw just renders its
   // end-frame state, while a ratio gate flapped the whole output cadence instead.
   const bool eligible = frame_interpolation_active();
-
+  if (eligible) find_cameras(currentToPrevious);
+  s_perspectiveMatches = 0;
+  for (size_t i = 0; i < currentToPrevious.size(); ++i) {
+    const auto& draw = s_currentDraws[i];
+    auto& partner = currentToPrevious[i];
+    if (partner == SIZE_MAX || draw.flat) continue;
+    if (eligible && !draw.solid && replacement_sprite(i, currentToPrevious)) {
+      partner = SIZE_MAX;
+      continue;
+    }
+    ++s_perspectiveMatches;
+  }
   // Overlay observability: the live match ratio, and how often the scene sits in
   // low-match territory where most draws look the same in all pictures.
   {
@@ -3774,7 +3839,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     static std::vector<size_t> bonePairs;
     paletteSlotKeys.clear();
     bonePairs.clear();
-    find_cameras(currentToPrevious);
     constexpr size_t MinRigidDraws = 256;
     const bool collectRigid = s_perspectiveMatches >= MinRigidDraws;
     struct RigidDraw {

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace aurora::gfx {
@@ -572,6 +573,39 @@ TEST_F(GfxRecordingTest, OffscreenReuseSurvivesEfbResizeCycles) {
     end_offscreen();
   }
   EXPECT_EQ(detail::testing::offscreen_cache_stats().entries, 2);
+}
+
+TEST(GfxRecording, DisjointLogicOpTilesStayBatched) {
+  auto& state = gx::g_gxState;
+  auto previous = std::exchange(state, gx::GXState{});
+  state.vtxDesc[GX_VA_POS] = GX_DIRECT;
+  state.vtxFmts[GX_VTXFMT0].attrs[GX_VA_POS] = {GX_POS_XY, GX_U8};
+  state.pnMtx[0].pos = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  state.proj = {{1.f / 32, 0, 0, -1}, {0, 1.f / 32, 0, -1}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  std::vector<u8> vertices;
+  std::vector<u16> indices;
+  for (u8 y = 0; y < 64; ++y) {
+    for (u8 x = 0; x < 64; ++x) {
+      const auto base = static_cast<u16>(vertices.size() / 2);
+      const auto right = static_cast<u8>(x + 1), bottom = static_cast<u8>(y + 1);
+      vertices.insert(vertices.end(), {x, y, right, y, right, bottom, x, bottom});
+      for (int corner : {0, 1, 2, 2, 3, 0}) indices.push_back(static_cast<u16>(base + corner));
+    }
+  }
+  const auto batch = [&] {
+    return gx::fifo::logic_batch_size(GX_VTXFMT0, vertices, static_cast<u16>(vertices.size() / 2),
+                                      {reinterpret_cast<const u8*>(indices.data()), indices.size() * sizeof(u16)});
+  };
+  EXPECT_EQ(batch(), 8192u);
+  state.proj.m0[1] = 0.5f;
+  EXPECT_EQ(batch(), 1u);
+  state.proj.m0[1] = 0;
+  // duplicate the first tile, then fold its second triangle onto the first
+  std::copy_n(indices.begin(), 6, indices.begin() + 6);
+  EXPECT_EQ(batch(), 2u);
+  indices[4] = 1;
+  EXPECT_EQ(batch(), 1u);
+  state = std::move(previous);
 }
 
 TEST_F(GfxRecordingTest, LargeScissorsOnlyKeepPixelsInsideTheViewport) {

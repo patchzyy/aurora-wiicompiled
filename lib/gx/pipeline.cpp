@@ -11,6 +11,7 @@
 #include "shader_info.hpp"
 #include "uber_shader.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <string_view>
@@ -95,6 +96,7 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
   auto pipeline = create(config);
   if (inverts_destination(config.blendMode, config.blendOp) && blends(config)) {
     pipeline.prepass = create(inverting_state(config)).main;
+    pipeline.invertsDestination = true;
   }
   return pipeline;
 }
@@ -135,6 +137,7 @@ gfx::CompiledPipeline create_pipeline(const UberPipelineConfig& config, const gf
                                                                        : LogicSource::Color);
   if (pipeline.main && (config.flags & UberInvertsDestination) != 0) {
     pipeline.prepass = create(inverting_state(fixedState), LogicSource::Ones).main;
+    pipeline.invertsDestination = true;
     if (!pipeline.prepass) {
       return {};
     }
@@ -195,6 +198,35 @@ struct EncodeState {
 };
 EncodeState sEncodeState;
 uint32_t sUberDrawCount = 0;
+
+// each fragment must invert the result of the preceding primitive, including in a merged display list.
+void draw_inverting(const DrawData& data, const gfx::CompiledPipeline& pipeline, const wgpu::RenderPassEncoder& pass,
+                    bool moved) {
+  const auto pair = [&](auto draw) {
+    gfx::bind_pipeline(pipeline.prepass, pass);
+    draw();
+    gfx::bind_pipeline(pipeline.main, pass);
+    draw();
+  };
+  const uint32_t firstIndex = data.idxRange.offset / sizeof(uint16_t);
+  if (data.instanceCount > 1) {
+    // a line or point expands to one quad per instance
+    for (uint32_t i = 0; i < data.instanceCount; ++i) {
+      pair([&] { pass.DrawIndexed(data.indexCount, 1, firstIndex, 0, i); });
+    }
+    return;
+  }
+  const uint32_t count = data.indexCount ? data.indexCount : data.vtxCount;
+  const uint32_t batch = moved ? 3 : 3 * data.logicBatchSize;
+  for (uint32_t i = 0; i < count; i += batch) {
+    const uint32_t size = std::min(count - i, batch);
+    if (data.indexCount != 0) {
+      pair([&] { pass.DrawIndexed(size, 1, firstIndex + i); });
+    } else {
+      pair([&] { pass.Draw(size, 1, i); });
+    }
+  }
+}
 } // namespace
 
 void reset_encode_state() noexcept { sEncodeState = {}; }
@@ -248,7 +280,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     }
     state.immediates = immediateData;
   }
-  const uint32_t uniformOffset = blendedBlock != NoBlendedCopy ? blendedBlock : data.uniformRange.offset;
+  const uint32_t uniformOffset = blendedBlock != NoBlendedCopy ? blendedBlock : data.uniformOffset;
   if (uniformOffset != state.uniformOffset) {
     pass.SetBindGroup(1, resources.uniformBindGroup, 1, &uniformOffset);
     state.uniformOffset = uniformOffset;
@@ -278,6 +310,12 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     }
   };
   if (pipeline.prepass) {
+    if (pipeline.invertsDestination) {
+      const bool moved =
+          blendedBlock != NoBlendedCopy || blendedVertices != NoBlendedCopy || skinOffset != NoBlendedCopy;
+      draw_inverting(data, pipeline, pass, moved);
+      return;
+    }
     gfx::bind_pipeline(pipeline.prepass, pass);
     draw();
   }

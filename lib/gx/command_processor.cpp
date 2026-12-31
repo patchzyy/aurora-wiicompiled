@@ -865,6 +865,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
+  u32 logicBatchSize = 1;
+  if (inverts_destination(state.blendMode, state.blendOp))
+    UNLIKELY {
+      const std::span indices{static_cast<const u8*>(indexData), size_t{numIndices} * sizeof(u16)};
+      logicBatchSize = lineMode != 0 ? 2 : logic_batch_size(fmt, {vertexData, vertRange.size}, vtxCount, indices);
+    }
   cache.lastDrawFmt = fmt;
   gfx::push_draw_command(DrawData{
       .pipeline = shaderMode == AURORA_SHADER_MODE_UBER ? pipeline.uberRef : pipeline.ref,
@@ -872,7 +878,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
       .vertRange = vertRange,
       .idxRange = idxRange,
-      .uniformRange = cache.uniformRange,
+      .uniformOffset = cache.uniformRange.offset,
+      .logicBatchSize = logicBatchSize,
       .blendedDraw = cache.blendedDraw,
       .interpVertices = interpolate && cache.interpRecorded && !indexedMatrices
                             ? record_interpolated_vertices(fmt)
@@ -950,6 +957,15 @@ public:
 
   size_t size() const noexcept { return m_count; }
 
+  bool direct_xy(size_t index, float& x, float& y) const noexcept {
+    if (m_mode != GX_DIRECT || index >= m_count) return false;
+    const u8* p = m_data.data() + index * m_stride + m_offset;
+    x = component(p);
+    y = component(p + m_width);
+    return (std::bit_cast<u32>(x) & 0x7f800000u) != 0x7f800000u &&
+           (std::bit_cast<u32>(y) & 0x7f800000u) != 0x7f800000u;
+  }
+
   bool read(size_t index, Vec4<float>& clip) const noexcept {
     const auto& state = g_gxState;
     if (index >= m_count) return false;
@@ -997,6 +1013,69 @@ private:
   float m_scale = 1.f;
   size_t m_count = 0;
 };
+
+// keep disjoint screen geometry batched. with just scale and translation, testing the original coordinates
+// also handles touching edges without having to predict how the gpu rounds the transformed positions.
+u32 logic_batch_size(GXVtxFmt fmt, std::span<const u8> vertices, u16 count, std::span<const u8> indices) noexcept {
+  const u32 triangles = (indices.empty() ? count : static_cast<u32>(indices.size() / sizeof(u16))) / 3;
+  const auto& state = g_gxState;
+  if (triangles < 2 || !count || state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE || state.currentPnMtx >= MaxPnMtx) {
+    return 1;
+  }
+  const auto axisAligned = [](const auto& m) {
+    return m.m0[1] == 0 && m.m0[2] == 0 && m.m1[0] == 0 && m.m1[2] == 0;
+  };
+  if (!axisAligned(state.pnMtx[state.currentPnMtx].pos) || !axisAligned(state.proj) ||
+      state.proj.m3 != Vec4<float>{0, 0, 0, 1}) {
+    return 1;
+  }
+  const ClipPositions positions{fmt, vertices, static_cast<u32>(vertices.size() / count)};
+  struct Bounds {
+    float l, r, t, b;
+    u32 corners = 0;
+
+    bool completes_rectangle(const Bounds& other) const {
+      if (l != other.l || r != other.r || t != other.t || b != other.b) return false;
+      const u32 diagonal = corners & other.corners;
+      return (corners | other.corners) == 15 && (diagonal == 0b1001 || diagonal == 0b0110);
+    }
+  };
+  // combine adjacent groups in pairs. a possible overlap limits every batch to the smaller group size.
+  u32 batch = std::bit_ceil(triangles);
+  const auto bounds = [&](auto& self, u32 first, u32 size) -> Bounds {
+    if (size == 1) {
+      float x[3], y[3];
+      for (u32 i = 0; i < 3; ++i) {
+        const u32 at = first * 3 + i;
+        const u32 index = indices.empty() ? at : unaligned_load<u16>(&indices[at * sizeof(u16)]);
+        if (!positions.direct_xy(index, x[i], y[i])) {
+          batch = 1;
+          return {};
+        }
+      }
+      Bounds box{std::min({x[0], x[1], x[2]}), std::max({x[0], x[1], x[2]}),
+                 std::min({y[0], y[1], y[2]}), std::max({y[0], y[1], y[2]})};
+      for (u32 i = 0; i < 3; ++i) {
+        if ((x[i] != box.l && x[i] != box.r) || (y[i] != box.t && y[i] != box.b)) {
+          box.corners = 0;
+          break;
+        }
+        box.corners |= 1u << ((x[i] == box.r ? 1 : 0) + (y[i] == box.b ? 2 : 0));
+      }
+      return box;
+    }
+    const u32 half = size / 2;
+    const auto a = self(self, first, half);
+    if (batch == 1 || first + half >= triangles) return a;
+    const auto b = self(self, first + half, half);
+    if (a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b && !a.completes_rectangle(b)) {
+      batch = std::min(batch, half);
+    }
+    return {std::min(a.l, b.l), std::max(a.r, b.r), std::min(a.t, b.t), std::max(a.b, b.b)};
+  };
+  bounds(bounds, 0, batch);
+  return batch;
+}
 
 // Whether the four corners are those of the picture, as of an effect that is laid over the whole scene.
 static bool fills_view(GXVtxFmt fmt, std::span<const u8> data, u32 stride, const void* indexData) noexcept {
@@ -1148,7 +1227,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
                           owned == sDrawCache.owned && direct == sDrawCache.direct &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
-  // an op that inverts the target first does so once for a whole draw
+  // keep an inverting draw's disjoint batches within the geometry we checked
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff &&
                         !inverts_destination(g_gxState.blendMode, g_gxState.blendOp);

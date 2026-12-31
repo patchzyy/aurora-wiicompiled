@@ -3,6 +3,8 @@
 #include "../gfx/pipeline_cache.hpp"
 #include "gx.hpp"
 
+#include <span>
+
 namespace aurora::gx {
 struct DrawData {
   gfx::PipelineRef pipeline;
@@ -12,7 +14,9 @@ struct DrawData {
   WGPUBindGroup textureBindGroup;
   gfx::Range vertRange;
   gfx::Range idxRange;
-  gfx::Range uniformRange;
+  uint32_t uniformOffset;
+  // consecutive triangles proven disjoint at the recorded pose
+  uint32_t logicBatchSize = 1;
   // Its number among the draws recorded for frame interpolation (see g_blendedBlocks), or UINT32_MAX.
   uint32_t blendedDraw = UINT32_MAX;
   InterpolatedVertices interpVertices;
@@ -22,6 +26,10 @@ struct DrawData {
   uint32_t indexCount;
   uint32_t dstAlpha;
 };
+
+namespace fifo {
+u32 logic_batch_size(GXVtxFmt fmt, std::span<const u8> vertices, u16 count, std::span<const u8> indices) noexcept;
+}
 
 constexpr uint32_t GXPipelineConfigVersion = 15;
 struct PipelineConfig {

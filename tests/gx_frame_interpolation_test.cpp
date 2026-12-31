@@ -99,6 +99,7 @@ struct Draw {
   uint32_t vertices = 3;
   bool frozenDepth = false;
   bool fillsView = false;
+  bool solid = true;
 };
 // After its place a vertex has the number of its texture coordinate.
 constexpr size_t kVertexStride = 16;
@@ -185,7 +186,7 @@ protected:
               .projection = draw.projection,
               .usedPnMtxMask = mask,
               .vertices = draw.direct.empty() ? draw.vertices : draw.direct.front().count,
-              .solid = draw.quads.empty(),
+              .solid = draw.solid && draw.quads.empty(),
               .flat = draw.flat,
               .owned = !draw.quads.empty(),
               .frozenDepth = draw.frozenDepth,
@@ -1890,6 +1891,99 @@ TEST_F(FrameInterpolationTest, AFrameThatIsNotShownStillCounts) {
   EXPECT_NEAR(staged_position(m_uniforms.at(m_own[0])).m0.w(), 100.f, 1e-3f);
   run_frame({{.slots = {translation(200.f, 0.f, -500.f)}}}, {0.25f});
   EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 125.f, 1e-3f);
+}
+
+// a translucent quad drawn with its own position matrix
+Draw sprite(float x, float z = -500.f) {
+  return {.slots = {translation(x, 0.f, z)}, .vertices = 4, .solid = false};
+}
+
+TEST_F(FrameInterpolationTest, ANewPuffDoesNotInheritTheOnlyOldOne) {
+  for (const uint32_t step : {1u, 2u}) {
+    set_step_retraces(step);
+    run_frame({});
+    run_frame({sprite(-150.f)});
+    auto puff = sprite(150.f);
+    puff.color = 0.25f;
+    run_frame({puff}, {0.25f, 0.75f, 1.f});
+    for (size_t picture : {0u, 1u}) {
+      EXPECT_FLOAT_EQ(staged_position(block(0, picture, 3)).m0.w(), 150.f);
+      EXPECT_FLOAT_EQ(staged_color(block(0, picture, 3)), puff.color);
+    }
+    run_frame({sprite(154.f)});
+    EXPECT_FLOAT_EQ(staged_position(block(0, 0, 2)).m0.w(), 152.f);
+    run_frame({sprite(-120.f)});
+    EXPECT_FLOAT_EQ(staged_position(block(0, 0, 2)).m0.w(), -120.f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, AReplacementSparkLeavesItsNeighborsOnTheirTracks) {
+  run_frame({sprite(-180.f), sprite(0.f), sprite(50.f)});
+  run_frame({sprite(-178.f), sprite(4.f), sprite(46.f)});
+  auto next = sprite(180.f);
+  next.geometry = 9;
+  run_frame({sprite(42.f), next, sprite(8.f)});
+  EXPECT_FLOAT_EQ(staged_position(block(0, 0, 2)).m0.w(), 44.f);
+  EXPECT_FLOAT_EQ(staged_position(block(1, 0, 2)).m0.w(), 180.f);
+  EXPECT_FLOAT_EQ(staged_position(block(2, 0, 2)).m0.w(), 6.f);
+}
+
+TEST_F(FrameInterpolationTest, AReusedMatrixIsNotAParticleName) {
+  const auto spark = [](float x) {
+    auto draw = sprite(x);
+    draw.source = 0x1000;
+    draw.vertices = 6;
+    return draw;
+  };
+  run_frame({spark(100.f)});
+  run_frame({spark(102.f)});
+  run_frame({spark(-100.f)});
+  EXPECT_FLOAT_EQ(staged_position(block(0, 0, 2)).m0.w(), -100.f);
+}
+
+TEST_F(FrameInterpolationTest, ASecondFastStepConfirmsAnAnonymousProjectile) {
+  for (const float scale : {0.01f, 1.f, 1000.f}) {
+    const auto shot = [scale](float x) { return sprite(x * scale, -500.f * scale); };
+    run_frame({});
+    run_frame({shot(-300.f)});
+    run_frame({shot(-100.f)});
+    run_frame({shot(100.f)});
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w() / scale, 0.f, 1e-3f);
+    run_frame({shot(300.f)});
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w() / scale, 200.f, 1e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, SpriteTravelAllowsForTheCameraAndTheLengthOfTheStep) {
+  const auto frame = [](float pan, float x) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(pan, 0.f, -1500.f)}},
+                             {.geometry = 3, .slots = {translation(pan, 0.f, -2000.f)}},
+                             sprite(pan + x)};
+  };
+  run_frame(frame(0.f, -200.f));
+  run_frame(frame(200.f, -120.f));
+  EXPECT_FLOAT_EQ(staged_position(block(2, 0, 2)).m0.w(), -60.f);
+  set_step_retraces(2);
+  run_frame(frame(300.f, 40.f));
+  EXPECT_FLOAT_EQ(staged_position(block(2, 0, 2)).m0.w(), 210.f);
+  run_frame(frame(250.f, -300.f));
+  EXPECT_FLOAT_EQ(staged_position(block(2, 0, 2)).m0.w(), -25.f);
+}
+
+TEST_F(FrameInterpolationTest, AThrownObjectCanStartFast) {
+  const auto frame = [](float x) {
+    auto named = sprite(x);
+    named.source = object_matrix(1, 0);
+    return std::vector<Draw>{named,
+                             {.geometry = 2, .slots = {translation(x, 0.f, -500.f)}, .vertices = 4},
+                             sprite(x),
+                             {.geometry = 3, .slots = {translation(x, 0.f, -500.f)}, .vertices = 48, .solid = false},
+                             {.geometry = 4, .slots = {translation(0.f, 0.f, -2000.f)}, .vertices = 100}};
+  };
+  run_frame(frame(-150.f));
+  run_frame(frame(-150.f));
+  run_frame(frame(150.f));
+  for (size_t i = 0; i < 4; ++i) EXPECT_FLOAT_EQ(staged_position(block(i, 0, 2)).m0.w(), 0.f);
 }
 
 // Sparks that all look alike, each drawn on its own.

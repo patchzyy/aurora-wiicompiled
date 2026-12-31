@@ -9,6 +9,7 @@
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
 #include "gx/depth_plane.hpp"
+#include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
 #include "gx/shader_info.hpp"
@@ -2246,7 +2247,7 @@ private:
   wgpu::BindGroup m_depths;
 };
 
-// the passes of gx::render
+// compare the shaders on identical geometry in each pass. the ordering test below goes through gx::render.
 void render_case(const wgpu::RenderPassEncoder& pass, const gfx::CompiledPipeline& pipeline, const Draw& draw,
                  u32 dstAlpha) {
   if (dstAlpha != UINT32_MAX) {
@@ -3174,6 +3175,109 @@ TEST_F(UberShaderTest, LogicOpsMatchTheirTruthTable) {
       }
     }
   }
+}
+
+TEST_F(UberShaderTest, LogicOpsInvertTheResultOfThePreviousPrimitive) {
+  take_uber_draw_count();
+  const auto layout = target_layout(false);
+  const SceneTargets targets{layout};
+  const auto readback = create_buffer(wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, Images::Bytes);
+  const auto& resources = gfx::detail::resources();
+  // a nonzero first index, then the triangles in reverse order and the point expansion quad
+  constexpr std::array<u16, 14> Indices{0, 0, 3, 4, 5, 0, 1, 2, 0, 1, 3, 3, 2, 0};
+  webgpu::g_queue.WriteBuffer(resources.indexBuffer, 0, Indices.data(), sizeof(Indices));
+  for (const auto op : {GX_LO_REVOR, GX_LO_NAND}) {
+    for (const bool points : {false, true}) {
+      auto config = pipeline_config({});
+      config.depthFunc = GX_ALWAYS;
+      config.blendMode = GX_BM_LOGIC;
+      config.blendOp = op;
+      auto& shader = config.shaderConfig;
+      shader.logicSource = underlying(logic_source(config.blendMode, op));
+      shader.lineMode = points ? 3 : 0;
+      add_float_attr(shader, GX_VA_POS, 3);
+      shader.attrs[GX_VA_CLR0] = {
+          .attrType = GX_DIRECT, .cnt = 1, .compType = GX_RGBA8, .offset = shader.vtxStride, .le = false};
+      shader.vtxStride += 4;
+      shader.colorChannels[GX_COLOR0].matSrc = shader.colorChannels[GX_ALPHA0].matSrc = GX_SRC_VTX;
+      add_stage(shader, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_RASC, 0).alphaPass = {
+          GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_RASA};
+
+      Uploads uploads;
+      Rng rng{1};
+      auto scene = make_scene(rng, shader, {.fullScreenLayers = 2});
+      if (points) {
+        scene.vertexCount = 2;
+        const Point center{};
+        for (u32 i = 0; i < 2; ++i) {
+          write_element(rng, GX_VA_POS, shader.attrs[GX_VA_POS], &scene.vertices[i * shader.vtxStride], &center);
+        }
+        g_gxState.pointSize = 192;
+      }
+      const auto layer = [&](bool reverse) {
+        for (u32 i = 0; i < scene.vertexCount; ++i) {
+          const bool first = (i < scene.vertexCount / 2) != reverse;
+          auto* color = &scene.vertices[i * shader.vtxStride + shader.attrs[GX_VA_CLR0].offset];
+          color[0] = color[2] = first ? 255 : 0;
+          color[1] = color[3] = first ? 0 : 255;
+        }
+        return uploads.add(rng, scene, shader);
+      };
+      const auto native = layer(false);
+      const auto replay = layer(true);
+      ASSERT_EQ(native.uniformOffset, 0u);
+      uploads.submit();
+      for (const bool uber : {false, true}) {
+        const auto ref = uber ? gfx::find_uber_pipeline(config, layout) : gfx::find_pipeline(config, layout);
+        for (const bool indexed : {false, true}) {
+          if (points && !indexed) continue;
+          for (const bool blended : {false, true}) {
+            SCOPED_TRACE(fmt::format("op {} points {} uber {} indexed {} replay {}", static_cast<u32>(op), points,
+                                     uber, indexed, blended));
+            const auto encoder = webgpu::g_device.CreateCommandEncoder();
+            const auto pass = targets.begin(encoder);
+            pass.SetBindGroup(0, resources.staticBindGroup);
+            const std::array vertices{replay.immediates.vtxStart};
+            const std::array blocks{replay.uniformOffset};
+            if (blended) {
+              g_blendedVertices = vertices;
+              g_blendedBlocks = blocks;
+            }
+            reset_encode_state();
+            render(DrawData{
+                .pipeline = ref,
+                .uberPipeline = uber ? ref : 0,
+                .textureBindGroup = native.textures.Get(),
+                .idxRange = {.offset = points ? 16u : 4u},
+                .blendedDraw = 0,
+                .immediateData = native.immediates,
+                .vtxCount = static_cast<u16>(native.vertexCount),
+                .instanceCount = static_cast<u16>(points ? 2 : 1),
+                .indexCount = indexed ? 6u : 0u,
+                .dstAlpha = UINT32_MAX,
+            }, pass);
+            reset_encode_state();
+            g_blendedVertices = {};
+            g_blendedBlocks = {};
+            pass.End();
+            targets.read(encoder, readback, 0);
+            submit(encoder);
+            with_mapped(readback, [&](const u8* data) {
+              const auto* center = Images::at(data).color + (PixelCount / 2 + TargetSize / 2) * 4;
+              // REVOR with 1 then 0, or NAND with 0 then 1, gives 0 regardless of the initial pixel.
+              const bool reversed = blended != (indexed && !points);
+              const bool red = reversed != (op == GX_LO_NAND);
+              EXPECT_EQ(center[0], red ? 255 : 0);
+              EXPECT_EQ(center[1], red ? 0 : 255);
+              EXPECT_EQ(center[2], center[0]);
+              EXPECT_EQ(center[3], center[1]);
+            });
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(take_uber_draw_count(), 6u); // two ops, three native draws each
 }
 
 TEST_F(UberShaderTest, RealPipelinesMatchBlending) { expect_same_pictures(blend_cases(), target_layout(false)); }
