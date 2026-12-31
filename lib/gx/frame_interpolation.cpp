@@ -341,13 +341,28 @@ struct RecordedBlocks {
 };
 
 // cpu-skinned meshes keep the same indices and rewrite the indexed arrays.
+struct SkinLayout {
+  u32 positions = 0;
+  u32 normals = 0;
+  u32 positionStride = 0;
+  u32 normalStride = 0;
+  u32 normalOffset = 0;
+  u32 bytes = 0;
+  bool interleaved = false;
+  bool littleEndian = false;
+
+  bool operator==(const SkinLayout&) const = default;
+};
 struct VertexSnapshot {
   std::vector<uint8_t> bytes;
+  SkinLayout layout;
   InterpolatedVertices replay;
-  u32 positionStart;
-  u32 normalStart;
-  bool littleEndian;
-  size_t draw;
+  u32 positionStart = 0;
+  u32 normalStart = 0;
+  HashType look = 0;
+  size_t draw = 0;
+  // the draw of the previous frame that its matrix blends from.
+  size_t partner = SIZE_MAX;
 };
 std::unordered_map<HashType, VertexSnapshot> s_previousVertices, s_currentVertices;
 size_t s_snapshotBytes = 0;
@@ -4024,6 +4039,15 @@ bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedByt
     s_diagFrozenTurned.store(frozenTurned, std::memory_order_relaxed);
     s_diagArc.store(arcPairs, std::memory_order_relaxed);
 
+    // the vertices of a skinned mesh turn against its matrix, so both have to blend from the same draw.
+    for (auto& [id, mesh] : s_currentVertices) {
+      const auto pair = preparedTransforms[mesh.draw].nonIndexedPairOffset;
+      if (currentToPrevious[mesh.draw] < s_previousFrameTransforms.size() && pair != kNoPreparedPair &&
+          preparedPairs[pair].valid && std::ranges::find(strangers, mesh.draw) == strangers.end()) {
+        mesh.partner = currentToPrevious[mesh.draw];
+      }
+    }
+
     if (blending) {
       moves = write_blended_blocks(weights, extraPictures, changesFrame, currentToPrevious, preparedTransforms,
                                    preparedPairs, origins, uniforms, alignment, blockCopies, vertices, vertexCopies);
@@ -4063,25 +4087,109 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
   diagnostics.framesLate = s_diagFramesLate.load(std::memory_order_relaxed);
 }
 
-InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept {
-  if (s_currentFrameTransforms.empty() || s_currentFrameTransforms.back().flat) return {};
+namespace {
+std::optional<SkinLayout> skin_layout(GXVtxFmt fmt) noexcept {
   const auto& state = g_gxState;
   const auto& pos = state.arrays[GX_VA_POS];
   const auto& nrm = state.arrays[GX_VA_NRM];
   const auto& attrs = state.vtxFmts[fmt].attrs;
+  constexpr u32 MaxVertices = 65536;
+  if (interleaved_skin(state, fmt)) {
+    if (pos.size < 12 || nrm.size < 3 || pos.size > pos.stride * MaxVertices || nrm.size > pos.stride * MaxVertices) {
+      return {};
+    }
+    const auto offset =
+        static_cast<u32>(reinterpret_cast<uintptr_t>(nrm.data) - reinterpret_cast<uintptr_t>(pos.data));
+    return SkinLayout{.positions = (pos.size - 12) / pos.stride + 1,
+                      .normals = (nrm.size - 3) / nrm.stride + 1,
+                      .positionStride = pos.stride,
+                      .normalStride = nrm.stride,
+                      .normalOffset = offset,
+                      .bytes = (std::max(pos.size, offset + nrm.size) + 3) & ~3u,
+                      .interleaved = true,
+                      .littleEndian = pos.le};
+  }
   const auto indexed = [&](GXAttr attr) {
     return state.vtxDesc[attr] == GX_INDEX8 || state.vtxDesc[attr] == GX_INDEX16;
   };
   if (!indexed(GX_VA_POS) || !indexed(GX_VA_NRM) || !pos.data || !nrm.data ||
       attrs[GX_VA_POS].cnt != GX_POS_XYZ || attrs[GX_VA_POS].type != GX_S16 || pos.stride != 6 ||
       attrs[GX_VA_NRM].cnt != GX_NRM_XYZ || attrs[GX_VA_NRM].type != GX_S8 || nrm.stride != 3 ||
-      !pos.size || pos.size > 6 * 65536 || pos.size % 6 || nrm.size != pos.size / 2) return {};
+      !pos.size || pos.size > 6 * MaxVertices || pos.size % 6 || nrm.size != pos.size / 2) return {};
+  const u32 normalOffset = (pos.size + 3) & ~3u;
+  return SkinLayout{.positions = pos.size / 6,
+                    .normals = nrm.size / 3,
+                    .positionStride = 6,
+                    .normalStride = 3,
+                    .normalOffset = normalOffset,
+                    .bytes = (normalOffset + nrm.size + 3) & ~3u,
+                    .littleEndian = pos.le};
+}
+
+// `output` starts as the current pose, for the bytes between the vertices.
+void blend_skin(const SkinLayout& layout, const uint8_t* from, const uint8_t* to, float t, uint8_t* output) noexcept {
+  const auto blend = [t](int x, int y, int limit) {
+    return std::clamp(static_cast<int>(std::lrint(x + (y - x) * t)), -limit, limit - 1);
+  };
+  const auto le = layout.littleEndian;
+  if (layout.interleaved) {
+    const bool swap = le != (std::endian::native == std::endian::little);
+    const auto read = [swap](const uint8_t* p) {
+      uint32_t bits;
+      std::memcpy(&bits, p, sizeof(bits));
+      return std::bit_cast<float>(swap ? bswap(bits) : bits);
+    };
+    for (u32 i = 0; i < layout.positions; ++i) {
+      for (u32 at = i * layout.positionStride, end = at + 12; at < end; at += 4) {
+        const float x = read(from + at);
+        auto bits = std::bit_cast<uint32_t>(x + (read(to + at) - x) * t);
+        if (swap) bits = bswap(bits);
+        std::memcpy(output + at, &bits, sizeof(bits));
+      }
+    }
+  } else {
+    const auto read = [le](const uint8_t* p) { return static_cast<int16_t>((p[le] << 8) | p[!le]); };
+    for (u32 at = 0; at < layout.positions * 6; at += 2) {
+      const auto v = static_cast<uint16_t>(blend(read(from + at), read(to + at), 32768));
+      output[at + le] = static_cast<uint8_t>(v >> 8);
+      output[at + !le] = static_cast<uint8_t>(v);
+    }
+  }
+  for (u32 i = 0; i < layout.normals; ++i) {
+    for (u32 at = layout.normalOffset + i * layout.normalStride, end = at + 3; at < end; ++at) {
+      output[at] = static_cast<uint8_t>(blend(static_cast<int8_t>(from[at]), static_cast<int8_t>(to[at]), 128));
+    }
+  }
+}
+
+// the pose that a mesh blends from. an interleaved one has a new address, so it follows its matrix.
+const VertexSnapshot* previous_pose(HashType id, const VertexSnapshot& current) noexcept {
+  if (!current.layout.interleaved) {
+    const auto found = s_previousVertices.find(id);
+    return found != s_previousVertices.end() ? &found->second : nullptr;
+  }
+  if (current.partner == SIZE_MAX) return nullptr;
+  for (const auto& [key, before] : s_previousVertices) {
+    if (before.draw == current.partner && before.look == current.look && before.layout == current.layout) {
+      return &before;
+    }
+  }
+  return nullptr;
+}
+} // namespace
+
+InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept {
+  if (s_currentFrameTransforms.empty() || s_currentFrameTransforms.back().flat) return {};
+  const auto layout = skin_layout(fmt);
+  if (!layout) return {};
+  const auto& pos = g_gxState.arrays[GX_VA_POS];
+  const auto& nrm = g_gxState.arrays[GX_VA_NRM];
 
   const std::array<uintptr_t, 4> key{reinterpret_cast<uintptr_t>(pos.data), reinterpret_cast<uintptr_t>(nrm.data),
-                                    pos.size, uintptr_t(attrs[GX_VA_POS].frac) * 2 + pos.le};
+                                    pos.size, uintptr_t(g_gxState.vtxFmts[fmt].attrs[GX_VA_POS].frac) * 2 + pos.le};
   const HashType id = xxh3_hash_s(key.data(), sizeof(key));
-  const auto& identity = s_currentFrameTransforms.back().identity;
-  const bool sameMesh = s_previousLooks.find(identity.combined) != DrawGroups::None;
+  const auto look = s_currentFrameTransforms.back().identity.combined;
+  const bool sameMesh = s_previousLooks.find(look) != DrawGroups::None;
   const auto found = s_currentVertices.find(id);
   if (found != s_currentVertices.end()) {
     const auto& cached = found->second;
@@ -4093,34 +4201,30 @@ InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept {
   }
 
   constexpr size_t budget = 2u << 20;
-  const u32 size = pos.size + nrm.size;
-  if (s_snapshotBytes + size > budget) return {};
-  s_snapshotBytes += size;
+  if (s_snapshotBytes + layout->bytes > budget) return {};
+  s_snapshotBytes += layout->bytes;
   auto& current = s_currentVertices[id];
+  current.layout = *layout;
   current.positionStart = pos.cachedRange.offset;
   current.normalStart = nrm.cachedRange.offset;
-  current.bytes.resize(size);
-  auto* dst = current.bytes.data();
-  std::memcpy(dst, pos.data, pos.size);
-  std::memcpy(dst + pos.size, nrm.data, nrm.size);
-  const auto previous = s_previousVertices.find(id);
-  if (!sameMesh || previous == s_previousVertices.end() || previous->second.bytes.size() != size ||
-      previous->second.bytes == current.bytes) return {};
-
+  current.look = look;
   current.draw = s_currentFrameTransforms.size() - 1;
-  current.littleEndian = pos.le;
+  current.bytes.resize(layout->bytes);
+  std::memcpy(current.bytes.data(), pos.data, pos.size);
+  std::memcpy(current.bytes.data() + layout->normalOffset, nrm.data, nrm.size);
+  if (!sameMesh) return {};
+  if (!layout->interleaved) {
+    const auto previous = s_previousVertices.find(id);
+    if (previous == s_previousVertices.end() || previous->second.layout != *layout ||
+        previous->second.bytes == current.bytes) return {};
+  }
+
   // native passes can already be encoded at seal. reserve a private pose so the cached arrays stay intact.
-  InterpolatedVertices layout{.mesh = s_skinCount, .normalBytes = nrm.size};
-  if (!gfx::draw_space_available(0, 0, layout.stride() + budget, 1, 0)) return {};
-  static std::vector<uint8_t> pose;
-  pose.resize(layout.stride());
-  std::memcpy(pose.data(), pos.data, pos.size);
-  std::memcpy(pose.data() + layout.normalOffset(), nrm.data, nrm.size);
-  const auto range = gfx::push_storage(pose.data(), pose.size());
+  if (!gfx::draw_space_available(0, 0, layout->bytes + budget, 1, 0)) return {};
+  const auto range = gfx::push_storage(current.bytes.data(), current.bytes.size());
   if (!range.size) return {};
-  layout.native = range.offset;
-  ++s_skinCount;
-  current.replay = layout;
+  current.replay = {.mesh = s_skinCount++, .native = range.offset, .normalOffset = layout->normalOffset,
+                    .bytes = layout->bytes};
   return current.replay;
 }
 
@@ -4134,38 +4238,24 @@ bool stage_skinned_vertices(std::span<const float> weights, gfx::StagedBytes& st
   if (weights.empty() || !s_skinCount) return false;
   bool moves = false;
   for (const auto& [id, current] : s_currentVertices) {
-    const auto layout = current.replay;
-    if (layout.mesh == UINT32_MAX) continue;
+    const auto& replay = current.replay;
+    if (replay.mesh == UINT32_MAX) continue;
     const auto& draw = s_currentFrameTransforms[current.draw];
     const auto* camera = camera_of(draw.transform);
     if (draw.kept || (camera && camera->cut)) continue;
-    const auto start = extra ? storage.reserve(layout.stride() * extra, 4, 0) : std::nullopt;
+    const auto* before = previous_pose(id, current);
+    if (before == nullptr || before->bytes == current.bytes) continue;
+    const auto start = extra ? storage.reserve(replay.bytes * extra, 4, 0) : std::nullopt;
     if (extra && !start) continue;
-    const auto* src = s_previousVertices.at(id).bytes.data();
-    const auto* dst = current.bytes.data();
-    const auto le = current.littleEndian;
-    const auto read = [le](const uint8_t* p) { return static_cast<int16_t>((p[le] << 8) | p[!le]); };
     static std::vector<uint8_t> output;
-    output.resize(layout.stride());
-    const auto size = layout.normalBytes * 2;
+    output = current.bytes;
     for (size_t slot = 0; slot < weights.size(); ++slot) {
       const auto t = weights[slot];
       if (slot == extra && t == 1.f) break;
-      auto blend = [t](int x, int y, int limit) {
-        return std::clamp(static_cast<int>(std::lrint(x + (y - x) * t)), -limit, limit - 1);
-      };
-      for (u32 i = 0; i < size; i += 2) {
-        const auto v = static_cast<uint16_t>(blend(read(src + i), read(dst + i), 32768));
-        output[i + le] = static_cast<uint8_t>(v >> 8);
-        output[i + !le] = static_cast<uint8_t>(v);
-      }
-      for (u32 i = 0; i < layout.normalBytes; ++i) {
-        output[layout.normalOffset() + i] = static_cast<uint8_t>(
-            blend(static_cast<int8_t>(src[size + i]), static_cast<int8_t>(dst[size + i]), 128));
-      }
-      const uint32_t at = slot == extra ? layout.native - base : *start + slot * layout.stride();
+      blend_skin(current.layout, before->bytes.data(), current.bytes.data(), t, output.data());
+      const uint32_t at = slot == extra ? replay.native - base : *start + slot * replay.bytes;
       storage.write(at, output.data(), output.size());
-      if (slot < extra) offsets[slot * s_skinCount + layout.mesh] = base + at;
+      if (slot < extra) offsets[slot * s_skinCount + replay.mesh] = base + at;
       moves = true;
     }
   }

@@ -183,7 +183,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto skinOffset = skin.mesh < g_skinOffsets.size() ? g_skinOffsets[skin.mesh] : skin.native;
   if (skinOffset != NoBlendedCopy) {
     immediateData.arrayStart[0] = skinOffset;
-    immediateData.arrayStart[1] = immediateData.arrayStart[0] + skin.normalOffset();
+    immediateData.arrayStart[1] = immediateData.arrayStart[0] + skin.normalOffset;
   }
   if (!state.hasImmediates) {
     pass.SetImmediates(0, &immediateData, sizeof(immediateData));

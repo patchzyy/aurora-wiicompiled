@@ -331,7 +331,7 @@ TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelat
                                .stagedOffset = offset, .projectionOffset = kProjectionOffset,
                                .positionOffset = kPositionOffset, .normalOffset = kNormalOffset});
     const auto replay = record_interpolated_vertices(GX_VTXFMT0);
-    if (replay.mesh != UINT32_MAX) storage.reserve(replay.stride(), 4, 0);
+    if (replay.mesh != UINT32_MAX) storage.reserve(replay.bytes, 4, 0);
     finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures,
                                  {&storage, 128, &offsets});
     return replay;
@@ -342,8 +342,8 @@ TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelat
   const auto replay = frame(1);
   ASSERT_EQ(replay.mesh, 0u);
   ASSERT_EQ(offsets, (std::vector<uint32_t>{140, 152, 164}));
-  EXPECT_EQ(replay.normalOffset(), 8u);
-  EXPECT_EQ(replay.stride(), 12u);
+  EXPECT_EQ(replay.normalOffset, 8u);
+  EXPECT_EQ(replay.bytes, 12u);
   EXPECT_EQ(*storage.at(12), 255);
   EXPECT_EQ(*storage.at(13), 128);
   EXPECT_EQ(*storage.at(20), 224);
@@ -380,6 +380,83 @@ TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelat
   state.arrays[GX_VA_NRM].size = 2;
   pos[0] = 8;
   EXPECT_EQ(frame(2).mesh, UINT32_MAX);
+  state.arrays[GX_VA_POS] = {};
+  state.arrays[GX_VA_NRM] = {};
+  state.vtxDesc[GX_VA_POS] = state.vtxDesc[GX_VA_NRM] = GX_NONE;
+}
+
+TEST_F(FrameInterpolationTest, InterleavedSkinsAtNewAddressesFollowTheDrawOfTheirMatrix) {
+  set_step_retraces(2);
+  // the game writes the vertices of both meshes to another place in every frame.
+  struct Vertex {
+    std::array<float, 3> position;
+    std::array<s8, 4> normal;
+  };
+  static_assert(sizeof(Vertex) == 16);
+  std::array<std::array<Vertex, 2>, 8> ring{};
+  auto& state = g_gxState;
+  state.vtxDesc[GX_VA_POS] = state.vtxDesc[GX_VA_NRM] = GX_INDEX16;
+  auto& attrs = state.vtxFmts[0].attrs;
+  attrs[GX_VA_POS] = {GX_POS_XYZ, GX_F32, 0};
+  attrs[GX_VA_NRM] = {GX_NRM_XYZ, GX_S8, 6};
+  PlainBytes storage;
+  std::vector<uint32_t> offsets;
+  size_t next = 0;
+  struct Mesh {
+    float place;
+    float vertex;
+    s8 normal;
+  };
+  const auto frame = [&](std::vector<Mesh> meshes) {
+    begin_frame_interpolation(true);
+    m_uniforms.clear();
+    storage.clear();
+    std::vector<InterpolatedVertices> replays;
+    for (const auto& mesh : meshes) {
+      auto& vertices = ring[next++ % ring.size()];
+      vertices.fill({{mesh.vertex, 1.f, 2.f}, {mesh.normal, 0, 64, 77}});
+      state.arrays[GX_VA_POS] = {&vertices[0].position, 28, 16, true, {}};
+      state.arrays[GX_VA_NRM] = {&vertices[0].normal, 19, 16, true, {}};
+      EXPECT_TRUE(interleaved_skin(state, GX_VTXFMT0));
+      state.pnMtx[0].pos = translation(mesh.place, 0.f, -500.f);
+      std::array<uint8_t, kUniformSize> uniform{};
+      const auto offset = m_uniforms.append(uniform);
+      record_interpolation_draw({.identity = make_interpolation_draw_identity(1, 7, 0, 0),
+                                 .projection = projection(), .usedPnMtxMask = 1},
+                                {.sourceUniformData = uniform.data(), .uniformSize = kUniformSize,
+                                 .stagedOffset = offset, .projectionOffset = kProjectionOffset,
+                                 .positionOffset = kPositionOffset, .normalOffset = kNormalOffset});
+      replays.push_back(record_interpolated_vertices(GX_VTXFMT0));
+      if (replays.back().mesh != UINT32_MAX) storage.reserve(replays.back().bytes, 4, 0);
+    }
+    finalize_frame_interpolation(std::array{0.5f, 1.f}, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies,
+                                 m_textures, {&storage, 128, &offsets});
+    return replays;
+  };
+  const auto vertex = [&](const InterpolatedVertices& mesh, size_t index) {
+    Vertex value;
+    std::memcpy(static_cast<void*>(&value), storage.at(offsets.at(mesh.mesh) - 128 + index * sizeof(Vertex)),
+                sizeof(value));
+    return value;
+  };
+  EXPECT_EQ(frame({{0.f, 10.f, 64}, {300.f, 50.f, -64}})[0].mesh, UINT32_MAX);
+  // drawn in the other order, each still blends with its own past.
+  const auto swapped = frame({{302.f, 60.f, -32}, {2.f, 20.f, 32}});
+  ASSERT_NE(swapped[0].mesh, UINT32_MAX);
+  ASSERT_NE(swapped[1].mesh, UINT32_MAX);
+  EXPECT_EQ(swapped[0].normalOffset, 12u);
+  for (const size_t index : {0, 1}) {
+    EXPECT_EQ(vertex(swapped[0], index).position, (std::array{55.f, 1.f, 2.f}));
+    EXPECT_EQ(vertex(swapped[1], index).position, (std::array{15.f, 1.f, 2.f}));
+    EXPECT_EQ(vertex(swapped[0], index).normal[0], -48);
+    EXPECT_EQ(vertex(swapped[1], index).normal[0], 48);
+  }
+  EXPECT_EQ(vertex(swapped[0], 0).normal[3], 77);
+  // one that wasn't there before has nothing to blend with, and doesn't take the past of another.
+  const auto joined = frame({{4.f, 30.f, 32}, {9000.f, 90.f, 0}, {304.f, 70.f, -32}});
+  EXPECT_EQ(vertex(joined[0], 0).position[0], 25.f);
+  EXPECT_EQ(offsets.at(joined[1].mesh), NoBlendedCopy);
+  EXPECT_EQ(vertex(joined[2], 0).position[0], 65.f);
   state.arrays[GX_VA_POS] = {};
   state.arrays[GX_VA_NRM] = {};
   state.vtxDesc[GX_VA_POS] = state.vtxDesc[GX_VA_NRM] = GX_NONE;

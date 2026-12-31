@@ -156,6 +156,19 @@ void require_native_pose() noexcept;
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.
 void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexcept;
+// a cpu-skinned mesh with each normal next to its position. games write these to a new place every frame.
+inline bool interleaved_skin(const GXState& state, GXVtxFmt fmt) noexcept {
+  const auto indexed = [&](GXAttr attr) {
+    return state.vtxDesc[attr] == GX_INDEX8 || state.vtxDesc[attr] == GX_INDEX16;
+  };
+  const auto& pos = state.arrays[GX_VA_POS];
+  const auto& nrm = state.arrays[GX_VA_NRM];
+  const auto& attrs = state.vtxFmts[fmt].attrs;
+  const auto offset = reinterpret_cast<uintptr_t>(nrm.data) - reinterpret_cast<uintptr_t>(pos.data);
+  return indexed(GX_VA_POS) && indexed(GX_VA_NRM) && pos.data && nrm.data && attrs[GX_VA_POS].cnt == GX_POS_XYZ &&
+         attrs[GX_VA_POS].type == GX_F32 && attrs[GX_VA_NRM].cnt == GX_NRM_XYZ && attrs[GX_VA_NRM].type == GX_S8 &&
+         pos.stride == nrm.stride && pos.le == nrm.le && offset >= 12 && offset + 3 <= pos.stride;
+}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt fmt) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,

@@ -264,7 +264,7 @@ PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtx
 
 // Mesh identity: vertex data without the matrix-index bytes, which only select palette slots,
 // plus the arrays indexed attributes read from.
-HashType draw_geometry_signature(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtxStride) noexcept {
+HashType draw_geometry_signature(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtxStride, GXVtxFmt fmt) noexcept {
   Hasher hasher;
   hasher.update(vtxCount);
   hasher.update(vtxStride);
@@ -280,13 +280,16 @@ HashType draw_geometry_signature(const uint8_t* vertices, uint16_t vtxCount, uin
       hasher.update(vertices + static_cast<size_t>(vertex) * vtxStride + matrixPrefix, vtxStride - matrixPrefix);
     }
   }
+  const bool skin = interleaved_skin(g_gxState, fmt);
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (g_gxState.vtxDesc[i] != GX_INDEX8 && g_gxState.vtxDesc[i] != GX_INDEX16) {
       continue;
     }
     const auto& array = g_gxState.arrays[i];
     hasher.update(static_cast<uint32_t>(i));
-    hasher.update(reinterpret_cast<uintptr_t>(array.data));
+    if (!skin || i > GX_VA_NRM) {
+      hasher.update(reinterpret_cast<uintptr_t>(array.data));
+    }
     hasher.update(array.stride);
   }
   return static_cast<HashType>(hasher.digest());
@@ -784,7 +787,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       cache.blendedDraw = record_interpolation_draw(
           InterpolatedDraw{
               .identity = make_interpolation_draw_identity(
-                  draw_geometry_signature(vertices, vtxCount, vtxStride), xxh3_hash(pipeline.ref, drawShape),
+                  draw_geometry_signature(vertices, vtxCount, vtxStride, fmt), xxh3_hash(pipeline.ref, drawShape),
                   xxh3_hash(cache.bindGroups.textureBindGroup), usage.topologySignature),
               .projection = projection,
               .usedPnMtxMask = usage.mask,
