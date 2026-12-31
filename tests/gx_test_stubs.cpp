@@ -147,6 +147,7 @@ std::atomic_bool g_frameInterpolationRecording{false};
 namespace aurora::gfx::testing {
 std::vector<std::pair<uint64_t, size_t>> ownedQuads;
 std::vector<std::pair<GXPrimitive, uint16_t>> directCommands;
+std::vector<bool> filledViews;
 } // namespace aurora::gfx::testing
 namespace aurora::gx {
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashType, HashType,
@@ -154,11 +155,14 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
   return {};
 }
 ByteBuffer map_interpolation_uniform(size_t) noexcept { return {}; }
-uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
+uint32_t record_interpolation_draw(const InterpolatedDraw& draw, const InterpolatedUniformLayout&) noexcept {
+  gfx::testing::filledViews.push_back(draw.fillsView);
+  return 0;
+}
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }
 std::vector<bool> g_testKeptCopies;
-void note_interpolation_copy(bool kept, bool, bool) noexcept { g_testKeptCopies.push_back(kept); }
+void note_interpolation_copy(bool kept, bool, bool, HashType) noexcept { g_testKeptCopies.push_back(kept); }
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
 }
@@ -266,11 +270,14 @@ RenderTargetLayout get_render_target_layout() noexcept {
 namespace aurora::gfx {
 template <>
 PipelineRef pipeline_ref<clear::PipelineConfig>(const clear::PipelineConfig& config) {
-  return 0;
+  return (config.clearColor ? 1 : 0) | (config.clearAlpha ? 2 : 0) | (config.clearDepth ? 4 : 0);
 }
+namespace testing {
+std::vector<clear::DrawData> clearDraws;
+} // namespace testing
 template <>
 void push_draw_command<clear::DrawData>(clear::DrawData data) {
-  // No-op
+  testing::clearDraws.push_back(data);
 }
 namespace testing {
 unsigned pipelineLookups = 0;
@@ -330,7 +337,8 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
   return {};
 }
 TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept {
-  return {};
+  return std::make_shared<TextureRef>(wgpu::Texture{}, wgpu::TextureView{}, wgpu::TextureView{},
+                                      wgpu::Extent3D{width, height, 1}, wgpu::TextureFormat::RGBA8Unorm, 1, gxFormat);
 }
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept { return {}; }
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {}

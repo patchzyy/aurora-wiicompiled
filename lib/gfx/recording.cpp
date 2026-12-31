@@ -14,6 +14,7 @@
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
+#include "../gx/depth_plane.hpp"
 #include "../gx/fifo.hpp"
 #include "../gx/frame_interpolation.hpp"
 #include "../gx/gx.hpp"
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -44,6 +46,16 @@ using namespace detail;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 
+// What a display copy leaves behind when it clears the efb.
+struct EfbClear {
+  ClipRect rect;
+  Vec4<float> color;
+  float depth;
+  bool alpha;
+
+  bool operator==(const EfbClear&) const = default;
+};
+
 struct FrameRecorder {
   FramePacket* packet = nullptr;
   size_t frameSlot = 0;
@@ -55,11 +67,16 @@ struct FrameRecorder {
   // the efb outlives a present, so a game may copy a picture it drew before one
   wgpu::TextureView efbView;
   bool efbRecording = false;
-  ClipRect efbDrawn{};      // bounds of the draws no display copy has cleared
-  bool efbUncopied = false; // holds draws no display copy has shown yet
+  ClipRect efbDrawn{};       // bounds of the draws no display copy has cleared
+  bool efbUncopied = false;  // holds draws no display copy has shown yet
+  bool efbViewDrawn = false; // efbDrawn covers the current viewport and scissor
+  bool efbAlphaDrawn = false;
+  std::optional<EfbClear> efbClear;   // until something is drawn over it
+  std::optional<EfbClear> efbAtStart; // efbClear when the frame began
   bool loadsEfb = false;
   bool splitsPicture = false;
   bool displayCopied = false;
+  ClipRect efbRead{};        // bounds of what the copies of this frame show
   std::optional<RenderPass> suspendedEfbPass;
   Viewport suspendedEfbViewport;
   ClipRect suspendedEfbScissor;
@@ -91,23 +108,41 @@ bool contains(const ClipRect& outer, const ClipRect& inner) noexcept {
          inner.y + inner.height <= outer.y + outer.height;
 }
 
-void note_efb_draw() noexcept {
-  const auto& rect = g_recorder.cachedScissor;
+void include(ClipRect& bounds, const ClipRect& rect) noexcept {
+  if (bounds.width == 0) {
+    bounds = rect;
+  } else if (!contains(bounds, rect)) {
+    const auto right = std::max(bounds.x + bounds.width, rect.x + rect.width);
+    const auto bottom = std::max(bounds.y + bounds.height, rect.y + rect.height);
+    bounds.x = std::min(bounds.x, rect.x);
+    bounds.y = std::min(bounds.y, rect.y);
+    bounds.width = right - bounds.x;
+    bounds.height = bottom - bounds.y;
+  }
+}
+
+ClipRect clip_to_viewport(const ClipRect& rect, const Viewport& viewport) noexcept {
+  // the pixels whose middle is inside, or any part of them with samples there
+  const bool samples = webgpu::g_graphicsConfig.msaaSamples > 1;
+  const auto first = [&](float edge) {
+    return static_cast<int32_t>(samples ? std::floor(edge) : std::ceil(edge - 0.5f));
+  };
+  const auto last = [&](float edge) { return static_cast<int32_t>(std::ceil(samples ? edge : edge - 0.5f)); };
+  const auto left = std::max(rect.x, first(viewport.left));
+  const auto top = std::max(rect.y, first(viewport.top));
+  const auto right = std::min<int64_t>(int64_t{rect.x} + rect.width, last(viewport.left + viewport.width));
+  const auto bottom = std::min<int64_t>(int64_t{rect.y} + rect.height, last(viewport.top + viewport.height));
+  if (right <= left || bottom <= top) return {};
+  return {left, top, static_cast<int32_t>(right - left), static_cast<int32_t>(bottom - top)};
+}
+
+void note_efb_draw(const ClipRect& rect) noexcept {
   if (!g_recorder.efbRecording || g_recorder.inOffscreen || rect.width <= 0 || rect.height <= 0) {
     return;
   }
   g_recorder.efbUncopied = true;
-  auto& drawn = g_recorder.efbDrawn;
-  if (drawn.width == 0) {
-    drawn = rect;
-  } else if (!contains(drawn, rect)) {
-    const auto right = std::max(drawn.x + drawn.width, rect.x + rect.width);
-    const auto bottom = std::max(drawn.y + drawn.height, rect.y + rect.height);
-    drawn.x = std::min(drawn.x, rect.x);
-    drawn.y = std::min(drawn.y, rect.y);
-    drawn.width = right - drawn.x;
-    drawn.height = bottom - drawn.y;
-  }
+  g_recorder.efbClear.reset();
+  include(g_recorder.efbDrawn, rect);
 }
 
 std::string pass_label(std::string_view kind) {
@@ -283,15 +318,33 @@ PassSnapshotEntry& acquire_pass_snapshot(uint32_t width, uint32_t height, bool w
 
 FramePacket& current_frame_packet() { return g_recorder.frame(); }
 
-void note_texture_write(const TextureHandle& texture, bool partial = false) {
-  if (!gx::frame_interpolation_active() || !texture) return;
+// The other pictures of the frame write the texture as well.
+void keep_replay_write(FramePacket& frame, TextureRef& texture) {
+  if (const auto pass = std::exchange(texture.unreadCopyPass, UINT32_MAX); pass != UINT32_MAX) {
+    frame.renderPasses[pass].copyRead = true;
+  }
+  if (std::exchange(texture.needsReplayBackup, false)) {
+    frame.replayInputs.push_back(texture.texture);
+  }
+}
+
+// `copyPass` is the pass that copies into all of the texture. Only the frame itself does until something reads it.
+void note_texture_write(const TextureHandle& texture, bool partial = false, uint32_t copyPass = UINT32_MAX) {
+  if (!gx::frame_interpolation_active() || !texture || texture->onlyShown) return;
   auto& frame = current_frame_packet();
-  if (std::exchange(texture->replayWriteFrame, frame.frameId) == frame.frameId) return;
-  // a full overwrite before the first read makes the old pixels irrelevant
-  if (partial || texture->replayReadFrame == frame.frameId) {
-    frame.replayInputs.push_back(texture->texture);
+  if (std::exchange(texture->replayWriteFrame, frame.frameId) != frame.frameId) {
+    // a full overwrite before the first read makes the old pixels irrelevant
+    texture->needsReplayBackup = partial || texture->replayReadFrame == frame.frameId;
     // even a single picture can extrapolate what the next frame will read
-    frame.needsNativePose = true;
+    frame.needsNativePose |= texture->needsReplayBackup;
+  } else if (partial) {
+    keep_replay_write(frame, *texture);
+  }
+  texture->unreadCopyPass = copyPass;
+  if (copyPass != UINT32_MAX) {
+    frame.renderPasses[copyPass].copyRead = false;
+  } else {
+    keep_replay_write(frame, *texture);
   }
 }
 
@@ -387,7 +440,7 @@ void push_command(CommandType type, const Command::Data& data) {
                 magic_enum::enum_name(type), g_recorder.currentRenderPass);
   if (type == CommandType::Draw || type == CommandType::CustomDraw) {
     renderPass.hasDraws = true;
-    note_efb_draw();
+    g_recorder.efbAlphaDrawn |= gx::efb_has_alpha(gx::g_gxState.pixelFmt);
   }
   renderPass.commands.push_back({
       .type = type,
@@ -429,8 +482,16 @@ DrawCommand make_draw_command(const T& data) {
   return command;
 }
 
+// games leave the scissor at the whole efb and only make the viewport smaller
+ClipRect drawn_rect() noexcept { return clip_to_viewport(g_recorder.cachedScissor, g_recorder.cachedViewport); }
+
 void push_draw_command(DrawCommand data) {
   push_command(CommandType::Draw, Command::Data{.draw = data});
+  // the next ones with this viewport and scissor stay in the same place
+  if (!g_recorder.efbViewDrawn) {
+    note_efb_draw(drawn_rect());
+    g_recorder.efbViewDrawn = !g_recorder.inOffscreen;
+  }
   ++g_recorder.drawCallCount;
 }
 
@@ -655,6 +716,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
     g_recorder.efbView = webgpu::g_frameBuffer.view;
     g_recorder.efbDrawn = {};
     g_recorder.efbUncopied = false;
+    g_recorder.efbClear.reset();
   }
   g_recorder.loadsEfb = g_recorder.efbDrawn.width != 0;
   if (g_recorder.loadsEfb) {
@@ -665,9 +727,13 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   }
   g_recorder.splitsPicture = g_recorder.efbUncopied;
   g_recorder.displayCopied = false;
+  g_recorder.efbRead = {};
+  g_recorder.efbViewDrawn = false;
+  g_recorder.efbAlphaDrawn = false;
+  g_recorder.efbAtStart = g_recorder.efbClear;
   g_recorder.efbRecording = true;
   g_recorder.currentRenderPass = 0;
-  g_recorder.cachedViewport = gx::mapped_render_viewport();
+  g_recorder.cachedViewport = gx::rasterized_viewport(gx::mapped_render_viewport());
   g_recorder.cachedScissor = gx::mapped_render_scissor();
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
@@ -715,12 +781,15 @@ RecordedFrame end_recording() {
     g_recorder.debugGroupStack.clear();
   }
 #endif
+  const bool sameClear = g_recorder.efbAtStart && g_recorder.efbAtStart == g_recorder.efbClear;
   // without a display copy the efb itself is shown, kept draws included
   const RecordedFrame recorded{
       .packet = g_recorder.packet,
       .frameSlot = g_recorder.frameSlot,
       .loadsEfb = g_recorder.loadsEfb,
       .splitsPicture = g_recorder.splitsPicture || (g_recorder.loadsEfb && !g_recorder.displayCopied),
+      .sameClear = sameClear ? g_recorder.efbClear->rect : ClipRect{},
+      .restUnseen = sameClear && g_recorder.displayCopied && contains(g_recorder.efbClear->rect, g_recorder.efbRead),
   };
   g_recorder.packet = nullptr;
   g_recorder.frameSlot = 0;
@@ -742,6 +811,8 @@ void shutdown_recording() {
   g_recorder.inOffscreen = false;
   g_recorder.efbView = {};
   g_recorder.efbDrawn = {};
+  g_recorder.efbClear.reset();
+  g_recorder.efbAtStart.reset();
   g_recorder.efbRecording = g_recorder.efbUncopied = false;
   g_recorder.packet = nullptr;
   g_recorder.frameSlot = 0;
@@ -921,6 +992,7 @@ void set_viewport(const Viewport& cmd) noexcept {
   if (cmd != g_recorder.cachedViewport) {
     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
     g_recorder.cachedViewport = cmd;
+    g_recorder.efbViewDrawn = false;
   }
 }
 
@@ -928,12 +1000,16 @@ void set_scissor(const ClipRect& cmd) noexcept {
   if (cmd != g_recorder.cachedScissor) {
     push_command(CommandType::SetScissor, Command::Data{.setScissor = cmd});
     g_recorder.cachedScissor = cmd;
+    g_recorder.efbViewDrawn = false;
   }
 }
 
 template <>
 void push_draw_command(clear::DrawData data) {
-  push_draw_command(make_draw_command<clear::render>(data));
+  // it sets a scissor of its own
+  push_command(CommandType::Draw, Command::Data{.draw = make_draw_command<clear::render>(data)});
+  note_efb_draw(data.rect);
+  ++g_recorder.drawCallCount;
 }
 
 template <>
@@ -950,7 +1026,9 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   // sample the displayed scene before the copy's clear starts the next pass
   prevPass.captureDepthSnapshot = options.captureDepthSnapshot && prevPass.msaaSamples == 1;
   g_recorder.hasDepthSnapshotPass |= prevPass.captureDepthSnapshot;
-  if (!options.captureDepthSnapshot) note_texture_write(texture);
+  if (!options.captureDepthSnapshot) note_texture_write(texture, false, g_recorder.currentRenderPass);
+  const int32_t scaled = texture && (texture->size.width != static_cast<uint32_t>(rect.width) ||
+                                     texture->size.height != static_cast<uint32_t>(rect.height));
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;
@@ -958,7 +1036,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
   const auto srcH = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
   const auto& filter = options.copyFilter;
-  prevPass.resolveCopyFilterActive = filter[0] != 0 || filter[1] != 64 || filter[2] != 0;
+  const bool filtered = filter[0] != 0 || filter[1] != 64 || filter[2] != 0;
+  prevPass.resolveCopyFilterActive = filtered;
   // The copy clamp pins every filter tap to the first or last source row; without it a filtered
   // copy at internal resolution samples an unrelated EFB row as a visible border.
   const float clampTopPixels = options.clampTop ? static_cast<float>(rect.y) : 0.f;
@@ -1047,10 +1126,26 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     });
   }
   if (!g_recorder.inOffscreen) {
+    // a copy that isn't clamped mixes in the lines around it
+    // and one that is scaled the pixels around it
+    const int32_t rows = filtered ? static_cast<int32_t>(std::ceil(std::max(options.copyFilterRowStride, 1.f))) : scaled;
+    const int32_t first = std::max(left - scaled, 0);
+    const int32_t above = std::max(top - (options.clampTop ? 0 : rows), 0);
+    const int32_t last = std::min(right + scaled, static_cast<int32_t>(targetSize.width));
+    const int32_t below = std::min(bottom + (options.clampBottom ? 0 : rows), static_cast<int32_t>(targetSize.height));
+    include(g_recorder.efbRead, {first, above, last - first, below - above});
     // the clear draw above isn't part of the picture
     g_recorder.efbDrawn = options.captureDepthSnapshot && cleared ? ClipRect{} : drawn;
     g_recorder.efbUncopied = uncopied && !options.captureDepthSnapshot && !cleared;
     g_recorder.displayCopied |= options.captureDepthSnapshot;
+    g_recorder.efbViewDrawn = false;
+    if (fullColorClear || (clearDepth && fullTarget)) {
+      g_recorder.efbClear.reset(); // without a draw
+    }
+    if (options.captureDepthSnapshot && clearColor && clearDepth && (clearAlpha || !g_recorder.efbAlphaDrawn)) {
+      g_recorder.efbClear = EfbClear{clearRect, clearColorValue, clearDepthValue, clearAlpha};
+    }
+    g_recorder.efbAlphaDrawn |= clearAlpha;
   }
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
@@ -1058,7 +1153,11 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
 
 void note_texture_read(const TextureHandle& texture) noexcept {
   if (texture && gx::frame_interpolation_active() && g_recorder.active()) {
-    texture->replayReadFrame = current_frame_packet().frameId;
+    auto& frame = current_frame_packet();
+    texture->replayReadFrame = frame.frameId;
+    if (texture->replayWriteFrame == frame.frameId) {
+      keep_replay_write(frame, *texture);
+    }
   }
 }
 
@@ -1144,7 +1243,9 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
   if (payloadSize > 0) {
     std::memcpy(draw.payload.data(), payload, payloadSize);
   }
+  g_recorder.efbAlphaDrawn = true;
   push_command(CommandType::CustomDraw, Command::Data{.customDraw = draw});
+  note_efb_draw(g_recorder.cachedScissor);
   ++g_recorder.drawCallCount;
   return true;
 }
@@ -1388,11 +1489,12 @@ void finish() {
   }
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   // overlay passes recorded after this have their own targets
-  g_recorder.efbRecording = false;
+  const bool efb = std::exchange(g_recorder.efbRecording, false);
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
     auto& lastPass = frame.renderPasses[g_recorder.currentRenderPass];
     lastPass.captureDepthSnapshot = !g_recorder.hasDepthSnapshotPass && lastPass.msaaSamples == 1;
+    lastPass.unseen = efb && g_recorder.displayCopied && !lastPass.has_consumer();
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
   }

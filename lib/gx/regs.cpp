@@ -96,6 +96,11 @@ void bp_gen_mode(u8, u32 value) noexcept {
     break;
   }
   g_gxState.numIndStages = reg_get(value, 3, 16);
+  if (const bool coplanar = reg_get(value, 1, 19) != 0; coplanar != g_gxState.coplanar.enabled) {
+    g_gxState.coplanar.enabled = coplanar;
+    g_gxState.coplanar.tracked = true;
+    g_gxState.dirty |= DirtyUniform;
+  }
   g_gxState.xfRegValid.reset(0x09);
   g_gxState.xfRegValid.reset(0x3F);
 }
@@ -242,6 +247,9 @@ void bp_z_mode(u8, u32 value) noexcept {
   g_gxState.depthCompare = reg_get(value, 1, 0) != 0;
   g_gxState.depthFunc = static_cast<GXCompare>(reg_get(value, 3, 1));
   g_gxState.depthUpdate = reg_get(value, 1, 4) != 0;
+  if (g_gxState.coplanar.enabled) {
+    g_gxState.dirty |= DirtyUniform; // depth_plane leans to one side for each function
+  }
 }
 
 // Blend mode / cmode0 (0x41)

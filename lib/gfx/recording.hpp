@@ -22,6 +22,10 @@ struct RecordedFrame {
   bool loadsEfb;
   // part of the picture it shows was drawn by an earlier frame
   bool splitsPicture;
+  // where the efb holds the same clear before and after the frame
+  ClipRect sameClear;
+  // and nothing it shows comes from the rest of the efb
+  bool restUnseen;
 };
 
 void begin_recording(FramePacket& packet, size_t frameSlot);

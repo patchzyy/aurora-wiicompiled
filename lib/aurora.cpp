@@ -429,6 +429,7 @@ void shutdown() noexcept {
     g_gxInitialized = false;
     gx::fifo::shutdown();
     gfx::render_worker::synchronize();
+    gx::take_black();
 #ifdef AURORA_ENABLE_RMLUI
     rmlui::shutdown();
 #endif
@@ -542,7 +543,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 #endif
 
   const auto schedule = gfx::presentation::present_schedule();
-  const bool black = video::is_black();
+  const bool black = gx::take_black() || video::is_black();
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
   gfx::end_frame([black, brightness, metalfxEnabled, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,

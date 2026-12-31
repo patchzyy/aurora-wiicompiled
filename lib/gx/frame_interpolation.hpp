@@ -72,6 +72,10 @@ struct InterpolatedDraw {
   bool flat = false;
   // Its quads belong to objects, and follow with record_interpolation_quad.
   bool owned = false;
+  // Its depth is that of another draw's triangle, which GXSetCoPlanar has it lie on.
+  bool frozenDepth = false;
+  // It covers exactly what the camera sees. Such a layer stays there, wherever its matrix says it was.
+  bool fillsView = false;
   // What it is textured with.
   WGPUBindGroup textures = nullptr;
 };
@@ -148,8 +152,9 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
 void record_direct_vertices(GXPrimitive primitive, const AttrConfig& position, uint16_t count,
                             std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
-// retained copies need the original pose of every draw still in the framebuffer.
-void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false) noexcept;
+// retained copies need the original pose of every draw still in the framebuffer. `picture` tells pictures apart that a
+// frame puts away in textures before it goes on with an empty framebuffer, as it does with what a lake reflects.
+void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false, HashType picture = 0) noexcept;
 void enable_pane_handover(bool enabled) noexcept;
 void require_native_pose() noexcept;
 

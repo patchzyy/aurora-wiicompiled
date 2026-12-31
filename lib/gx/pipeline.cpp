@@ -66,14 +66,37 @@ gfx::CompiledPipeline create_passes(const PipelineConfig& config, const gfx::Ren
   }
   return pipeline;
 }
+
+// a fixed destination alpha doesn't blend, so without color writes nothing does
+bool blends(const PipelineConfig& config) noexcept {
+  return config.colorUpdate || (config.alphaUpdate && config.dstAlpha == UINT32_MAX);
+}
+
+// the state that inverts what is there, for the draw before `config`'s own. it needs LogicSource::Ones.
+PipelineConfig inverting_state(PipelineConfig config) noexcept {
+  config.blendMode = GX_BM_BLEND;
+  config.blendFacSrc = GX_BL_INVDSTCLR;
+  config.blendFacDst = GX_BL_ZERO;
+  config.depthUpdate = false;
+  config.shaderConfig.logicSource = underlying(LogicSource::Ones);
+  return config;
+}
 } // namespace
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
   ZoneScoped;
   const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GX)));
-  return create_passes(config, layout, fmt::format("GX Pipeline {:x}", hash), false, [&](DstAlphaMode dstAlphaMode) {
-    return build_shader(config.shaderConfig, layout, dstAlphaMode);
-  });
+  const auto name = fmt::format("GX Pipeline {:x}", hash);
+  const auto create = [&](const PipelineConfig& state) {
+    return create_passes(state, layout, name, false, [&](DstAlphaMode dstAlphaMode) {
+      return build_shader(state.shaderConfig, layout, dstAlphaMode);
+    });
+  };
+  auto pipeline = create(config);
+  if (inverts_destination(config.blendMode, config.blendOp) && blends(config)) {
+    pipeline.prepass = create(inverting_state(config)).main;
+  }
+  return pipeline;
 }
 
 gfx::CompiledPipeline create_pipeline(const UberPipelineConfig& config, const gfx::RenderTargetLayout& layout) {
@@ -96,21 +119,34 @@ gfx::CompiledPipeline create_pipeline(const UberPipelineConfig& config, const gf
   };
   const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GXUber)));
   const auto name = fmt::format("GX Uber Pipeline {:x}", hash);
-  return create_passes(fixedState, layout, name, true, [&](DstAlphaMode dstAlphaMode) {
-    return build_uber_shader({
-        .dualSource = dstAlphaMode == DstAlphaMode::DualSource,
-        .dstAlphaReplace = dstAlphaMode == DstAlphaMode::Replace,
-        .zTexture = (config.flags & UberZTexture) != 0,
-        .normalAttachment = normal_attachment(layout),
+  const auto create = [&](const PipelineConfig& state, LogicSource logicSource) {
+    return create_passes(state, layout, name, true, [&](DstAlphaMode dstAlphaMode) {
+      return build_uber_shader({
+          .dualSource = dstAlphaMode == DstAlphaMode::DualSource,
+          .dstAlphaReplace = dstAlphaMode == DstAlphaMode::Replace,
+          .writesDepth = (config.flags & UberZTexture) != 0,
+          .logicSource = logicSource,
+          .normalAttachment = normal_attachment(layout),
+      });
     });
-  });
+  };
+  auto pipeline = create(fixedState, (config.flags & UberInverse) != 0 ? LogicSource::Inverse
+                                     : (config.flags & UberOnes) != 0  ? LogicSource::Ones
+                                                                       : LogicSource::Color);
+  if (pipeline.main && (config.flags & UberInvertsDestination) != 0) {
+    pipeline.prepass = create(inverting_state(fixedState), LogicSource::Ones).main;
+    if (!pipeline.prepass) {
+      return {};
+    }
+  }
+  return pipeline;
 }
 
 UberPipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
   UberPipelineConfig out{
       .cullMode = config.cullMode,
       .flags = (config.colorUpdate ? UberColor : 0u) | (config.alphaUpdate ? UberAlpha : 0u) |
-               (config.shaderConfig.writes_z_texture() ? UberZTexture : 0u),
+               (config.shaderConfig.writes_depth() ? UberZTexture : 0u),
       .polygonOffsetBits = config.polygonOffsetBits,
       .polygonOffsetScaleBits = config.polygonOffsetScaleBits,
       .polygonOffsetClampBits = config.polygonOffsetClampBits,
@@ -122,12 +158,24 @@ UberPipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
   if (config.alphaUpdate && config.dstAlpha != UINT32_MAX) {
     out.dstAlpha = config.dstAlpha != 0 ? 255 : 0;
   }
-  // a fixed destination alpha doesn't blend, so without color writes nothing does
-  if (config.colorUpdate || (config.alphaUpdate && out.dstAlpha == UINT32_MAX)) {
+  if (blends(config)) {
     const auto blend = resolve_blend(config.blendMode, config.blendFacSrc, config.blendFacDst, config.blendOp);
     out.blendMode = blend.mode;
     out.blendFacSrc = blend.src;
     out.blendFacDst = blend.dst;
+    switch (logic_source(config.blendMode, config.blendOp)) {
+    case LogicSource::Inverse:
+      out.flags |= UberInverse;
+      break;
+    case LogicSource::Ones:
+      out.flags |= UberOnes;
+      break;
+    default:
+      break;
+    }
+    if (inverts_destination(config.blendMode, config.blendOp)) {
+      out.flags |= UberInvertsDestination;
+    }
   }
   return out;
 }

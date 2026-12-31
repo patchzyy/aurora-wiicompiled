@@ -5,6 +5,7 @@
 // validate the decoded state matches expected values.
 
 #include "gx_test_common.hpp"
+#include "gfx/clear.hpp"
 #include "__gx.h"
 #include "gx/frame_interpolation.hpp"
 #include "gx/regs.hpp"
@@ -18,6 +19,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <thread>
 
 using aurora::gx::g_gxState;
@@ -37,6 +40,7 @@ extern std::atomic<uint32_t> resolvePassCount;
 extern std::atomic<uint32_t> offscreenWidth;
 extern std::atomic<uint32_t> offscreenHeight;
 extern std::vector<std::pair<TextureHandle, ClipRect>> textureBlits;
+extern std::vector<clear::DrawData> clearDraws;
 } // namespace testing
 } // namespace aurora::gfx
 
@@ -206,6 +210,191 @@ TEST_F(GXFifoTest, BoundingBoxTracksDrawsBetweenIdenticalClears) {
   EXPECT_GT(l, r);
   EXPECT_GT(t, b);
   aurora::gx::fifo::end_frame();
+}
+
+class GXCoPlanarTest : public GXFifoTest {
+protected:
+  using Corners = std::vector<std::array<float, 2>>;
+  using Plane = std::array<float, 3>; // clip space z is [0] * x + [1] * y + [2]
+
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    const float projection[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXLoadPosMtxImm(identity, GX_PNMTX0);
+    GXSetCurrentMtx(GX_PNMTX0);
+    GXSetProjection(projection, GX_ORTHOGRAPHIC);
+    GXSetViewport(0, 0, 640, 480, 0, 1);
+    GXSetCullMode(GX_CULL_NONE);
+  }
+  // the first use, after which triangles are remembered
+  void start() {
+    GXSetCoPlanar(GX_TRUE);
+    GXSetCoPlanar(GX_FALSE);
+  }
+  // `odd` is a corner off the plane, which must not be part of the last triangle
+  static void draw(GXPrimitive primitive, const Corners& corners, const Plane& plane, size_t odd = SIZE_MAX) {
+    GXBegin(primitive, GX_VTXFMT0, static_cast<u16>(corners.size()));
+    for (size_t i = 0; i < corners.size(); ++i) {
+      const auto [x, y] = corners[i];
+      GXPosition3f32(x, y, i == odd ? -0.9f : plane[0] * x + plane[1] * y + plane[2]);
+    }
+    GXEnd();
+  }
+  void expect_plane(const Plane& plane, float zNear = 0.f, float zFar = 1.f) {
+    decode_fifo(capture_fifo());
+    const auto& state = g_gxState.coplanar;
+    ASSERT_TRUE(state.known);
+    const auto& [a, b, c] = plane;
+    for (const auto& [x, y] : {std::pair{0.f, 0.f}, std::pair{640.f, 0.f}, std::pair{100.5f, 400.5f}}) {
+      const float z = a * (x / 320.f - 1.f) + b * (1.f - y / 240.f) + c;
+      const float depth = zFar + z * (zFar - zNear);
+      EXPECT_NEAR(state.plane[0] * x + state.plane[1] * y + state.plane[2], 1.f - depth, 1e-5f) << x << ", " << y;
+    }
+  }
+
+  static inline const Corners Triangle{{-1.f, -1.f}, {1.f, -1.f}, {-1.f, 1.f}};
+  static inline const Corners Strip{{-1.f, -1.f}, {1.f, -1.f}, {-1.f, 1.f}, {1.f, 1.f}};
+  static inline const Corners Quad{{-1.f, -1.f}, {1.f, -1.f}, {1.f, 1.f}, {-1.f, 1.f}};
+  static constexpr Plane First{0.25f, -0.125f, -0.5f};
+  static constexpr Plane Second{-0.1f, 0.2f, -0.4f};
+};
+
+TEST_F(GXCoPlanarTest, NobodyPaysBeforeTheFirstUse) {
+  draw(GX_TRIANGLES, Triangle, First);
+  GXSetCoPlanar(GX_FALSE);
+  decode_fifo(capture_fifo());
+  EXPECT_FALSE(g_gxState.coplanar.tracked);
+  EXPECT_FALSE(g_gxState.coplanar.known);
+}
+
+TEST_F(GXCoPlanarTest, KeepsTheLastTriangleBeforeIt) {
+  start();
+  draw(GX_TRIANGLES, Triangle, Second);
+  draw(GX_TRIANGLES, Triangle, First);
+  GXSetCoPlanar(GX_TRUE);
+  expect_plane(First);
+  EXPECT_TRUE(g_gxState.coplanar.enabled);
+  // what is drawn on it is no reference, and neither is a new viewport
+  draw(GX_TRIANGLES, Triangle, Second);
+  expect_plane(First);
+  GXSetCoPlanar(GX_FALSE);
+  draw(GX_TRIANGLES, Triangle, Second);
+  expect_plane(Second);
+  EXPECT_FALSE(g_gxState.coplanar.enabled);
+}
+
+TEST_F(GXCoPlanarTest, FindsTheLastTriangleOfEveryPrimitive) {
+  start();
+  draw(GX_TRIANGLESTRIP, Strip, First, 0);
+  expect_plane(First);
+  draw(GX_TRIANGLEFAN, Quad, Second, 1);
+  expect_plane(Second);
+  draw(GX_QUADS, Quad, First, 1);
+  expect_plane(First);
+  // the last two corners are the same, so the triangle before that one counts
+  draw(GX_TRIANGLESTRIP, {{-1.f, -1.f}, {1.f, -1.f}, {-1.f, 1.f}, {-1.f, 1.f}}, Second);
+  expect_plane(Second);
+}
+
+TEST_F(GXCoPlanarTest, OnlyTrianglesCountEvenIfTheyAreCulled) {
+  start();
+  draw(GX_TRIANGLES, Triangle, First);
+  draw(GX_LINES, {{-1.f, -1.f}, {1.f, 1.f}}, Second);
+  draw(GX_POINTS, Triangle, Second);
+  draw(GX_TRIANGLES, {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}}, Second);
+  expect_plane(First);
+  GXSetCullMode(GX_CULL_ALL);
+  draw(GX_TRIANGLES, Triangle, Second);
+  expect_plane(Second);
+}
+
+TEST_F(GXCoPlanarTest, IgnoresNonFiniteTriangles) {
+  start();
+  draw(GX_TRIANGLES, Triangle, First);
+  draw(GX_TRIANGLES, Triangle, {0.f, 0.f, std::numeric_limits<float>::quiet_NaN()});
+  GXSetCoPlanar(GX_TRUE);
+  expect_plane(First);
+}
+
+TEST_F(GXCoPlanarTest, FindsItInMergedDrawsAndDisplayLists) {
+  start();
+  aurora::gfx::testing::mergeDraws = true;
+  draw(GX_TRIANGLESTRIP, Strip, First);
+  draw(GX_TRIANGLESTRIP, Strip, First);
+  draw(GX_TRIANGLESTRIP, Strip, First);
+  draw(GX_TRIANGLESTRIP, Strip, Second, 0);
+  decode_fifo(capture_fifo());
+  aurora::gfx::testing::mergeDraws = false;
+  expect_plane(Second);
+
+  alignas(32) std::array<u8, 256> list{};
+  GXBeginDisplayList(list.data(), static_cast<u32>(list.size()));
+  draw(GX_TRIANGLES, Triangle, First);
+  GXSetCoPlanar(GX_TRUE);
+  draw(GX_TRIANGLES, Triangle, Second);
+  const u32 size = GXEndDisplayList();
+  ASSERT_GT(size, 0u);
+  GXCallDisplayList(list.data(), size);
+  expect_plane(First);
+  EXPECT_TRUE(g_gxState.coplanar.enabled);
+}
+
+TEST_F(GXCoPlanarTest, OpsThatInvertTheTargetFirstDoNotMerge) {
+  aurora::gfx::testing::mergeDraws = true;
+  for (const auto& [op, draws] : {std::pair{GX_LO_OR, 1u}, std::pair{GX_LO_NAND, 3u}, std::pair{GX_LO_REVOR, 3u}}) {
+    GXSetBlendMode(GX_BM_LOGIC, GX_BL_ONE, GX_BL_ZERO, op);
+    aurora::gfx::g_testDrawCount = 0;
+    for (int i = 0; i < 3; ++i) {
+      draw(GX_QUADS, Quad, First);
+    }
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(aurora::gfx::g_testDrawCount, draws) << "op " << static_cast<int>(op);
+  }
+  aurora::gfx::testing::mergeDraws = false;
+}
+
+TEST_F(GXCoPlanarTest, HasTheDepthRangeOfItsTriangle) {
+  start();
+  GXSetViewport(0, 0, 640, 480, 0.75f, 0.25f);
+  draw(GX_TRIANGLES, Triangle, First);
+  GXSetCoPlanar(GX_TRUE);
+  GXSetViewport(0, 0, 640, 480, 0, 1);
+  expect_plane(First, 0.75f, 0.25f);
+}
+
+TEST_F(GXFifoTest, PokesWriteOnePixel) {
+  auto& draws = aurora::gfx::testing::clearDraws;
+  constexpr u32 Color = 1;
+  constexpr u32 Alpha = 2;
+  constexpr u32 Depth = 4;
+  draws.clear();
+  GXPokeARGB(3, 4, 0x80FF3300);
+  GXPokeZ(639, 479, 0xFF000000);
+  GXPokeZ(640, 0, 0);
+  decode_fifo(capture_fifo());
+  ASSERT_EQ(draws.size(), 2u); // the last one is outside
+  EXPECT_EQ(draws[0].pipeline, Color);
+  EXPECT_EQ(draws[0].rect, (aurora::gfx::ClipRect{3, 4, 1, 1}));
+  EXPECT_DOUBLE_EQ(draws[0].color.r, 1.0);
+  EXPECT_DOUBLE_EQ(draws[0].color.g, 0.2);
+  EXPECT_DOUBLE_EQ(draws[0].color.b, 0.0);
+  EXPECT_EQ(draws[1].pipeline, Depth);
+  EXPECT_EQ(draws[1].rect, (aurora::gfx::ClipRect{639, 479, 1, 1}));
+  EXPECT_FLOAT_EQ(draws[1].depth, 1.f); // the nearest one, reversed
+
+  draws.clear();
+  g_gxState.pixelFmt = GX_PF_RGBA6_Z24;
+  GXPokeARGB(0, 0, 0x33000000);
+  GXPokeZ(0, 0, 0xFFFFFF);
+  decode_fifo(capture_fifo());
+  ASSERT_EQ(draws.size(), 2u);
+  EXPECT_EQ(draws[0].pipeline, Color | Alpha);
+  EXPECT_DOUBLE_EQ(draws[0].color.a, 0.2);
+  EXPECT_FLOAT_EQ(draws[1].depth, 0.f);
 }
 
 TEST_F(GXFifoTest, AutoSizedDrawPublishesAfterLengthPatch) {
@@ -2807,6 +2996,7 @@ TEST_F(GXFifoTest, LoadPosMtxImm_Translation) {
 namespace aurora::gfx::testing {
 extern std::vector<std::pair<uint64_t, size_t>> ownedQuads;
 extern std::vector<std::pair<GXPrimitive, uint16_t>> directCommands;
+extern std::vector<bool> filledViews;
 extern unsigned uniformBuilds;
 } // namespace aurora::gfx::testing
 
@@ -2852,6 +3042,45 @@ TEST_F(GXInterpolationTest, MergedDirectDrawsKeepPrimitiveBoundaries) {
   const std::vector<std::pair<GXPrimitive, uint16_t>> expected{
       {GX_TRIANGLES, 3}, {GX_TRIANGLESTRIP, 4}, {GX_TRIANGLESTRIP, 4}, {GX_TRIANGLEFAN, 4}, {GX_QUADS, 4}};
   EXPECT_EQ(aurora::gfx::testing::directCommands, expected);
+}
+
+TEST_F(GXInterpolationTest, KnowsALayerOverTheWholeView) {
+  // a racing game writes the corners of its blur in the world, right where the camera is in that frame
+  aurora::gfx::testing::filledViews.clear();
+  float at = 500.f;
+  const auto layer = [&](float size, bool folded = false, GXPrimitive prim = GX_TRIANGLESTRIP,
+                         std::span<const u16> indices = {}) {
+    at += 2.f;
+    scene();
+    const aurora::Mat3x4<float> camera{{1.f, 0.f, 0.f, -at}, {0.f, 1.f, 0.f, -30.f}, {0.f, 0.f, 1.f, 800.f}};
+    GXLoadPosMtxImm(&camera, GX_PNMTX0);
+    const float x = 2.f / 1.8f * size, y = 2.f / 2.4f * size;
+    if (indices.empty()) {
+      GXBegin(prim, GX_VTXFMT0, 4);
+    } else {
+      GXBeginIndexed(GX_VTXFMT0, 4, indices.data(), static_cast<u32>(indices.size()));
+    }
+    GXPosition3f32(at - x, 30.f + y, -802.f);
+    GXPosition3f32(at + x, 30.f + y, -802.f);
+    GXPosition3f32(at - x, 30.f - y, -802.f);
+    GXPosition3f32(at + (folded ? -x : x), 30.f - y, -802.f);
+    GXEnd();
+    decode_fifo(capture_fifo());
+  };
+  layer(1.f);
+  layer(.5f);
+  // a wall right in front of the camera
+  layer(3.f);
+  layer(1.f, true);
+  layer(1.f, false, GX_POINTS);
+  layer(1.f, false, GX_LINES);
+  layer(1.f, false, GX_QUADS); // strip order makes the quad cross itself
+  const u16 quad[] = {0, 1, 2, 2, 1, 3};
+  const u16 repeated[] = {0, 1, 2, 0, 1, 2};
+  layer(1.f, false, GX_TRIANGLES, quad);
+  layer(1.f, false, GX_TRIANGLES, repeated);
+  EXPECT_EQ(aurora::gfx::testing::filledViews,
+            (std::vector{true, false, false, false, false, false, false, true, false}));
 }
 
 TEST_F(GXInterpolationTest, UnmergedDirectDrawsShareUniforms) {
@@ -4546,14 +4775,22 @@ protected:
 };
 
 TEST_F(DisplayCopyTest, OneCopyIsShownAsItIs) {
+  EXPECT_EQ(aurora::gx::take_display_copy(), nullptr);
   const auto first = copy(Buffer, 0, 480);
   EXPECT_EQ(aurora::gx::take_display_copy(), first);
-  EXPECT_EQ(aurora::gx::take_display_copy(), nullptr);
   copy(Buffer, 0, 480);
   const auto again = copy(Buffer, 0, 480);
   EXPECT_EQ(g_gxState.displayCopyCount, 1u);
   EXPECT_EQ(aurora::gx::take_display_copy(), again);
   EXPECT_TRUE(aurora::gfx::testing::textureBlits.empty());
+}
+
+TEST_F(DisplayCopyTest, ABlankedScreenIsBlackForOneFrame) {
+  const auto first = copy(Buffer, 0, 480);
+  EXPECT_EQ(aurora::gx::take_display_copy(), first);
+  AuroraShowBlack();
+  EXPECT_TRUE(aurora::gx::take_black());
+  EXPECT_FALSE(aurora::gx::take_black());
 }
 
 TEST_F(DisplayCopyTest, PartsOfAFrameBufferAreStackedInCopyOrder) {
@@ -4576,6 +4813,8 @@ TEST_F(DisplayCopyTest, WholeFrameBuffersAreNeverStacked) {
   copy(Buffer, 0, 480);
   const auto second = copy(Buffer + Lines * Line, 0, 480);
   AuroraShowDisplayCopies(Buffer, Lines);
+  EXPECT_EQ(aurora::gx::take_display_copy(), second);
+  // its own flip comes without another copy
   EXPECT_EQ(aurora::gx::take_display_copy(), second);
   const auto whole = copy(Buffer, 0, 480);
   copy(0x4000, 0, 2);

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #ifdef AURORA_XXHASH_DISPATCH
@@ -193,6 +194,9 @@ struct ShrunkCopy {
 };
 std::vector<PartialCopy> s_partialCopies;
 absl::flat_hash_map<const void*, ShrunkCopy> s_shrunkCopies;
+// keep the history of each format and stride when a game retires its scratch buffer every frame
+using CopyHistoryKey = std::tuple<const void*, GXTexFmt, u32>;
+absl::flat_hash_map<CopyHistoryKey, GXState::CopyTextureRef> s_retiredCopies;
 absl::flat_hash_map<StreamingSourceKey, PatchedTexture> s_patchedTextures;
 uint64_t s_copySerial = 0;
 TextureStats s_stats;
@@ -205,6 +209,8 @@ gfx::LruCache<GXState::CopyTextureKey, GXState::CopyTextureRef> s_copyCache{
     gfx::RenderTextureCacheLimits,
     retire_copy_texture,
 };
+// a stride no copy has, marks the texture of a retired copy that the next one of its shape can use.
+constexpr u32 SpareCopyStride = UINT32_MAX;
 uint64_t s_frameCount = 0;
 uint64_t s_bindGeneration = 1;
 std::atomic<uint64_t> s_pendingInvalidations = 0;
@@ -659,6 +665,9 @@ void sweep_object_caches() {
     return expired(entry.second.handle->lastSampledFrame);
   });
   absl::erase_if(s_shrunkCopies, [&](const auto& entry) { return expired(entry.second.lastUsedFrame); });
+  if (s_frameCount % gfx::RenderTextureCacheLimits.sweepFrames == 0) {
+    absl::erase_if(s_retiredCopies, [&](const auto& entry) { return expired(entry.second.producedFrame); });
+  }
   for (auto it = s_textureObjectCaches.begin(); it != s_textureObjectCaches.end();) {
     if (expired(it->second.lastUsedFrame)) {
       const u32 texObjId = it->first;
@@ -878,7 +887,22 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     forget_partial_copy(key.dest);
     s_copyCache.unpin(current.key);
   }
+  if (!copy && !s_retiredCopies.empty()) {
+    if (auto retired = s_retiredCopies.extract(CopyHistoryKey{key.dest, key.format, key.stridePixels})) {
+      current = std::move(retired.mapped());
+    }
+  }
+  const auto matchesSpare = [&](const auto& other) {
+    return other.stridePixels == SpareCopyStride && other.width == key.width && other.height == key.height &&
+           other.format == key.format;
+  };
+  u32 spareRevision = 0;
   if (copy) {
+    ++s_stats.copyCacheHits;
+  } else if (auto spare = s_copyCache.cached_count() ? s_copyCache.take_if(matchesSpare) : std::nullopt) {
+    spareRevision = spare->revision;
+    const uint64_t bytes = texture_handle_size(spare->handle);
+    copy = &s_copyCache.insert_pinned(key, {.handle = std::move(spare->handle), .key = key}, bytes);
     ++s_stats.copyCacheHits;
   } else {
     auto handle = gfx::tex_copy_conv::needs_conversion(key.format)
@@ -889,6 +913,8 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     ++s_stats.copyCacheMisses;
   }
   copy->record_copy(current, s_frameCount);
+  // the spare's revision invalidates derived textures but says nothing about this destination
+  copy->revision += spareRevision;
   current = *copy;
   if (key.stridePixels) {
     // keep the most recent write to each destination in fifo order
@@ -1158,6 +1184,7 @@ void end_frame() noexcept {
 
 void shutdown() noexcept {
   clear_copy_texture_cache();
+  g_gxState.shownDisplayCopy = {};
   s_copyCache.set_budget(gfx::RenderTextureCacheLimits.bytes);
   s_textureObjectCaches.clear();
   s_tlutObjectCaches.clear();
@@ -1224,6 +1251,7 @@ void clear_copy_texture_cache() noexcept {
   s_partialCopies.clear();
   s_patchedTextures.clear();
   s_shrunkCopies.clear();
+  s_retiredCopies.clear();
   g_gxState.copyTextures.clear();
   s_copyCache.clear();
   update_cache_stats();
@@ -1235,7 +1263,20 @@ void clear_static_texture_cache() noexcept { s_pendingCacheClears.fetch_add(1, s
 void evict_copy_texture(const void* dest) noexcept {
   forget_partial_copy(dest);
   g_gxState.copyTextures.erase(dest);
-  s_copyCache.erase_if([&](const auto& key) { return key.dest == dest; });
+  // games retire big copies every frame, and a new texture for each one costs far more than the copy
+  while (auto copy = s_copyCache.take_if(
+             [&](const auto& key) { return key.dest == dest && key.stridePixels != SpareCopyStride; })) {
+    auto key = copy->key;
+    // take_if returns the most recent size first
+    auto [history, inserted] = s_retiredCopies.try_emplace(CopyHistoryKey{dest, key.format, key.stridePixels}, *copy);
+    if (inserted) {
+      history->second.handle.reset();
+    }
+    key.dest = copy->handle.get();
+    key.stridePixels = SpareCopyStride;
+    const uint64_t bytes = texture_handle_size(copy->handle);
+    s_copyCache.insert(key, std::move(*copy), bytes);
+  }
   update_cache_stats();
   texture::invalidate_bindings();
 }

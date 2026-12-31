@@ -92,9 +92,13 @@ struct Draw {
   // After it the game copies what it has drawn, and keeps that picture or makes it anew in every frame.
   std::optional<bool> copied;
   bool depth = false;
+  // The picture that is complete with it, if the framebuffer is empty after that copy.
+  HashType picture = 0;
   AttrConfig directPosition{.attrType = GX_DIRECT, .cnt = 3, .compType = GX_F32, .le = false};
   std::vector<DirectCommand> direct;
   uint32_t vertices = 3;
+  bool frozenDepth = false;
+  bool fillsView = false;
 };
 // After its place a vertex has the number of its texture coordinate.
 constexpr size_t kVertexStride = 16;
@@ -184,6 +188,8 @@ protected:
               .solid = draw.quads.empty(),
               .flat = draw.flat,
               .owned = !draw.quads.empty(),
+              .frozenDepth = draw.frozenDepth,
+              .fillsView = draw.fillsView,
               .textures = textures_of(draw.texture),
           },
           InterpolatedUniformLayout{
@@ -215,7 +221,7 @@ protected:
                                m_vertices.append(command.bytes));
       }
       if (draw.copied) {
-        note_interpolation_copy(*draw.copied, draw.depth);
+        note_interpolation_copy(*draw.copied, draw.depth, draw.picture != 0, draw.picture);
       }
     }
     m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
@@ -319,19 +325,21 @@ TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelat
   attrs[GX_VA_NRM] = {GX_NRM_XYZ, GX_S8, 0};
   PlainBytes storage;
   std::vector<uint32_t> offsets;
-  auto frame = [&](HashType geometry, std::vector<float> weights = {0.25f, 0.5f, 0.75f, 1.f}) {
+  auto frame = [&](HashType geometry, std::vector<float> weights = {0.25f, 0.5f, 0.75f, 1.f}, HashType picture = 0,
+                   bool frozen = false) {
     begin_frame_interpolation(true);
     m_uniforms.clear();
     storage.clear();
     std::array<uint8_t, kUniformSize> uniform{};
     const auto offset = m_uniforms.append(uniform);
     record_interpolation_draw({.identity = make_interpolation_draw_identity(geometry, 7, 0, 0),
-                               .projection = projection(), .usedPnMtxMask = 1},
+                               .projection = projection(), .usedPnMtxMask = 1, .frozenDepth = frozen},
                               {.sourceUniformData = uniform.data(), .uniformSize = kUniformSize,
                                .stagedOffset = offset, .projectionOffset = kProjectionOffset,
                                .positionOffset = kPositionOffset, .normalOffset = kNormalOffset});
     const auto replay = record_interpolated_vertices(GX_VTXFMT0);
     if (replay.mesh != UINT32_MAX) storage.reserve(replay.bytes, 4, 0);
+    if (picture) note_interpolation_copy(false, false, true, picture);
     finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures,
                                  {&storage, 128, &offsets});
     return replay;
@@ -377,6 +385,25 @@ TEST_F(FrameInterpolationTest, CpuSkinnedArraysUseSignedComponentsAndSkipUnrelat
   ASSERT_EQ(frame(2, {1.4f, 1.8f}).native, 128u);
   EXPECT_EQ(*storage.at(12), 41);
   EXPECT_EQ(*storage.at(0), 45);
+  // a scene that is put away in a texture before it is shown blends as well
+  pos[0] = 47;
+  frame(2, {0.4f, 0.8f}, 3);
+  EXPECT_EQ(offsets, (std::vector<uint32_t>{NoBlendedCopy}));
+  pos[0] = 57;
+  ASSERT_EQ(frame(2, {0.5f, 1.f}, 3).native, 128u);
+  EXPECT_EQ(*storage.at(12), 52);
+  pos[0] = 67;
+  frame(2, {0.5f, 1.f}, 4);
+  EXPECT_EQ(offsets, (std::vector<uint32_t>{NoBlendedCopy}));
+  // the array is reused by another object whose depth plane has no past
+  state.pnMtxSources[0] = {.address = object_matrix(1, 0)};
+  pos[0] = 77;
+  frame(2, {0.5f, 1.f}, 4, true);
+  state.pnMtxSources[0] = {.address = object_matrix(2, 0)};
+  pos[0] = 87;
+  frame(2, {0.5f, 1.f}, 4, true);
+  EXPECT_EQ(offsets, (std::vector<uint32_t>{NoBlendedCopy}));
+  state.pnMtxSources[0] = {};
   state.arrays[GX_VA_NRM].size = 2;
   pos[0] = 8;
   EXPECT_EQ(frame(2).mesh, UINT32_MAX);
@@ -902,6 +929,29 @@ TEST_F(FrameInterpolationTest, AlternatingMatrixBuffersFollowMotion) {
   EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), -45.f, 1e-3f);
 }
 
+TEST_F(FrameInterpolationTest, ANewMatrixBufferSaysNothingAboutLookAlikes) {
+  // plants in a row, whose matrices are written one after another in every frame, while the camera moves along them
+  const auto frame = [](size_t first, size_t count, float pan) {
+    std::vector<Draw> draws;
+    for (size_t i = 0; i < count; ++i) {
+      draws.push_back(part(0x1000 + 0x30 * i, 100.f * static_cast<float>(first + i) + pan));
+    }
+    return draws;
+  };
+  run_frame(frame(0, 6, 0.f));
+  run_frame(frame(0, 6, -6.f));
+  // the first one is out of sight
+  run_frame(frame(1, 5, -12.f));
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_NEAR(staged_position(block(i, 0, 2)).m0.w(), 100.f * (i + 1) - 9.f, 1e-3f) << i;
+  }
+  // and comes back
+  run_frame(frame(0, 6, -6.f));
+  for (size_t i = 1; i < 6; ++i) {
+    EXPECT_NEAR(staged_position(block(i, 0, 2)).m0.w(), 100.f * i - 9.f, 1e-3f) << i;
+  }
+}
+
 TEST_F(FrameInterpolationTest, SparseAndRepeatedMatrixBuffersFollowMotion) {
   const auto check = [&](std::vector<uint64_t> slots, uint64_t stride) {
     const auto frame = [&](uint64_t offset, float x) {
@@ -1320,6 +1370,155 @@ TEST_F(FrameInterpolationTest, NewcomersMoveWithWhatIsAroundThem) {
   EXPECT_NEAR(staged_position(block(5, 0, 2), 0).m2.w(), -5045.f, 1e-2f);
   EXPECT_NEAR(staged_position(block(5, 0, 2), 1).m2.w(), -5045.f, 1e-2f);
   EXPECT_NEAR(staged_position(block(5, 0, 2), 1).m1.w(), 90.f, 1e-2f);
+}
+
+TEST_F(FrameInterpolationTest, AFrozenDepthStaysWithItsDraw) {
+  // The color stands for the plane: it only blends between draws of one pipeline, and has to go with the matrix.
+  const Draw wall{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto kart = [](float z) { return Draw{.geometry = 3, .slots = {translation(0.f, 0.f, z)}}; };
+  const auto layer = [](float x, HashType material, float color, bool frozen) {
+    return Draw{.slots = {translation(x, 0.f, -500.f)},
+                .material = material,
+                .color = color,
+                .source = 0x1000,
+                .frozenDepth = frozen};
+  };
+  for (const bool frozen : {false, true}) {
+    SCOPED_TRACE(frozen);
+    run_frame({});
+    run_frame({});
+    run_frame({wall, layer(0.f, 7, 0.f, frozen)});
+    run_frame({wall, layer(90.f, 7, 1.f, frozen)});
+    EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 45.f, 1e-3f);
+    EXPECT_NEAR(staged_color(block(1, 0, 2)), 0.5f, 1e-6f);
+    // another pipeline, so nothing but the matrix could move
+    run_frame({wall, layer(180.f, 8, 0.f, frozen)});
+    EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), frozen ? 180.f : 135.f, 1e-3f);
+    EXPECT_NEAR(staged_color(block(1, 0, 2)), 0.f, 1e-6f);
+    // and one without a past, which the camera would take along
+    run_frame({});
+    run_frame({});
+    run_frame({course(-900.f), course(-1900.f), kart(-500.f)});
+    run_frame({course(-840.f),
+               course(-1840.f),
+               kart(-520.f),
+               {.geometry = 5, .slots = {translation(-2000.f, 0.f, -4000.f)}, .frozenDepth = frozen}});
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m2.w(), frozen ? -4000.f : -4030.f, 1e-2f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, AReflectionIsNoOtherSideOfTheScene) {
+  // tufts of grass come and go, and one that a lake reflects looks just like one at its shore
+  const auto tuft = [](float y, HashType blades, HashType picture = 0) {
+    return Draw{.geometry = blades,
+                .slots = {translation(0.f, y, -500.f)},
+                .copied = picture ? std::optional{false} : std::nullopt,
+                .picture = picture};
+  };
+  run_frame({tuft(-60.f, 1, 5), tuft(80.f, 2)});
+  run_frame({tuft(-60.f, 1, 5), tuft(80.f, 2)});
+  // the one of the lake is gone, and there is a second one at the shore
+  run_frame({tuft(-900.f, 3, 5), tuft(80.f, 2), tuft(20.f, 1)});
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m1.w(), 20.f, 1e-3f);
+  // within its picture the reflection goes on
+  run_frame({tuft(-904.f, 3, 5), tuft(80.f, 2), tuft(20.f, 1)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m1.w(), -902.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, StandingBonesDoNotOverrideMatrixSources) {
+  const Draw course{.geometry = 90, .slots = {translation(3000.f, 0.f, -900.f)}};
+  const Draw rock{.geometry = 91, .slots = {translation(-900.f, 0.f, -700.f)}};
+  const auto body = [](uint64_t source, float arm) {
+    return Draw{.slots = {translation(0.f, 0.f, -500.f), translation(0.f, 10.f, -500.f),
+                          translation(arm, 20.f, -500.f)},
+                .source = source};
+  };
+  run_frame({course, rock, body(object_matrix(1, 0), 10.f)});
+  run_frame({course, rock, body(object_matrix(2, 0), 30.f)});
+  EXPECT_NEAR(staged_position(block(2, 0, 2), 2).m0.w(), 30.f, 1e-3f);
+  run_frame({course, rock, body(object_matrix(2, 0), 50.f)});
+  EXPECT_NEAR(staged_position(block(2, 0, 2), 2).m0.w(), 40.f, 1e-3f);
+  run_frame({});
+  run_frame({course, rock, body(0x1000, 10.f), body(0x2000, 90.f)});
+  run_frame({course, rock, body(0x2000, 80.f), body(0x1000, 20.f)});
+  EXPECT_NEAR(staged_position(block(2, 0, 2), 2).m0.w(), 85.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(3, 0, 2), 2).m0.w(), 15.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, NewGrassHasNoPast) {
+  const auto course = [](float z) { return Draw{.geometry = 90, .slots = {translation(3000.f, 0.f, z)}, .material = 90}; };
+  const auto rock = [](float z) { return Draw{.geometry = 91, .slots = {translation(-900.f, 0.f, z)}, .material = 90}; };
+  const auto batch = [](HashType blades, std::array<float, 3> tufts, float camera) {
+    Draw draw{.geometry = blades};
+    for (const float tuft : tufts) draw.slots.push_back(translation(0.f, -5.f, tuft + camera));
+    return draw;
+  };
+  constexpr float Nan = std::numeric_limits<float>::quiet_NaN();
+  run_frame({course(-900.f), rock(-700.f), batch(1, {-100.f, -90.f, -80.f}, 0.f), batch(2, {-70.f, -60.f, Nan}, 0.f)});
+  // the last batch has one tuft that was there and two new ones
+  run_frame({course(-894.f), rock(-694.f), batch(3, {-90.f, -80.f, -70.f}, 6.f), batch(2, {-60.f, -40.f, -30.f}, 6.f)});
+  const std::array expected{-87.f, -77.f, -67.f, -57.f, -37.f, -27.f};
+  for (size_t tuft = 0; tuft < expected.size(); ++tuft) {
+    EXPECT_NEAR(staged_position(block(2 + tuft / 3, 0, 2), tuft % 3).m2.w(), expected[tuft], 1e-2f) << tuft;
+  }
+}
+
+TEST_F(FrameInterpolationTest, GrassStandsStillInWhateverBatchItIs) {
+  // the camera moves 6 units per frame through tufts that are 10 apart, and each batch has three of them
+  const auto course = [](float z) { return Draw{.geometry = 90, .slots = {translation(3000.f, 0.f, z)}, .material = 90}; };
+  const auto rock = [](float z) { return Draw{.geometry = 91, .slots = {translation(-900.f, 0.f, z)}, .material = 90}; };
+  const auto batch = [](HashType blades, std::array<float, 3> tufts, float camera) {
+    Draw draw{.geometry = blades};
+    for (const float tuft : tufts) draw.slots.push_back(translation(0.f, -5.f, tuft + camera));
+    return draw;
+  };
+  run_frame({course(-900.f), rock(-700.f), batch(1, {-100.f, -90.f, -80.f}, 0.f), batch(2, {-70.f, -60.f, -50.f}, 0.f)});
+  // the nearest tuft is behind the camera now, so all the others move up
+  run_frame({course(-894.f), rock(-694.f), batch(3, {-110.f, -100.f, -90.f}, 6.f), batch(2, {-80.f, -70.f, -60.f}, 6.f)});
+  const std::array expected{-107.f, -97.f, -87.f, -77.f, -67.f, -57.f};
+  for (size_t tuft = 0; tuft < expected.size(); ++tuft) {
+    EXPECT_NEAR(staged_position(block(2 + tuft / 3, 0, 2), tuft % 3).m2.w(), expected[tuft], 1e-2f) << tuft;
+  }
+}
+
+TEST_F(FrameInterpolationTest, AParticleAndItsReflectionKeepTheirPlaces) {
+  const auto puff = [](float y, HashType picture = 0) {
+    return Draw{.slots = {translation(0.f, 0.f, 0.f)},
+                .quads = {particle(1, 0.f, y, -500.f)},
+                .copied = picture ? std::optional{false} : std::nullopt,
+                .picture = picture};
+  };
+  run_frame({puff(-30.f, 5), puff(30.f)});
+  run_frame({puff(32.f)});
+  expect_corners(particle(1, 0.f, 31.f, -500.f).corners, 0, 0, 2);
+}
+
+TEST_F(FrameInterpolationTest, AFullscreenBillboardKeepsItsCorners) {
+  const auto view = translation(0.f, 0.f, 0.f);
+  const auto layer = particle(0, 0.f, 0.f, -100.f, 100.f);
+  run_frame({{.slots = {view}, .quads = {particle(0, 0.f, 0.f, -100.f, 90.f)}}});
+  run_frame({{.slots = {view}, .quads = {layer}, .fillsView = true}});
+  expect_corners(layer.corners, 0, 0, 2);
+}
+
+TEST_F(FrameInterpolationTest, ALayerOverTheViewStaysThere) {
+  // its corners are where the camera is now, so with an older matrix it would be a small picture in the distance
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto layer = [](float z, HashType corners, bool fills) {
+    return Draw{.geometry = corners, .slots = {translation(0.f, 0.f, z)}, .material = 9, .fillsView = fills};
+  };
+  for (const bool fills : {false, true}) {
+    SCOPED_TRACE(fills);
+    run_frame({});
+    run_frame({});
+    run_frame({course(-900.f), course(-1900.f)});
+    run_frame({course(-840.f), course(-1840.f), layer(860.f, 21, fills)});
+    EXPECT_NEAR(staged_position(block(2, 0, 2)).m2.w(), fills ? 860.f : 830.f, 1e-2f);
+    run_frame({course(-780.f), course(-1780.f), layer(920.f, 22, fills)});
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -810.f, 1e-2f);
+    EXPECT_NEAR(staged_position(block(2, 0, 2)).m2.w(), fills ? 920.f : 890.f, 1e-2f);
+  }
 }
 
 TEST_F(FrameInterpolationTest, AnotherModelGoesOnAsTheOneBefore) {
@@ -1998,6 +2197,47 @@ TEST(FrameInterpolationTransform, IndexedShearAndMirrorAreJudgedByTheirColumns) 
   const Mat3x4<float> mirrored{{-1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
   ASSERT_TRUE(interpolate_indexed_transform(rotation_z(0.f, 0.f, 0.f, 0.f), mirrored, 0.5f, output));
   EXPECT_NEAR(output.m0.x(), -1.f, 1e-6f);
+}
+
+TEST(FrameInterpolationTransform, SpinningDebrisFliesStraight) {
+  // a rock 40 units away flies 14 units while it turns 40 degrees, partly the way a turning camera would carry it
+  const float angle = .698f;
+  const Mat3x4<float> previous{{1.f, 0.f, 0.f, 6.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, -40.f}};
+  const Mat3x4<float> current{{std::cos(angle), 0.f, std::sin(angle), -7.f},
+                              {0.f, 1.f, 0.f, 2.f},
+                              {-std::sin(angle), 0.f, std::cos(angle), -35.f}};
+  Mat3x4<float> output{};
+  ASSERT_TRUE(interpolate_transform(previous, current, 1.f / 6.f, output));
+  EXPECT_NEAR(output.m0.w(), 6.f - 13.f / 6.f, .01f);
+  EXPECT_NEAR(output.m2.w(), -40.f + 5.f / 6.f, .01f);
+}
+
+TEST(FrameInterpolationTransform, SkewOfALowPrecisionCameraDoesNotMoveTheScenery) {
+  // the camera stands still at 1300 units from the origin, only the rounding of its axes changes
+  const std::array<float, 3> eye{1200.f, 20.f, -500.f};
+  const auto camera = [&](float skew, float stretch) {
+    Mat3x4<float> matrix{{.8f, skew, .6f, 0.f}, {0.f, 1.f + stretch, skew, 0.f}, {-.6f, 0.f, .8f + skew, 0.f}};
+    for (auto* row : {&matrix.m0, &matrix.m1, &matrix.m2}) {
+      row->w() = -((*row)[0] * eye[0] + (*row)[1] * eye[1] + (*row)[2] * eye[2]);
+    }
+    return matrix;
+  };
+  const auto previous = camera(.001f, -.001f);
+  const auto current = camera(-.0015f, .001f);
+  const std::array<float, 3> point{1210.f, 18.f, -492.f};
+  const auto place = [&](const Mat3x4<float>& matrix, size_t axis) {
+    const auto& row = axis == 0 ? matrix.m0 : axis == 1 ? matrix.m1 : matrix.m2;
+    return row[0] * point[0] + row[1] * point[1] + row[2] * point[2] + row[3];
+  };
+  for (const float weight : {.001f, .33f, .67f, .999f}) {
+    Mat3x4<float> output{};
+    ASSERT_TRUE(interpolate_transform(previous, current, weight, output));
+    for (size_t axis = 0; axis < 3; ++axis) {
+      const float before = place(previous, axis);
+      const float after = place(current, axis);
+      EXPECT_NEAR(place(output, axis), before + (after - before) * weight, .01f);
+    }
+  }
 }
 
 TEST(FrameInterpolationTransform, SmallShearChangingSignStillBlends) {

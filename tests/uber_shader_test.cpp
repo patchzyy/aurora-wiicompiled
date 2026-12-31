@@ -8,6 +8,7 @@
 #include "gfx/recording.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
+#include "gx/depth_plane.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
 #include "gx/shader_info.hpp"
@@ -128,10 +129,6 @@ constexpr std::array IndirectMatrices{
 constexpr std::array<u8, 14> FogTypes{1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15};
 
 bool is_indexed(const AttrConfig& attr) { return attr.attrType == GX_INDEX8 || attr.attrType == GX_INDEX16; }
-bool has_nbt(const ShaderConfig& config) {
-  const auto& normal = config.attrs[GX_VA_NRM];
-  return normal.attrType != GX_NONE && normal.cnt == 9;
-}
 
 bool reads_color_arg(const TevStage& stage, GXTevColorArg arg) {
   const auto& pass = stage.colorPass;
@@ -184,14 +181,13 @@ void random_attrs(Rng& rng, ShaderConfig& config) {
 
 void random_texgens(Rng& rng, ShaderConfig& config) {
   const auto sampled = build_shader_info(config).sampledTexCoords;
-  const bool nbt = has_nbt(config);
   std::vector<u32> earlier; // emitted before the current one, so it can be read
   for (u32 i = 0; i < MaxTexCoord; ++i) {
     auto& tcg = config.tcgs[i];
     if (!sampled.test(i) && rng.chance(50)) {
       continue;
     }
-    if (nbt && !earlier.empty() && rng.chance(25)) {
+    if (!earlier.empty() && rng.chance(25)) {
       tcg.type = static_cast<GXTexGenType>(GX_TG_BUMP0 + rng.below(8));
       tcg.embossSrc = static_cast<u8>(rng.pick_from(earlier));
     } else {
@@ -201,10 +197,8 @@ void random_texgens(Rng& rng, ShaderConfig& config) {
     if (other < 7 && rng.chance(25)) {
       tcg.src = static_cast<GXTexGenSrc>(GX_TG_TEXCOORD0 + other);
     } else {
-      std::vector sources{GX_TG_POS, GX_TG_NRM, GX_TG_COLOR0, GX_TG_COLOR1, GX_MAX_TEXGENSRC};
-      if (nbt) {
-        sources.insert(sources.end(), {GX_TG_BINRM, GX_TG_TANGENT});
-      }
+      std::vector sources{GX_TG_POS,    GX_TG_NRM,    GX_TG_BINRM,     GX_TG_TANGENT,
+                          GX_TG_COLOR0, GX_TG_COLOR1, GX_MAX_TEXGENSRC};
       for (u32 tex = 0; tex < 8; ++tex) {
         sources.push_back(static_cast<GXTexGenSrc>(GX_TG_TEX0 + tex));
       }
@@ -650,7 +644,7 @@ std::string describe(const TestCase& test) {
   add(addsPrevious, "add previous");
   add(bumpAlpha, "bump alpha");
   add(info.lightingEnabled, "lighting");
-  add(has_nbt(config), "nbt");
+  add(has_binormals(config), "nbt");
   for (u32 i = 0; i < MaxTexCoord; ++i) {
     if (info.sampledTexCoords.test(i)) {
       const auto& tcg = config.tcgs[i];
@@ -1237,7 +1231,8 @@ UberShaderKey uber_key(const ShaderConfig& config, DstAlphaMode dstAlphaMode, bo
   return {
       .dualSource = dstAlphaMode == DstAlphaMode::DualSource,
       .dstAlphaReplace = dstAlphaMode == DstAlphaMode::Replace,
-      .zTexture = config.writes_z_texture(),
+      .writesDepth = config.writes_depth(),
+      .logicSource = static_cast<LogicSource>(config.logicSource),
       .normalAttachment = normalAttachment ? 1u : UINT32_MAX,
   };
 }
@@ -1587,13 +1582,13 @@ struct Summary {
 };
 
 // uber pipelines are shared by most configs, so they are kept for the whole run
-using UberPipelineKey = std::tuple<bool, bool, bool, bool, FixedState>;
+using UberPipelineKey = std::tuple<bool, bool, bool, LogicSource, bool, FixedState>;
 class UberPipelines {
 public:
   static UberPipelineKey key(const ShaderConfig& config, DstAlphaMode dstAlphaMode, bool normalAttachment,
                              const FixedState& state) {
     const auto shader = uber_key(config, dstAlphaMode, normalAttachment);
-    return {shader.dualSource, shader.dstAlphaReplace, shader.zTexture, normalAttachment, state};
+    return {shader.dualSource, shader.dstAlphaReplace, shader.writesDepth, shader.logicSource, normalAttachment, state};
   }
 
   std::map<UberPipelineKey, CompiledTest> compiled;
@@ -2093,6 +2088,7 @@ std::vector<PipelineCase> with_shaders(const std::vector<PipelineConfig>& states
       // as populate_pipeline_config has it
       config.shaderConfig.forceAlphaOne =
           !config.colorUpdate && config.alphaUpdate && config.dstAlpha != UINT32_MAX && config.dstAlpha != 0;
+      config.shaderConfig.logicSource = underlying(logic_source(config.blendMode, config.blendOp));
       cases.push_back({.source = "state", .index = static_cast<u32>(cases.size()), .config = config});
     }
   }
@@ -2108,8 +2104,14 @@ std::vector<PipelineCase> depth_cases() {
   auto fogOnly = z_texture_config(GX_ZT_REPLACE);
   fogOnly.fogType = GX_FOG_PERSP_LIN;
   fogOnly.zTextureForFogOnly = true;
-  return with_shaders(depth_states(), {varied_config(), alpha_compare_config(), z_texture_config(GX_ZT_ADD),
-                                       z_texture_config(GX_ZT_REPLACE), fogOnly, random_triangle_config(200)});
+  const auto remapped = [](ShaderConfig config) {
+    config.remapsDepth = true;
+    return config;
+  };
+  return with_shaders(depth_states(),
+                      {varied_config(), alpha_compare_config(), z_texture_config(GX_ZT_ADD),
+                       z_texture_config(GX_ZT_REPLACE), fogOnly, random_triangle_config(200),
+                       remapped(varied_config()), remapped(z_texture_config(GX_ZT_ADD)), remapped(fogOnly)});
 }
 
 std::vector<PipelineCase> alpha_cases() {
@@ -2299,6 +2301,10 @@ void expect_same_pictures(std::vector<PipelineCase> cases, const gfx::RenderTarg
         const auto behind = make_scene(rng, varied_config());
         it->second.background = uploads.add(rng, behind, varied_config());
         const auto scene = make_scene(rng, config.shaderConfig);
+        if (config.shaderConfig.remapsDepth) {
+          g_gxState.renderViewport.znear = 0.9f; // backwards, which only the shader can do
+          g_gxState.renderViewport.zfar = 0.2f;
+        }
         it->second.draw = uploads.add(rng, scene, config.shaderConfig);
       }
       if (const auto [it, isNew] = firstLayers.try_emplace(shader); isNew) {
@@ -2580,6 +2586,8 @@ protected:
     }
   }
 
+  void TearDown() override { g_gxState.coplanar = {}; }
+
   // the cache only starts its workers on native backends. apart from its own test they stay off, as they would
   // compile every common ubershader state next to the tests and the timings.
   static void restart_pipeline_cache(bool workers) {
@@ -2604,6 +2612,25 @@ TEST_F(UberShaderTest, MatchesExactShadersOfRandomConfigs) {
     // black pictures are easy to match
     EXPECT_GE(summary.varied * 3, summary.configs);
   }
+}
+
+TEST_F(UberShaderTest, EmbossWithoutBinormalsKeepsTheSource) {
+  auto config = benchmark_config(3);
+  add_stage(config, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO, 2);
+  config.tcgs[1].type = GX_TG_BUMP0;
+  config.tcgs[2].type = GX_TG_BUMP1;
+  config.tcgs[2].embossSrc = 1;
+  const auto info = build_shader_info(config);
+  EXPECT_EQ(info.sampledTexCoords.to_ulong(), 7u);
+  EXPECT_FALSE(info.lightingEnabled);
+  EXPECT_EQ(run_cases({TestCase{.source = "emboss", .config = config}}, "emboss").failures, 0u);
+}
+
+TEST_F(UberShaderTest, ForcedAlphaSurvivesLogicInversion) {
+  auto config = varied_config();
+  config.forceAlphaOne = true;
+  config.logicSource = underlying(LogicSource::Inverse);
+  EXPECT_EQ(run_cases({TestCase{.source = "inverse", .config = config}}, "inverse").failures, 0u);
 }
 
 TEST_F(UberShaderTest, MatchesExactShadersOfPipelineCaches) {
@@ -2657,16 +2684,20 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
       Change{"sampledKColors", [](ShaderInfo& info) { info.sampledKColors.flip(0); }},
       Change{"usesFog", [](ShaderInfo& info) { info.usesFog = !info.usesFog; }},
       Change{"usesZTexture", [](ShaderInfo& info) { info.usesZTexture = !info.usesZTexture; }},
+      Change{"remapsDepth", [](ShaderInfo& info) { info.remapsDepth = !info.remapsDepth; }},
       Change{"usedIndTexMtxs", [](ShaderInfo& info) { info.usedIndTexMtxs = info.usedIndTexMtxs.any() ? 0 : 1; }},
       Change{"sampledTextures", [](ShaderInfo& info) { info.sampledTextures.flip(0); }},
   };
   for (u32 index = 0; index < RandomConfigs; ++index) {
     const auto test = random_case(index, false);
-    const auto& config = test.config;
+    auto config = test.config;
+    config.remapsDepth = index % 2 != 0;
     SCOPED_TRACE(fmt::format("random #{}: {}", index, describe(test)));
     Rng rng{test.hash()};
     make_scene(rng, config);
     auto& state = g_gxState;
+    state.renderViewport.znear = 0.8f;
+    state.renderViewport.zfar = 0.1f;
     state.colorChannelConfig = config.colorChannels;
     const auto info = build_shader_info(config);
     const auto layout = build_uniform_layout(config, info);
@@ -2713,6 +2744,7 @@ TEST_F(UberShaderTest, UniformLayoutMatchesWhatIsWritten) {
     for (u32 i = 0; i < MaxTevRegs; ++i) {
       expect_at("tev register", layout.tevRegs[i], info.loadsTevReg.test(i), state.colorRegs[i]);
     }
+    expect_at("depth plane", layout.depthPlane, info.remapsDepth, depth_plane(state));
     for (u32 i = 0; i < GX::MaxLights; ++i) {
       expect_at("light", info.lightingEnabled ? layout.lights + i * 5 : 0, info.lightingEnabled, state.lights[i].pos);
     }
@@ -2952,6 +2984,195 @@ TEST_F(UberShaderTest, SecondPassWithEqualDepthDrawsEveryPixel) {
     fmt::println("{:<20} {} pixels drawn, {} lost in the second pass", Orders[i].name, drawn[i], lost[i]);
     EXPECT_GT(drawn[i], uint64_t{PixelCount} * Pairs / 4);
     EXPECT_EQ(lost[i], 0u) << Orders[i].name;
+  }
+}
+
+// one color, from the first tev register
+ShaderConfig solid_config() {
+  ShaderConfig config{};
+  add_float_attr(config, GX_VA_POS, 3);
+  add_stage(config, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0, 0).alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO,
+                                                                                  GX_CA_A0};
+  return config;
+}
+
+// a triangle over the whole target. its clip space z is plane[0] * x + plane[1] * y + plane[2], from -1 to 0.
+constexpr std::array<std::array<float, 2>, 3> FlatCorners{{{-1.f, -1.f}, {3.f, -1.f}, {-1.f, 3.f}}};
+float flat_z(const Point& plane, float x, float y) { return plane[0] * x + plane[1] * y + plane[2]; }
+
+struct Layer {
+  PipelineConfig config;
+  Draw draw;
+};
+
+Layer flat_layer(Uploads& uploads, const PipelineConfig& config, const Point& plane, const Vec4<float>& color,
+                 const std::function<void(GXState&)>& change = {}) {
+  Rng rng{1};
+  auto scene = make_scene(rng, config.shaderConfig);
+  scene.vertexCount = FlatCorners.size();
+  scene.vertices.resize(size_t{scene.vertexCount} * config.shaderConfig.vtxStride);
+  for (size_t i = 0; i < FlatCorners.size(); ++i) {
+    const auto [x, y] = FlatCorners[i];
+    const Point position{x, y, flat_z(plane, x, y)};
+    for (size_t axis = 0; axis < position.size(); ++axis) {
+      put_component(&scene.vertices[(i * 3 + axis) * sizeof(float)], GX_F32, 0, position[axis], false);
+    }
+  }
+  auto& state = g_gxState;
+  state.pnMtx[state.currentPnMtx].pos = {{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  state.projType = GX_ORTHOGRAPHIC;
+  state.proj.m0 = {1.f, 0.f, 0.f, 0.f};
+  state.proj.m1 = {0.f, 1.f, 0.f, 0.f};
+  state.proj.m2 = {0.f, 0.f, 1.f, 0.f};
+  state.proj.m3 = {0.f, 0.f, 0.f, 1.f};
+  state.colorRegs[1] = color;
+  state.coplanar = {};
+  state.depthFunc = config.depthFunc;
+  if (change) {
+    change(state);
+  }
+  return {config, uploads.add(rng, scene, config.shaderConfig)};
+}
+
+void draw_layers(std::span<const Layer> layers, const gfx::RenderTargetLayout& layout, bool uber,
+                 const std::function<void(const Images&)>& check) {
+  const SceneTargets targets{layout};
+  const auto readback = create_buffer(wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, Images::Bytes);
+  std::vector<CompiledCase> compiled;
+  for (const auto& layer : layers) {
+    compiled.push_back(uber ? compile_case(uber_pipeline_config(layer.config), layout)
+                            : compile_case(layer.config, layout));
+    ASSERT_TRUE(compiled.back().errors.empty()) << describe(layer.config) << "\n" << compiled.back().errors;
+  }
+  const auto encoder = webgpu::g_device.CreateCommandEncoder();
+  const auto pass = targets.begin(encoder);
+  for (size_t i = 0; i < layers.size(); ++i) {
+    render_case(pass, compiled[i].pipeline, layers[i].draw, layers[i].config.dstAlpha);
+  }
+  pass.End();
+  targets.read(encoder, readback, 0);
+  submit(encoder);
+  with_mapped(readback, [&](const u8* data) { check(Images::at(data)); });
+}
+
+// the largest distance between the depth buffer and what `expected` has for the clip space x and y of a pixel
+float worst_depth(const Images& images, const std::function<float(float, float)>& expected) {
+  float worst = 0.f;
+  for (u32 pixel = 0; pixel < PixelCount; ++pixel) {
+    const float x = (static_cast<float>(pixel % TargetSize) + 0.5f) * 2.f / TargetSize - 1.f;
+    const float y = 1.f - (static_cast<float>(pixel / TargetSize) + 0.5f) * 2.f / TargetSize;
+    worst = std::max(worst, std::abs(std::bit_cast<float>(load_u32(images.depth, pixel)) - expected(x, y)));
+  }
+  return worst;
+}
+
+// GXSetCoPlanar: a layer that is somewhere else still lies on the triangle before it
+TEST_F(UberShaderTest, FrozenDepthLiesOnTheReferenceTriangle) {
+  constexpr Point Base{0.3f, 0.15f, -0.5f};
+  constexpr Vec4<float> Red{1.f, 0.f, 0.f, 1.f};
+  constexpr Vec4<float> Green{0.f, 1.f, 0.f, 1.f};
+  std::array<Vec4<float>, 3> corners;
+  for (size_t i = 0; i < corners.size(); ++i) {
+    const auto [x, y] = FlatCorners[i];
+    corners[i] = {x, y, flat_z(Base, x, y), 1.f};
+  }
+  // each layer is on the side where its own depth would lose
+  for (const auto& [func, z] : {std::pair{GX_LEQUAL, -0.01f}, std::pair{GX_GEQUAL, -0.99f}, std::pair{GX_ALWAYS, -0.99f}}) {
+    Uploads uploads;
+    const auto base = pipeline_config(solid_config());
+    auto frozen = base;
+    frozen.depthFunc = func;
+    frozen.shaderConfig.remapsDepth = true;
+    const std::array layers{
+        flat_layer(uploads, base, Base, Red),
+        flat_layer(uploads, frozen, {0.f, 0.f, z}, Green,
+                   [&](GXState& state) {
+                     const auto plane = triangle_depth_plane(corners, state.renderViewport);
+                     ASSERT_TRUE(plane);
+                     state.coplanar.plane = *plane;
+                     state.coplanar.enabled = state.coplanar.known = true;
+                   }),
+    };
+    uploads.submit();
+    for (const bool uber : {false, true}) {
+      for (const bool multisampled : {false, true}) {
+        SCOPED_TRACE(fmt::format("function {}{}{}", static_cast<u32>(func), uber ? ", uber" : ", exact",
+                                 multisampled ? ", multisampled" : ""));
+        draw_layers(layers, multisampled ? multisampled_layout() : target_layout(false), uber, [&](const Images& images) {
+          u32 missing = 0;
+          for (u32 pixel = 0; pixel < PixelCount; ++pixel) {
+            missing += images.color[pixel * 4] != 0 || images.color[pixel * 4 + 1] != 255;
+          }
+          EXPECT_EQ(missing, 0u);
+          if (!multisampled) {
+            // half a pixel of slope, which depth_plane adds to win or lose for sure
+            const float slack = func == GX_ALWAYS ? 0.f : (Base[0] + Base[1]) / TargetSize;
+            EXPECT_LE(worst_depth(images, [&](float x, float y) { return -flat_z(Base, x, y); }), slack + 1e-5f);
+          }
+        });
+      }
+    }
+  }
+}
+
+// the hardware takes any depth range, and clamps the result to 24 bits
+TEST_F(UberShaderTest, DepthRangesOutsideOfWebGPU) {
+  constexpr Point Plane{0.3f, 0.15f, -0.5f};
+  auto config = pipeline_config(solid_config());
+  config.depthFunc = GX_ALWAYS;
+  config.shaderConfig.remapsDepth = true;
+  for (const auto& [zNear, zFar] : {std::pair{0.75f, 0.25f}, std::pair{-0.5f, 1.5f}, std::pair{1.f, 0.f},
+                                    std::pair{0.f, 2.f}, std::pair{1.5f, 0.5f}}) {
+    Uploads uploads;
+    const std::array layers{flat_layer(uploads, config, Plane, {1.f, 1.f, 1.f, 1.f}, [&](GXState& state) {
+      state.renderViewport.znear = zNear;
+      state.renderViewport.zfar = zFar;
+      EXPECT_TRUE(remaps_depth(state));
+    })};
+    uploads.submit();
+    for (const bool uber : {false, true}) {
+      SCOPED_TRACE(fmt::format("{} to {}{}", zNear, zFar, uber ? ", uber" : ", exact"));
+      draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+        EXPECT_LE(worst_depth(images,
+                              [&](float x, float y) {
+                                return 1.f - std::clamp(zFar + flat_z(Plane, x, y) * (zFar - zNear), 0.f, 1.f);
+                              }),
+                  1e-5f);
+      });
+    }
+  }
+}
+
+// blending can't do logic ops, but has to get bits that are all 0 or all 1 right
+TEST_F(UberShaderTest, LogicOpsMatchTheirTruthTable) {
+  constexpr Vec4<float> Destination{0.f, 1.f, 0.f, 1.f};
+  auto below = pipeline_config(solid_config());
+  below.depthFunc = GX_ALWAYS;
+  for (u32 op = GX_LO_CLEAR; op <= GX_LO_SET; ++op) {
+    auto config = below;
+    config.blendMode = GX_BM_LOGIC;
+    config.blendOp = static_cast<GXLogicOp>(op);
+    config.shaderConfig.logicSource = underlying(logic_source(config.blendMode, config.blendOp));
+    for (const u32 source : {0u, 1u}) {
+      const auto value = static_cast<float>(source);
+      Uploads uploads;
+      const std::array layers{
+          flat_layer(uploads, below, {0.f, 0.f, -0.5f}, Destination),
+          flat_layer(uploads, config, {0.f, 0.f, -0.5f}, {value, value, value, value}),
+      };
+      uploads.submit();
+      for (const bool uber : {false, true}) {
+        SCOPED_TRACE(fmt::format("op {} source {}{}", op, source, uber ? ", uber" : ", exact"));
+        draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+          for (u32 c = 0; c < 4; ++c) {
+            // the number of an op holds its results, for 1 and 1 first and for 0 and 0 last
+            const u32 bit = (source != 0 ? 0 : 2) + (Destination[c] != 0.f ? 0 : 1);
+            EXPECT_EQ(u32{images.color[(PixelCount / 2 + TargetSize / 2) * 4 + c]}, (op >> bit & 1) * 255)
+                << "channel " << c;
+          }
+        });
+      }
+    }
   }
 }
 

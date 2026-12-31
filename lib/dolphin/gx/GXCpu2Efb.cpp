@@ -4,6 +4,7 @@
 #include "../../gfx/color_peek.hpp"
 #include <atomic>
 
+#include <dolphin/gx/GXAurora.h>
 #include <dolphin/gx/GXCpu2Efb.h>
 
 void GXPeekZ(u16 x, u16 y, u32* z) {
@@ -22,6 +23,18 @@ void GXPeekZ(u16 x, u16 y, u32* z) {
 
 	aurora::gfx::depth_peek::request_snapshot();
 }
+
+static void poke_efb(u16 x, u16 y, u32 value, bool depth) {
+  GX_WRITE_AURORA(GX_AURORA_POKE_EFB);
+  GX_WRITE_U16(x);
+  GX_WRITE_U16(y);
+  GX_WRITE_U32(value);
+  GX_WRITE_U8(depth);
+}
+
+void GXPokeARGB(u16 x, u16 y, u32 color) { poke_efb(x, y, color, false); }
+
+void GXPokeZ(u16 x, u16 y, u32 z) { poke_efb(x, y, z, true); }
 
 namespace {
 std::atomic<GXAlphaReadMode> sAlphaRead{GX_READ_NONE};

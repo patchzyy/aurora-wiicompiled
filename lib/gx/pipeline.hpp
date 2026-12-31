@@ -23,7 +23,7 @@ struct DrawData {
   uint32_t dstAlpha;
 };
 
-constexpr uint32_t GXPipelineConfigVersion = 14;
+constexpr uint32_t GXPipelineConfigVersion = 15;
 struct PipelineConfig {
   uint32_t version = GXPipelineConfigVersion;
   uint32_t msaaSamples = 1; // deprecated
@@ -45,14 +45,17 @@ enum UberPipelineFlag : u32 {
   UberColor = 1 << 0,
   UberAlpha = 1 << 1,
   UberDepth = 1 << 2,
-  UberZTexture = 1 << 3,
+  UberZTexture = 1 << 3, // the shader writes the depth, also without a z texture
+  UberInverse = 1 << 4,  // LogicSource
+  UberOnes = 1 << 5,
+  UberInvertsDestination = 1 << 6,
 };
 
 // the state of a draw that a shader can't switch. draws that agree on it share one ubershader pipeline.
 struct UberPipelineConfig {
   GXCompare depthFunc = GX_ALWAYS;
   GXCullMode cullMode = GX_CULL_NONE;
-  GXBlendMode blendMode = GX_BM_NONE; // GX_BM_LOGIC only stands for GX_LO_OR
+  GXBlendMode blendMode = GX_BM_NONE; // GX_BM_LOGIC only stands for the kinds of GX_LO_OR
   GXBlendFactor blendFacSrc = GX_BL_ONE;
   GXBlendFactor blendFacDst = GX_BL_ZERO;
   u32 flags = 0;

@@ -395,6 +395,32 @@ var<private> positions: array<vec2f, 3> = array(
 }
 )"sv;
 
+// Color and depth, pixel by pixel
+static constexpr std::string_view EfbCopyShader = R"(
+@group(0) @binding(0) var src_color: texture_2d<f32>;
+@group(0) @binding(1) var src_depth: texture_depth_2d;
+
+var<private> positions: array<vec2f, 3> = array(
+    vec2f(-1.0, 1.0),
+    vec2f(-1.0, -3.0),
+    vec2f(3.0, 1.0),
+);
+
+@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    return vec4f(positions[vi], 0.0, 1.0);
+}
+
+struct FragmentOutput {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment fn fs_main(@builtin(position) pos: vec4f) -> FragmentOutput {
+    let coord = vec2i(pos.xy);
+    return FragmentOutput(textureLoad(src_color, coord, 0), textureLoad(src_depth, coord, 0));
+}
+)"sv;
+
 struct ConvPipeline {
   GXTexFmt fmt;
   std::string_view fragShader;
@@ -439,6 +465,7 @@ static wgpu::BindGroupLayout g_depthSnapshotBindGroupLayout;
 static wgpu::BindGroupLayout g_depthSnapshotBindGroupLayoutMS;
 static wgpu::RenderPipeline g_depthSnapshotPipeline;
 static wgpu::RenderPipeline g_depthSnapshotPipelineMS;
+static wgpu::RenderPipeline g_efbCopyPipeline;
 
 static wgpu::BindGroupLayout create_depth_snapshot_layout(bool multisampled, const char* label) {
   const std::array entries{
@@ -500,6 +527,38 @@ static wgpu::RenderPipeline create_depth_snapshot_pipeline(const std::string_vie
           wgpu::PrimitiveState{
               .topology = wgpu::PrimitiveTopology::TriangleList,
           },
+      .fragment = &fragmentState,
+  };
+  return g_device.CreateRenderPipeline(&pipelineDescriptor);
+}
+
+static wgpu::RenderPipeline create_efb_copy_pipeline() {
+  const std::string source{EfbCopyShader};
+  const wgpu::ShaderSourceWGSL wgslSource{wgpu::ShaderSourceWGSL::Init{
+      .code = source.c_str(),
+  }};
+  const wgpu::ShaderModuleDescriptor moduleDescriptor{
+      .nextInChain = &wgslSource,
+      .label = "EFB Copy",
+  };
+  const auto module = g_device.CreateShaderModule(&moduleDescriptor);
+  const wgpu::ColorTargetState colorTarget{.format = webgpu::g_graphicsConfig.surfaceConfiguration.format};
+  const wgpu::FragmentState fragmentState{
+      .module = module,
+      .entryPoint = "fs_main",
+      .targetCount = 1,
+      .targets = &colorTarget,
+  };
+  const wgpu::DepthStencilState depthStencil{
+      .format = webgpu::g_graphicsConfig.depthFormat,
+      .depthWriteEnabled = true,
+      .depthCompare = wgpu::CompareFunction::Always,
+  };
+  const wgpu::RenderPipelineDescriptor pipelineDescriptor{
+      .label = "EFB Copy",
+      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
+      .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleList},
+      .depthStencil = &depthStencil,
       .fragment = &fragmentState,
   };
   return g_device.CreateRenderPipeline(&pipelineDescriptor);
@@ -640,6 +699,7 @@ void initialize() {
         create_depth_snapshot_pipeline(DepthSnapshotShader, g_depthSnapshotBindGroupLayout, "Depth Snapshot");
     g_depthSnapshotPipelineMS =
         create_depth_snapshot_pipeline(DepthSnapshotShaderMS, g_depthSnapshotBindGroupLayoutMS, "Depth Snapshot MS");
+    g_efbCopyPipeline = create_efb_copy_pipeline();
   }
 
   static constexpr wgpu::SamplerDescriptor nearestSamplerDescriptor{
@@ -668,6 +728,7 @@ void shutdown() {
   g_depthSnapshotBindGroupLayoutMS = {};
   g_depthSnapshotPipeline = {};
   g_depthSnapshotPipelineMS = {};
+  g_efbCopyPipeline = {};
 }
 
 static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, const wgpu::RenderPipeline& pipeline) {
@@ -799,6 +860,55 @@ void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& sr
   pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, bindGroup);
   pass.Draw(3);
+  pass.End();
+}
+
+void copy_outside(const wgpu::CommandEncoder& cmd, const wgpu::Texture& srcColor, const wgpu::Texture& srcDepth,
+                  const wgpu::Texture& dstColor, const wgpu::Texture& dstDepth, const ClipRect& skipped) {
+  const std::array bindGroupEntries{
+      wgpu::BindGroupEntry{.binding = 0, .textureView = srcColor.CreateView()},
+      wgpu::BindGroupEntry{.binding = 1, .textureView = srcDepth.CreateView()},
+  };
+  const wgpu::BindGroupDescriptor bindGroupDescriptor{
+      .layout = g_efbCopyPipeline.GetBindGroupLayout(0),
+      .entryCount = bindGroupEntries.size(),
+      .entries = bindGroupEntries.data(),
+  };
+  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const wgpu::RenderPassColorAttachment colorAttachment{
+      .view = dstColor.CreateView(),
+      .loadOp = wgpu::LoadOp::Load,
+      .storeOp = wgpu::StoreOp::Store,
+  };
+  const wgpu::RenderPassDepthStencilAttachment depthAttachment{
+      .view = dstDepth.CreateView(),
+      .depthLoadOp = wgpu::LoadOp::Load,
+      .depthStoreOp = wgpu::StoreOp::Store,
+  };
+  const wgpu::RenderPassDescriptor renderPassDescriptor{
+      .label = "EFB Copy Pass",
+      .colorAttachmentCount = 1,
+      .colorAttachments = &colorAttachment,
+      .depthStencilAttachment = &depthAttachment,
+      .timestampWrites = webgpu::gpu_prof::pass_writes("Replay input"),
+  };
+  const auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
+  pass.SetPipeline(g_efbCopyPipeline);
+  pass.SetBindGroup(0, bindGroup);
+  const auto draw = [&](int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    if (left < right && top < bottom) {
+      pass.SetScissorRect(left, top, right - left, bottom - top);
+      pass.Draw(3);
+    }
+  };
+  const auto width = static_cast<int32_t>(dstColor.GetWidth());
+  const auto height = static_cast<int32_t>(dstColor.GetHeight());
+  const int32_t right = skipped.x + skipped.width;
+  const int32_t bottom = skipped.y + skipped.height;
+  draw(0, 0, width, skipped.y);
+  draw(0, skipped.y, skipped.x, bottom);
+  draw(right, skipped.y, width, bottom);
+  draw(0, bottom, width, height);
   pass.End();
 }
 

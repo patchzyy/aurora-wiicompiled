@@ -120,6 +120,12 @@ extern "C" {
 #define GX_AURORA_MTX_ARRAY_OBJECT 0x0046
 
 /**
+ * Writes one EFB pixel. Must be followed by a u16 x, a u16 y, a u32 value (ARGB or a 24-bit depth) and a u8 that is 1
+ * for a depth. See GXPokeARGB and GXPokeZ.
+ */
+#define GX_AURORA_POKE_EFB 0x0047
+
+/**
  * Asynchronous readback of EFB points.
  *
  * Command format:
@@ -209,6 +215,11 @@ void GXApplyBPReg(u8 reg, u32 value);
  * the display copies into it. BP 0x4B has their destinations. Without this it shows the newest copy.
  */
 void AuroraShowDisplayCopies(u32 address, u32 lines);
+
+/**
+ * Shows nothing but black for the current frame, as VI does when it is blanked.
+ */
+void AuroraShowBlack(void);
 
 // encode gen mode without queuing a live register write.
 u32 AuroraGXEncodeCullMode(GXCullMode mode, GXBool updateShadow);

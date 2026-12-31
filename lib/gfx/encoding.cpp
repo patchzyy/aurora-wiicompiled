@@ -123,6 +123,14 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   ClipRect currentScissor{};
   bool hasViewport = false;
   bool hasScissor = false;
+  const auto restoreView = [&] {
+    if (hasViewport) {
+      apply_viewport(pass, currentViewport);
+    }
+    if (hasScissor) {
+      apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
+    }
+  };
 
   // Bind bind group for the whole pass
   pass.SetBindGroup(0, resources().staticBindGroup);
@@ -165,6 +173,9 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
       if (draw.encoder != nullptr) {
         if (draw.encoder != lastEncoder) {
           gx::reset_encode_state();
+          if (lastEncoder != nullptr) {
+            restoreView(); // a clear sets its own
+          }
           lastEncoder = draw.encoder;
         }
         draw.encoder(draw.payload.data(), pass, passInfo);
@@ -177,12 +188,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
       lastEncoder = nullptr;
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
-      if (hasViewport) {
-        apply_viewport(pass, currentViewport);
-      }
-      if (hasScissor) {
-        apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
-      }
+      restoreView();
     } break;
     case CommandType::DebugMarker: {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
@@ -216,6 +222,10 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   if (passInfo.discardable) {
     // This pass has no effect and can be safely discarded (e.g. an empty EFB segment between two back-to-back pass
     // breaks, or an unresolved offscreen pass).
+    return;
+  }
+  if (replay && passInfo.unseen && frame.sameClear.width == 0) {
+    // the next picture clears or restores all of the efb
     return;
   }
 
@@ -273,7 +283,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   }
 
-  if (passInfo.resolveTarget) {
+  if (passInfo.resolveTarget && (!replay || passInfo.copyRead)) {
     const auto& dstSize = passInfo.resolveTarget->size;
     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||

@@ -1,6 +1,7 @@
 #include "shader_info.hpp"
 
 #include "../gfx/recording.hpp"
+#include "depth_plane.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -340,15 +341,15 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.blurredTextures.set(i, taps[i].count() >= BlurTaps);
   }
 
-  // Emboss bump needs its source texcoord generated and a light enabled
-  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+  // walk backwards so an emboss source can itself need an earlier coord
+  for (int i = MaxTexCoord - 1; i >= 0; --i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
     }
     const auto& tcg = config.tcgs[i];
     if (tcg.type >= GX_TG_BUMP0 && tcg.type <= GX_TG_BUMP7) {
       info.sampledTexCoords.set(tcg.embossSrc);
-      info.lightingEnabled = true;
+      info.lightingEnabled |= has_binormals(config);
     }
   }
 
@@ -383,6 +384,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
   info.usesFog = config.fogType != GX_FOG_NONE;
+  info.remapsDepth = config.remapsDepth;
   info.uniformSize = gfx::align_uniform(build_uniform_layout(config, info).size * sizeof(Vec4<float>));
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
@@ -408,6 +410,9 @@ UniformLayout build_uniform_layout(const ShaderConfig& config, const ShaderInfo&
     if (info.loadsTevReg.test(i)) {
       layout.tevRegs[i] = add(sizeof(Vec4<float>));
     }
+  }
+  if (info.remapsDepth) {
+    layout.depthPlane = add(sizeof(Vec4<float>));
   }
   if (info.lightingEnabled) {
     layout.lights = add(sizeof(Light) * GX::MaxLights);
@@ -463,6 +468,11 @@ GXAttr vertex_color_attr(const ShaderConfig& config, u32 channel) noexcept {
     return GX_VA_CLR1;
   }
   return GX_VA_NULL;
+}
+
+bool has_binormals(const ShaderConfig& config) noexcept {
+  const auto& normal = config.attrs[GX_VA_NRM];
+  return normal.attrType != GX_NONE && normal.cnt == 9;
 }
 
 bool uses_texture_sample(const TevStage& stage) noexcept {
@@ -641,6 +651,9 @@ static size_t fill_uniform(u8* block, const ShaderInfo& info, const ShaderConfig
     if (info.loadsTevReg.test(i)) {
       buf.append(g_gxState.colorRegs[i]);
     }
+  }
+  if (info.remapsDepth) {
+    buf.append(depth_plane(g_gxState));
   }
   add_floats(registers);
   if (info.lightingEnabled) {

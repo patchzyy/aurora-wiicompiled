@@ -13,6 +13,7 @@ struct UniformLayout {
   u8 posTexMtxs = 0;
   u8 nrmMtxs = 0;
   std::array<u8, MaxTevRegs> tevRegs{};
+  u8 depthPlane = 0;
   u8 lights = 0;
   u8 lightState = 0;
   std::array<u8, MaxColorChannels> ambColors{};
@@ -41,6 +42,7 @@ inline bool same_uniform_block(const ShaderInfo& a, const ShaderInfo& b) noexcep
          a.lightingEnabled == b.lightingEnabled && a.sampledColorChannels == b.sampledColorChannels &&
          a.sampledKColors == b.sampledKColors && a.usesPTTexMtx.any() == b.usesPTTexMtx.any() &&
          a.usesFog == b.usesFog && a.usesZTexture == b.usesZTexture &&
+         a.remapsDepth == b.remapsDepth &&
          a.usedIndTexMtxs.any() == b.usedIndTexMtxs.any() && a.sampledTextures == b.sampledTextures;
 }
 u8 color_channel(GXChannelID id) noexcept;
@@ -49,6 +51,7 @@ constexpr bool is_alpha_bump_channel(GXChannelID id) noexcept { return id == GX_
 constexpr bool is_emboss_texgen(GXTexGenType type) noexcept { return type >= GX_TG_BUMP0 && type <= GX_TG_BUMP7; }
 // vertex colors are packed in order: a lone CLR1 feeds channel 0. GX_VA_NULL is a missing color, which reads white.
 GXAttr vertex_color_attr(const ShaderConfig& config, u32 channel) noexcept;
+bool has_binormals(const ShaderConfig& config) noexcept;
 bool uses_texture_sample(const TevStage& stage) noexcept;
 
 // which TEV registers hold a clamped value. The others wrap to 8 bits when read as a, b or c.

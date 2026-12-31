@@ -1,11 +1,13 @@
 #include "command_processor.hpp"
 
+#include "../gfx/clear.hpp"
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resources.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
+#include "depth_plane.hpp"
 #include "frame_interpolation.hpp"
 #include "gx.hpp"
 #include "pipeline.hpp"
@@ -679,10 +681,12 @@ static void record_quads(u64 owner, std::span<const u8> data, u32 stride, u32 of
   }
 }
 
+static bool fills_view(GXVtxFmt fmt, std::span<const u8> data, u32 stride, const void* indexData) noexcept;
+
 // read the command stream instead of the write-combined staging buffer
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData, gfx::Range vertRange,
-                         gfx::Range idxRange, u32 numIndices, std::optional<u64> owner = std::nullopt,
-                         bool direct = false) noexcept {
+                         gfx::Range idxRange, u32 numIndices, const void* indexData,
+                         std::optional<u64> owner = std::nullopt, bool direct = false) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
@@ -795,6 +799,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .solid = is_solid(),
               .flat = state.projType != GX_PERSPECTIVE,
               .owned = owner.has_value(),
+              .frozenDepth = shaderInfo.remapsDepth && frozen_depth(state),
+              .fillsView = vtxCount == 4 && lineMode == 0 && numIndices == 6 && !indexedMatrices &&
+                           state.projType == GX_PERSPECTIVE &&
+                           fills_view(fmt, {vertices, size_t{vtxCount} * vtxStride}, vtxStride, indexData),
               .textures = cache.bindGroups.textureBindGroupHandle,
           },
           InterpolatedUniformLayout{
@@ -880,18 +888,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData,
                                  gfx::Range vertRange, std::optional<u64> owner, bool direct) noexcept {
   ZoneScoped;
-  u32 numIndices = 0;
+  std::span<const u16> indices;
   gfx::Range idxRange;
 
   if (prim != GX_TRIANGLES) {
     const auto& patterns = index_patterns();
-    const auto indices = patterns.pattern(prim, vtxCount);
-    numIndices = static_cast<u32>(indices.size());
+    indices = patterns.pattern(prim, vtxCount);
     idxRange.offset = static_cast<u32>(gfx::IndexBufferSize + (indices.data() - patterns.indices.data()) * sizeof(u16));
     idxRange.size = static_cast<u32>(indices.size_bytes());
   }
 
-  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices, owner, direct);
+  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, static_cast<u32>(indices.size()), indices.data(),
+               owner, direct);
 }
 
 // Whether interpolation can move the corners of a quad: they are complete in the vertices.
@@ -921,58 +929,152 @@ static bool billboard_batch(ByteReader reader, u32 stride, u16 count) noexcept {
   return true;
 }
 
+// Reads where a draw's vertices end up in clip space.
+class ClipPositions {
+public:
+  ClipPositions(GXVtxFmt fmt, std::span<const u8> data, u32 stride) noexcept
+  : m_mode{g_gxState.vtxDesc[GX_VA_POS]}
+  , m_pos{g_gxState.vtxFmts[fmt].attrs[GX_VA_POS]}
+  , m_array{g_gxState.arrays[GX_VA_POS]}
+  , m_data{data}
+  , m_stride{stride} {
+    if (!stride || m_mode == GX_NONE || m_pos.type > GX_F32) return;
+    for (int i = GX_VA_PNMTXIDX; i < GX_VA_POS; ++i) m_offset += g_gxState.vtxDesc[i] != GX_NONE;
+    m_width = 1u << (m_pos.type / 2);
+    m_size = (m_pos.cnt == GX_POS_XYZ ? 3 : 2) * m_width;
+    if (m_offset + (m_mode == GX_DIRECT ? m_size : m_mode == GX_INDEX8 ? 1u : 2u) > stride) return;
+    m_endian = m_mode != GX_DIRECT && m_array.le ? std::endian::little : std::endian::big;
+    if (m_pos.type != GX_F32 && m_pos.frac != 0) m_scale = std::ldexp(1.f, -m_pos.frac);
+    m_count = data.size() / stride;
+  }
+
+  size_t size() const noexcept { return m_count; }
+
+  bool read(size_t index, Vec4<float>& clip) const noexcept {
+    const auto& state = g_gxState;
+    if (index >= m_count) return false;
+    const auto* vertex = m_data.data() + index * m_stride;
+    const u32 slot = state.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT ? (vertex[0] & 63) / 3 : state.currentPnMtx;
+    if (slot >= MaxPnMtx) return false;
+    const u8* p = vertex + m_offset;
+    if (m_mode != GX_DIRECT) {
+      const u32 start = (m_mode == GX_INDEX8 ? *p : read_bits<u16>(p)) * m_array.stride;
+      if (!m_array.data || start + m_size > m_array.size) return false;
+      p = static_cast<const u8*>(m_array.data) + start;
+    }
+    const Vec4<float> v{component(p), component(p + m_width), m_pos.cnt == GX_POS_XYZ ? component(p + 2 * m_width) : 0.f,
+                        1.f};
+    const auto& m = state.pnMtx[slot].pos;
+    const Vec4<float> view{dot(m.m0, v), dot(m.m1, v), dot(m.m2, v), 1.f};
+    const auto& proj = state.proj;
+    clip = {dot(proj.m0, view), dot(proj.m1, view), dot(proj.m2, view), dot(proj.m3, view)};
+    return true;
+  }
+
+private:
+  static float dot(const Vec4<float>& a, const Vec4<float>& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  }
+  float component(const u8* p) const noexcept {
+    switch (m_pos.type) {
+    case GX_U8: return *p * m_scale;
+    case GX_S8: return read_bits<s8>(p) * m_scale;
+    case GX_U16: return read_bits<u16>(p, m_endian) * m_scale;
+    case GX_S16: return read_bits<s16>(p, m_endian) * m_scale;
+    default: return read_bits<float>(p, m_endian);
+    }
+  }
+
+  GXAttrType m_mode;
+  const VtxAttrFmt& m_pos;
+  const AttrArray& m_array;
+  std::span<const u8> m_data;
+  u32 m_stride;
+  u32 m_offset = 0;
+  u32 m_width = 0;
+  u32 m_size = 0;
+  std::endian m_endian = std::endian::big;
+  float m_scale = 1.f;
+  size_t m_count = 0;
+};
+
+// Whether the four corners are those of the picture, as of an effect that is laid over the whole scene.
+static bool fills_view(GXVtxFmt fmt, std::span<const u8> data, u32 stride, const void* indexData) noexcept {
+  constexpr float Tolerance = 0.01f;
+  const ClipPositions positions{fmt, data, stride};
+  std::array<u32, 4> corners;
+  for (size_t i = 0; i < 4; ++i) {
+    Vec4<float> clip;
+    if (!positions.read(i, clip) || !(clip[3] > 0.f)) return false;
+    const float x = clip[0] / clip[3], y = clip[1] / clip[3];
+    if (!(std::abs(std::abs(x) - 1.f) < Tolerance && std::abs(std::abs(y) - 1.f) < Tolerance)) return false;
+    corners[i] = 1u << ((x > 0.f ? 1 : 0) + (y > 0.f ? 2 : 0));
+  }
+  // the two triangles must meet along a diagonal
+  const auto indices = unaligned_load<std::array<u16, 6>>(indexData);
+  u32 triangles[2]{};
+  for (size_t i = 0; i < indices.size(); ++i) {
+    if (indices[i] >= corners.size()) return false;
+    triangles[i / 3] |= corners[indices[i]];
+  }
+  const u32 shared = triangles[0] & triangles[1];
+  return (triangles[0] | triangles[1]) == 15 && (shared == 0b1001 || shared == 0b0110);
+}
+
+// GXSetCoPlanar gives what is drawn after it the depth of the last triangle before it. lines and points don't count.
+static void measure_depth_plane(GXPrimitive prim, GXVtxFmt fmt, std::span<const u8> data, u32 stride,
+                                std::span<const u8> indices = {}) noexcept {
+  auto& coplanar = g_gxState.coplanar;
+  if (coplanar.enabled || line_mode_for_prim(prim) != 0) return;
+  const ClipPositions positions{fmt, data, stride};
+  if (positions.size() == 0) return;
+  std::span<const u16> pattern;
+  if (indices.empty() && prim != GX_TRIANGLES) {
+    pattern = index_patterns().pattern(prim, static_cast<u16>(positions.size()));
+  }
+  const auto vertex = [&](size_t i) -> size_t {
+    if (!indices.empty()) return read_bits<u16>(indices.data() + i * sizeof(u16), std::endian::native);
+    return pattern.empty() ? i : pattern[i];
+  };
+  const size_t count = !indices.empty()   ? indices.size() / sizeof(u16)
+                       : !pattern.empty() ? pattern.size()
+                                          : positions.size();
+  // one without an area has no depth of its own, so the one before it still counts
+  for (size_t end = count - count % 3; end != 0; end -= 3) {
+    std::array<Vec4<float>, 3> corners;
+    if (!positions.read(vertex(end - 3), corners[0]) || !positions.read(vertex(end - 2), corners[1]) ||
+        !positions.read(vertex(end - 1), corners[2])) {
+      continue;
+    }
+    if (const auto plane = triangle_depth_plane(corners, g_gxState.renderViewport)) {
+      // fast math can fold std::isfinite away
+      const auto finite = [](float value) { return (std::bit_cast<u32>(value) & 0x7f800000u) != 0x7f800000u; };
+      if (!finite((*plane)[0]) || !finite((*plane)[1]) || !finite((*plane)[2])) continue;
+      coplanar.plane = *plane;
+      coplanar.known = true;
+      return;
+    }
+  }
+}
+
 // conservative screen bounds for texture copies, before depth and alpha tests.
 static void measure_draw(GXPrimitive prim, GXVtxFmt fmt, std::span<const u8> data, u32 stride,
                          std::span<const u8> indices = {}) noexcept {
   auto& state = g_gxState;
-  const auto mode = state.vtxDesc[GX_VA_POS];
-  const auto& pos = state.vtxFmts[fmt].attrs[GX_VA_POS];
-  if (!stride || mode == GX_NONE || pos.type > GX_F32) return;
-  u32 offset = 0;
-  for (int i = GX_VA_PNMTXIDX; i < GX_VA_POS; ++i) offset += state.vtxDesc[i] != GX_NONE;
-  const u32 width = 1u << (pos.type / 2);
-  const u32 size = (pos.cnt == GX_POS_XYZ ? 3 : 2) * width;
-  if (offset + (mode == GX_DIRECT ? size : mode == GX_INDEX8 ? 1u : 2u) > stride) return;
-  const auto& array = state.arrays[GX_VA_POS];
-  const auto endian = mode != GX_DIRECT && array.le ? std::endian::little : std::endian::big;
-  const float scale = std::ldexp(1.f, -pos.frac);
-  const auto component = [&](const u8* p) -> float {
-    switch (pos.type) {
-    case GX_U8: return *p * scale;
-    case GX_S8: return read_bits<s8>(p) * scale;
-    case GX_U16: return read_bits<u16>(p, endian) * scale;
-    case GX_S16: return read_bits<s16>(p, endian) * scale;
-    default: return read_bits<float>(p, endian);
-    }
-  };
-  const auto dot = [](const Vec4<float>& a, const Vec4<float>& b) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-  };
+  const ClipPositions positions{fmt, data, stride};
   const auto& vp = state.logicalViewport;
-  const auto& proj = state.proj;
   const auto scissor = has_scissor_offset() ? offset_scissor() : OffsetScissor{state.logicalScissor};
   const auto& clip = scissor.rect;
   float l = 1024, r = -1, t = 1024, b = -1;
-  const auto count = indices.empty() ? data.size() / stride : indices.size() / sizeof(u16);
+  const auto count = indices.empty() ? positions.size() : indices.size() / sizeof(u16);
   for (size_t i = 0; i < count; ++i) {
     const auto index = indices.empty() ? i : read_bits<u16>(indices.data() + i * sizeof(u16), std::endian::native);
-    if (index >= data.size() / stride) continue;
-    const auto* vertex = data.data() + index * stride;
-    const u32 slot = state.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT ? (vertex[0] & 63) / 3 : state.currentPnMtx;
-    if (slot >= MaxPnMtx) continue;
-    const u8* p = vertex + offset;
-    if (mode != GX_DIRECT) {
-      const u32 start = (mode == GX_INDEX8 ? *p : read_bits<u16>(p)) * array.stride;
-      if (!array.data || start + size > array.size) continue;
-      p = static_cast<const u8*>(array.data) + start;
-    }
-    const Vec4<float> v{component(p), component(p + width), pos.cnt == GX_POS_XYZ ? component(p + 2 * width) : 0.f, 1.f};
-    const auto& m = state.pnMtx[slot].pos;
-    const Vec4<float> view{dot(m.m0, v), dot(m.m1, v), dot(m.m2, v), 1.f};
-    const float w = dot(proj.m3, view);
+    Vec4<float> clipPos;
+    if (!positions.read(index, clipPos)) continue;
+    const float w = clipPos[3];
     if (!(w > 0)) continue;
-    const float x = vp.left + vp.width * .5f * (1 + dot(proj.m0, view) / w) - scissor.xOff;
-    const float y = vp.top + vp.height * .5f * (1 - dot(proj.m1, view) / w) - scissor.yOff;
+    const float x = vp.left + vp.width * .5f * (1 + clipPos[0] / w) - scissor.xOff;
+    const float y = vp.top + vp.height * .5f * (1 - clipPos[1] / w) - scissor.yOff;
     if (!std::isfinite(x) || !std::isfinite(y)) continue;
     l = std::min(l, x);
     r = std::max(r, x);
@@ -1020,7 +1122,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool culledAll =
       g_gxState.cullMode == GX_CULL_ALL && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   if (usableCount == 0 || culledAll) {
-    reader.skip(totalVtxBytes);
+    const auto data = reader.take(totalVtxBytes);
+    if (usableCount != 0 && g_gxState.coplanar.tracked) {
+      measure_depth_plane(prim, fmt, data.first(usableCount * vtxSize), vtxSize);
+    }
     return;
   }
   if (usableCount != vtxCount) {
@@ -1043,8 +1148,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
                           owned == sDrawCache.owned && direct == sDrawCache.direct &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+  // an op that inverts the target first does so once for a whole draw
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
-                        u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
+                        u32(lastDraw->vtxCount) + vtxCount <= 0xffff &&
+                        !inverts_destination(g_gxState.blendMode, g_gxState.blendOp);
 
   const bool staticIndices = canMerge && lastDraw->idxRange.offset >= gfx::IndexBufferSize;
   size_t indexBytes = 0;
@@ -1063,6 +1170,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 
   auto vertexData = reader.take(totalVtxBytes);
   if (g_gxState.boundingBox.active) measure_draw(prim, fmt, vertexData, vtxSize);
+  if (g_gxState.coplanar.tracked) measure_depth_plane(prim, fmt, vertexData, vtxSize);
 
   // Try to merge with previous draw call
   if (canMerge) {
@@ -1114,6 +1222,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         }
         const auto more = next.take(bytes);
         if (g_gxState.boundingBox.active) measure_draw(prim, fmt, more, vtxSize);
+        if (g_gxState.coplanar.tracked) measure_depth_plane(prim, fmt, more, vtxSize);
         record(more, count, totalVtxBytes);
         std::memcpy(batch.data() + totalVtxBytes, more.data(), bytes);
         if (lastDraw->indexCount != 0) {
@@ -1159,6 +1268,29 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const auto vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange, owned ? std::optional{owner} : std::nullopt,
                        direct);
+}
+
+// A write of the CPU to one pixel, which skips the whole pixel pipeline.
+static void poke_efb(s32 x, s32 y, u32 value, bool depth) noexcept {
+  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
+  auto rect = map_logical_scissor({x, y, 1, 1});
+  rect.width = std::min(rect.width, static_cast<s32>(targetWidth) - rect.x);
+  rect.height = std::min(rect.height, static_cast<s32>(targetHeight) - rect.y);
+  if (rect.width <= 0 || rect.height <= 0) {
+    return;
+  }
+  const auto channel = [value](u32 shift) { return ((value >> shift) & 0xFFu) / 255.0; };
+  const float z = static_cast<float>(value & 0xFFFFFFu) / 16777215.f;
+  gfx::push_draw_command(gfx::clear::DrawData{
+      .pipeline = gfx::pipeline_ref(gfx::clear::PipelineConfig{
+          .clearColor = !depth,
+          .clearAlpha = !depth && efb_has_alpha(g_gxState.pixelFmt),
+          .clearDepth = depth,
+      }),
+      .color = {channel(16), channel(8), channel(0), channel(24)},
+      .depth = UseReversedZ ? 1.f - z : z,
+      .rect = rect,
+  });
 }
 
 static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept {
@@ -1217,6 +1349,11 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
     }
   } else if (subCmd == GX_AURORA_MTX_ARRAY_OBJECT) {
     g_gxState.pnMtxArrayObject = reader.read<u64>();
+  } else if (subCmd == GX_AURORA_POKE_EFB) {
+    const u16 x = reader.read<u16>();
+    const u16 y = reader.read<u16>();
+    const u32 value = reader.read<u32>();
+    poke_efb(x, y, value, reader.read<u8>() != 0);
   } else if (subCmd == GX_AURORA_VERTEX_OWNER) {
     g_gxState.vertexOwner = reader.read<u64>();
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
@@ -1411,9 +1548,10 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
     const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const auto vertexData = reader.take(totalVtxBytes);
     if (indexCount && g_gxState.boundingBox.active) measure_draw(prim, fmt, vertexData, vtxSize, indexData);
+    if (indexCount && g_gxState.coplanar.tracked) measure_depth_plane(prim, fmt, vertexData, vtxSize, indexData);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
-      push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount);
+      push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount, indexData.data());
     }
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();

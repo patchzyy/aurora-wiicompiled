@@ -44,4 +44,9 @@ bool snapshot_depth_supported() noexcept;
 void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& srcDepth, uint32_t msaaSamples,
                     const wgpu::TextureView& dst);
 
+// Copies the color and depth of a single-sampled efb, except for what is inside `skipped`. Needs core features, a depth
+// texture can't be copied in parts without a draw.
+void copy_outside(const wgpu::CommandEncoder& cmd, const wgpu::Texture& srcColor, const wgpu::Texture& srcDepth,
+                  const wgpu::Texture& dstColor, const wgpu::Texture& dstDepth, const ClipRect& skipped);
+
 } // namespace aurora::gfx::tex_copy_conv

@@ -449,6 +449,55 @@ TEST_F(GxTextureCacheTest, BlursReadACopyAtTheSizeTheGameAskedFor) {
   }
 }
 
+TEST_F(GxTextureCacheTest, RetiredCopyTextureServesTheNextCopyOfItsShape) {
+  std::array<uint8_t, 3> destinations{};
+  const auto first = copy_texture(&destinations[0], 4, 4);
+  evict_copy_texture(&destinations[0]);
+  EXPECT_FALSE(g_gxState.copyTextures.contains(&destinations[0]));
+  EXPECT_EQ(texture_stats().copyCacheEntries, 1);
+
+  EXPECT_NE(copy_texture(&destinations[1], 4, 8).handle, first.handle);
+  EXPECT_NE(copy_texture(&destinations[1], 4, 4, GX_TF_RGB565).handle, first.handle);
+  const auto reused = copy_texture(&destinations[1], 4, 4);
+  EXPECT_EQ(reused.handle, first.handle);
+  EXPECT_GT(reused.revision, first.revision);
+  EXPECT_EQ(reused.key.dest, &destinations[1]);
+  EXPECT_EQ(reused.consecutiveFrames, 0u);
+  // it only goes to one of them
+  EXPECT_NE(copy_texture(&destinations[2], 4, 4).handle, first.handle);
+
+  evict_copy_texture(&destinations[1]);
+  evict_copy_texture(&destinations[2]);
+  for (uint64_t frame = 0; frame <= 2 * gfx::RenderTextureCacheLimits.idleFrames.value(); ++frame) {
+    texture::end_frame();
+  }
+  EXPECT_EQ(texture_stats().copyCacheEntries, 0);
+}
+
+TEST_F(GxTextureCacheTest, CopyRetiredEveryFrameStillRecurs) {
+  uint8_t destination{};
+  for (uint32_t frame = 0; frame < 4; ++frame) {
+    EXPECT_EQ(copy_texture(&destination, 4, 4).consecutiveFrames, frame);
+    evict_copy_texture(&destination);
+    texture::end_frame();
+  }
+  for (uint32_t frame = 0; frame < 4; ++frame) texture::end_frame();
+  EXPECT_EQ(copy_texture(&destination, 4, 4).consecutiveFrames, 0);
+}
+
+TEST_F(GxTextureCacheTest, RetiredScratchBufferKeepsEachFormatAndStrideHistory) {
+  uint8_t destination{};
+  for (uint32_t frame = 0; frame < 5; ++frame) {
+    EXPECT_EQ(copy_texture(&destination, 4, 4, GX_TF_I8).consecutiveFrames, frame);
+    EXPECT_EQ(copy_texture(&destination, 4, 4, GX_TF_RGB565).consecutiveFrames, frame);
+    const auto partial = texture::resolve_copy_texture(
+        {.dest = &destination, .width = 4, .height = 4, .format = GX_TF_RGB565, .stridePixels = 8});
+    EXPECT_EQ(partial.consecutiveFrames, frame);
+    evict_copy_texture(&destination);
+    texture::end_frame();
+  }
+}
+
 TEST_F(GxTextureCacheTest, CopyRecreationAtSameDestinationRebindsHandle) {
   std::array<uint8_t, 16> destination{};
   const auto first = copy_texture(destination.data(), 2, 2).handle;
@@ -459,10 +508,11 @@ TEST_F(GxTextureCacheTest, CopyRecreationAtSameDestinationRebindsHandle) {
   EXPECT_EQ(g_gxState.textures[0].ref, first);
 
   evict_copy_texture(destination.data());
+  resolve_sampled_textures(info);
+  EXPECT_NE(g_gxState.textures[0].ref, first);
   const auto second = copy_texture(destination.data(), 2, 2).handle;
   resolve_sampled_textures(info);
 
-  EXPECT_NE(first, second);
   EXPECT_EQ(g_gxState.textures[0].ref, second);
 }
 
@@ -636,19 +686,17 @@ TEST_F(GxTextureCacheTest, CopyCacheEvictionRetiresDependentPaletteConversions) 
 
 TEST_F(GxTextureCacheTest, DestroyCopyRetiresEveryVariantAndOnlyThatDestination) {
   std::array<uint8_t, 2> destinations{};
-  const std::weak_ptr<gfx::TextureRef> a = copy_texture(&destinations[0], 4).handle;
-  const std::weak_ptr<gfx::TextureRef> b = copy_texture(&destinations[0], 8).handle;
+  copy_texture(&destinations[0], 4);
+  copy_texture(&destinations[0], 8);
   const std::weak_ptr<gfx::TextureRef> c = copy_texture(&destinations[1], 4).handle;
   const std::weak_ptr<gfx::TextureRef> d = copy_texture(&destinations[1], 8).handle;
   evict_copy_texture(&destinations[0]);
   evict_copy_texture(&destinations[0]); // Repeated retirement must not corrupt accounting.
-  EXPECT_TRUE(a.expired());
-  EXPECT_TRUE(b.expired());
   EXPECT_FALSE(c.expired());
   EXPECT_FALSE(d.expired());
   EXPECT_FALSE(g_gxState.copyTextures.contains(&destinations[0]));
-  EXPECT_EQ(texture_stats().copyCacheBytes, 16);
-  EXPECT_EQ(texture_stats().copyCacheEntries, 1);
+  EXPECT_EQ(texture_stats().copyCacheBytes, 64);
+  EXPECT_EQ(texture_stats().copyCacheEntries, 3);
   EXPECT_EQ(texture_stats().currentCopyBytes, 32);
   EXPECT_EQ(copy_texture(&destinations[1], 4).handle, c.lock());
 }
@@ -674,6 +722,12 @@ TEST_F(GxTextureCacheTest, CopyCacheClearAndShutdownResetOwnershipAndAccounting)
   copy_texture(&destination, 8);
   EXPECT_EQ(texture_stats().copyCacheBytes, 16);
   EXPECT_EQ(texture_stats().currentCopyBytes, 32);
+}
+
+TEST_F(GxTextureCacheTest, ShutdownForgetsTheLastShownPicture) {
+  g_gxState.shownDisplayCopy = testing::make_texture_handle(640, 480);
+  texture::shutdown();
+  EXPECT_FALSE(g_gxState.shownDisplayCopy);
 }
 
 TEST_F(GxTextureCacheTest, ObjectAgingKeepsContentEntry) {

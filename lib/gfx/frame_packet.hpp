@@ -118,6 +118,9 @@ struct RenderPass {
   bool hasStencil = false;
   bool hasDraws = false;
   bool discardable = false;
+  // what the other pictures of the frame can leave out: a copy nothing reads, and a pass nothing shows
+  bool copyRead = true;
+  bool unseen = false;
   bool sealed = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
   std::vector<tex_copy_conv::ConvRequest> textureBlits;
@@ -264,6 +267,10 @@ struct FramePacket {
   bool planned = false;
   bool needsNativePose = false;
   std::vector<wgpu::Texture> replayInputs;
+  // where every picture leaves the efb as it was
+  ClipRect sameClear{};
+  // the last two inputs are the efb, and only have to be put back outside of this
+  ClipRect keptOutside{};
   std::vector<BlendedPicture> pictures;
   std::vector<uint32_t> blendedBlocks;
   std::vector<uint32_t> skinOffsets;

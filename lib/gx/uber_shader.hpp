@@ -19,7 +19,8 @@ constexpr u32 NoUberConfig = UINT32_MAX;
 struct UberShaderKey {
   bool dualSource = false;
   bool dstAlphaReplace = false; // DstAlphaMode::Replace, never together with dualSource
-  bool zTexture = false;
+  bool writesDepth = false; // from a z texture or ShaderConfig::remapsDepth
+  LogicSource logicSource = LogicSource::Color;
   uint32_t normalAttachment = UINT32_MAX;
 
   bool operator==(const UberShaderKey&) const = default;

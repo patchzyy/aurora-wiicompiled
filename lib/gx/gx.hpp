@@ -66,7 +66,7 @@ constexpr u32 MaxIndTexMtxs = 3;
 constexpr u32 MaxVtxFmt = GX_MAX_VTXFMT;
 constexpr u32 MaxPnMtx = (GX_PNMTX9 / 3) + 1;
 constexpr u32 MaxIndexAttr = 12; // VA_POS -> VA_TEX7
-constexpr u32 MaxUniformSize = 3840;
+constexpr u32 MaxUniformSize = 4096;
 constexpr u32 XfRegCount = 0x58; // 0x1000-0x1057
 
 enum DirtyFlag : u8 {
@@ -393,6 +393,13 @@ struct GXState {
   u8 zTextureOp = GX_ZT_DISABLE;
   u8 zTextureFormat = 0;
   GXCullMode cullMode = GX_CULL_BACK;
+  // GXSetCoPlanar: draws get the depth of the last triangle before them.
+  struct {
+    bool enabled = false;
+    bool tracked = false; // from the first use on, so nobody else pays for finding triangles
+    bool known = false;
+    Vec4<float> plane; // see triangle_depth_plane
+  } coplanar;
   u8 lineWidth = 0;
   u8 pointSize = 0;
   GXTexOffset lineTexOffset = GX_TO_ZERO;
@@ -480,6 +487,7 @@ struct GXState {
   u32 displayCopyCount = 0;
   u32 newestDisplayCopy = 0;
   gfx::TextureHandle splitDisplayCopy;
+  gfx::TextureHandle shownDisplayCopy;
 
   // Cache state
   std::array<gfx::TextureBind, MaxTextures> textures;
@@ -528,6 +536,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept;
 void copy_disp(GXBool clear, u32 copyControl) noexcept;
 // ends the frame's display copies and returns the picture to present, if any.
 gfx::TextureHandle take_display_copy() noexcept;
+bool take_black() noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
 void resolve_sampled_textures(const ShaderInfo& info) noexcept;
 
@@ -567,13 +576,17 @@ struct AttrConfig {
 };
 
 enum class DstAlphaMode : u8 { None, Replace, DualSource };
+// What a shader hands to the blend unit, as some logic ops need the inverse of its color or just ones.
+enum class LogicSource : u8 { Color, Inverse, Ones };
 
 struct ShaderConfig {
   u8 fogType = GX_FOG_NONE;
   u8 vtxStride = 0;
   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
   u8 fogRangeEnabled : 1 = false;
-  u8 pad1 : 5 = 0;
+  u8 remapsDepth : 1 = false; // the depth comes from UniformLayout::depthPlane
+  u8 logicSource : 2 = 0;     // LogicSource
+  u8 pad1 : 2 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -590,6 +603,7 @@ struct ShaderConfig {
   u32 numIndStages = 0;
 
   bool writes_z_texture() const noexcept { return zTextureOp != GX_ZT_DISABLE && !zTextureForFogOnly; }
+  bool writes_depth() const noexcept { return writes_z_texture() || remapsDepth; }
 
   void set_z_texture(const GXState& state) noexcept {
     // early depth uses geometry, but fog can still use the sampled depth.
@@ -640,6 +654,7 @@ struct ShaderInfo {
   u32 uniformSize = 0;
   bool usesFog : 1 = false;
   bool usesZTexture : 1 = false;
+  bool remapsDepth : 1 = false;
   bool lightingEnabled : 1 = false;
   u8 lineMode : 2 = 0;
 };
@@ -651,8 +666,13 @@ struct BlendFunc {
   GXBlendFactor src = GX_BL_ONE;
   GXBlendFactor dst = GX_BL_ZERO;
 };
-// clears what the mode ignores and turns logic ops into plain blends, all but GX_LO_OR.
+// clears what the mode ignores and turns logic ops into plain blends, all but the kinds of GX_LO_OR.
 BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op) noexcept;
+LogicSource logic_source(GXBlendMode mode, GXLogicOp op) noexcept;
+// whether the op takes a draw of its own to invert what is there
+constexpr bool inverts_destination(GXBlendMode mode, GXLogicOp op) noexcept {
+  return mode == GX_BM_LOGIC && (op == GX_LO_REVOR || op == GX_LO_NAND);
+}
 // `config` must be default or hold the result of an earlier call: only what that one set is reset.
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
 // UINT32_MAX without one

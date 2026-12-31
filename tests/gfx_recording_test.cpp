@@ -9,6 +9,7 @@
 #include "gfx/texture.hpp"
 #include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
+#include "gx/pipeline.hpp"
 #include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -144,6 +145,8 @@ TEST_F(ReplayInputsTest, OnlyTheFirstPartialWriteNeedsThePreviousPixels) {
   EXPECT_EQ(frame.replayInputs.size(), 1u);
   EXPECT_TRUE(frame.needsNativePose);
   resolve(src);
+  EXPECT_EQ(frame.replayInputs.size(), 1u);
+  note_texture_read(src);
   EXPECT_EQ(frame.replayInputs.size(), 2u);
   const auto initialized = target();
   queue_texture_blit(src, initialized);
@@ -158,12 +161,47 @@ TEST_F(ReplayInputsTest, PaletteConversionsAndReadbacksConsumeCopies) {
   resolve(dst);
   EXPECT_TRUE(frame.replayInputs.empty());
   resolve(src);
+  note_texture_read(src);
   EXPECT_EQ(frame.replayInputs.size(), 1u);
   auto job = std::make_shared<readback::Job>();
   job->copies.push_back({.texture = capture});
   ASSERT_TRUE(push_readback_op(std::move(job), false));
   resolve(capture);
+  note_texture_read(capture);
   EXPECT_EQ(frame.replayInputs.size(), 2u);
+}
+
+TEST_F(ReplayInputsTest, OtherPicturesOnlyMakeTheCopiesThatAreRead) {
+  const auto dst = target(), patched = target(), display = target();
+  note_texture_read(dst);
+  resolve(dst);
+  resolve(dst);
+  EXPECT_FALSE(frame.renderPasses[0].copyRead);
+  EXPECT_FALSE(frame.renderPasses[1].copyRead);
+  // nothing to put back while only the frame itself writes it, but it still has to show its own pose
+  EXPECT_TRUE(frame.replayInputs.empty());
+  EXPECT_TRUE(frame.needsNativePose);
+  note_texture_read(dst);
+  EXPECT_FALSE(frame.renderPasses[0].copyRead);
+  EXPECT_TRUE(frame.renderPasses[1].copyRead);
+  EXPECT_EQ(frame.replayInputs.size(), 1u);
+  resolve(patched);
+  EXPECT_FALSE(frame.renderPasses[2].copyRead);
+  queue_texture_blit(dst, patched, {4, 4, 8, 8});
+  EXPECT_TRUE(frame.renderPasses[2].copyRead);
+  resolve(display, true);
+  EXPECT_TRUE(frame.renderPasses[3].copyRead);
+}
+
+TEST_F(ReplayInputsTest, NothingShowsTheEfbAfterTheDisplayCopy) {
+  resolve(target(), true);
+  finish();
+  EXPECT_FALSE(frame.renderPasses.front().unseen);
+  EXPECT_TRUE(frame.renderPasses.back().unseen);
+  next_frame();
+  resolve(target());
+  finish();
+  EXPECT_FALSE(frame.renderPasses.back().unseen);
 }
 
 TEST_F(ReplayInputsTest, DisplayCopiesAndPlainFramesDoNotNeedBackups) {
@@ -175,6 +213,17 @@ TEST_F(ReplayInputsTest, DisplayCopiesAndPlainFramesDoNotNeedBackups) {
   resolve(plain);
   queue_texture_blit(display, target(), {4, 4, 8, 8});
   EXPECT_TRUE(frame.replayInputs.empty());
+}
+
+TEST_F(ReplayInputsTest, APictureOfSeveralCopiesIsNotPutBack) {
+  const auto upper = target(), lower = target(), picture = target();
+  picture->onlyShown = true;
+  resolve(upper, true);
+  resolve(lower, true);
+  queue_texture_blit(upper, picture, {0, 0, 32, 16});
+  queue_texture_blit(lower, picture, {0, 16, 32, 16});
+  EXPECT_TRUE(frame.replayInputs.empty());
+  EXPECT_FALSE(frame.needsNativePose);
 }
 
 TEST(GfxStorage, WrapReservesAFullFrame) {
@@ -280,7 +329,7 @@ TEST_F(GfxRecordingTest, LastInterpolationBlockLeavesSpaceForBaseDraws) {
   EXPECT_FALSE(region.reserve(5 * 1025, 256, BaseUniformBudget));
   EXPECT_TRUE(region.reserve(5 * 1024, 256, BaseUniformBudget));
   EXPECT_FALSE(region.reserve(256, 256, BaseUniformBudget));
-  EXPECT_TRUE(draw_space_available(0, 0, 0, 0, 7680));
+  EXPECT_TRUE(draw_space_available(0, 0, 0, 0, 2 * gx::MaxUniformSize));
 }
 
 TEST_F(GfxRecordingTest, CreateRestoreReturnsToEfb) {
@@ -523,6 +572,39 @@ TEST_F(GfxRecordingTest, OffscreenReuseSurvivesEfbResizeCycles) {
     end_offscreen();
   }
   EXPECT_EQ(detail::testing::offscreen_cache_stats().entries, 2);
+}
+
+TEST_F(GfxRecordingTest, LargeScissorsOnlyKeepPixelsInsideTheViewport) {
+  for (const int32_t origin : {64, 63}) {
+    set_viewport({0.f, 0.f, 64.f, 64.f, 0.f, 1.f});
+    set_scissor({origin, origin, INT32_MAX, INT32_MAX});
+    push_draw_command(gx::DrawData{});
+    next_frame();
+    EXPECT_EQ(frame.renderPasses.front().clearDepth, origin == 64);
+  }
+}
+
+TEST_F(GfxRecordingTest, FramesStartWithADepthRangeThatWebGPUTakes) {
+  auto& viewport = gx::g_gxState.logicalViewport;
+  const auto before = viewport;
+  struct Range {
+    float znear;
+    float zfar;
+    bool fits;
+  };
+  for (const auto& range : {Range{1.f, 0.f, false}, Range{0.5f, 1.5f, false}, Range{0.25f, 0.75f, true}}) {
+    viewport.znear = range.znear;
+    viewport.zfar = range.zfar;
+    next_frame();
+    const auto& commands = frame.renderPasses.front().commands;
+    const auto command = std::ranges::find(commands, detail::CommandType::SetViewport, &detail::Command::type);
+    EXPECT_NE(command, commands.end());
+    if (command != commands.end()) {
+      EXPECT_EQ(command->data.setViewport.znear, range.fits ? range.znear : 0.f);
+      EXPECT_EQ(command->data.setViewport.zfar, range.fits ? range.zfar : 1.f);
+    }
+  }
+  viewport = before;
 }
 
 TEST_F(GfxRecordingTest, FullViewportsReachTheEdgeAtEveryScale) {

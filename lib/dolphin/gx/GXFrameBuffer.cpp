@@ -119,6 +119,7 @@ struct ShownFrameBuffer {
   u32 address = 0;
   u32 lines = 0;
 } sShown;
+bool sBlack = false;
 } // namespace
 
 namespace aurora::gx {
@@ -222,6 +223,7 @@ static gfx::TextureHandle stack_display_copies(std::span<const GXState::DisplayC
   auto& picture = g_gxState.splitDisplayCopy;
   if (!picture || picture->size.width != width || picture->size.height != height) {
     picture = gfx::new_render_texture(width, height, GX_TF_RGBA8, "Split Display Copy");
+    picture->onlyShown = true;
   }
   for (const auto& copy : copies) {
     if (inside(copy)) {
@@ -231,9 +233,10 @@ static gfx::TextureHandle stack_display_copies(std::span<const GXState::DisplayC
                                static_cast<int32_t>(bottom - top)});
     }
   }
-  gfx::note_split_picture();
   return picture;
 }
+
+bool take_black() noexcept { return std::exchange(sBlack, false); }
 
 gfx::TextureHandle take_display_copy() noexcept {
   const auto [address, lines] = std::exchange(sShown, {});
@@ -252,6 +255,12 @@ gfx::TextureHandle take_display_copy() noexcept {
   if (count < 2) {
     g_gxState.splitDisplayCopy = {};
   }
+  if (!picture && g_gxState.shownDisplayCopy) {
+    // a game that fell behind made two pictures before the last flip. the efb already has some of the next one.
+    gfx::note_split_picture();
+    return g_gxState.shownDisplayCopy;
+  }
+  g_gxState.shownDisplayCopy = picture;
   return picture;
 }
 
@@ -290,13 +299,17 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                          });
   const bool depth = is_depth_format(texCopyFmt);
-  note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth,
-                          clears_efb(src, clearColor, clearAlpha, clearDepth));
+  const bool cleared = clears_efb(src, clearColor, clearAlpha, clearDepth);
+  const std::array<u32, 3> kind{width, height, static_cast<u32>(texCopyFmt)};
+  note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth, cleared,
+                          cleared && frame_interpolation_active() ? xxh3_hash(kind) : 0);
 }
 } // namespace aurora::gx
 
 extern "C" {
 void AuroraShowDisplayCopies(u32 address, u32 lines) { sShown = {address, lines}; }
+
+void AuroraShowBlack() { sBlack = true; }
 
 #if defined(MKW_GX_COPY_TESTING)
 void AuroraResetCopyProbesForTesting() {

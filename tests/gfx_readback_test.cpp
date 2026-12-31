@@ -11,6 +11,7 @@
 #include "gfx/recording.hpp"
 #include "gfx/render_worker.hpp"
 #include "gfx/resources.hpp"
+#include "gfx/tex_copy_conv.hpp"
 #include "gfx/texture.hpp"
 #include "gx/fifo.hpp"
 #include "gx/frame_interpolation.hpp"
@@ -894,6 +895,65 @@ TEST_F(ReadbackGpuTest, ReplaysKeepThePreviousCopyUntilNativeSubmission) {
   }
   AuroraReadbackDestroyStream(stream);
   run_frame([&] { GXDestroyCopyTex(feedback); });
+}
+
+TEST_F(ReadbackGpuTest, EfbCopiesLeaveOutTheClearedPart) {
+  alignas(32) static u8 pixels[8 * 8];
+  constexpr gfx::ClipRect cleared{32, 16, 576, 440};
+  constexpr auto usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+  const auto color = create_target(ColorFormat, usage, EfbWidth, EfbHeight, "Test EFB backup");
+  const auto depth = create_target(DepthFormat, usage, EfbWidth, EfbHeight, "Test EFB depth backup");
+  const auto copy = [&](const auto& srcColor, const auto& srcDepth, const auto& dstColor, const auto& dstDepth) {
+    gfx::render_worker::synchronize();
+    const auto encoder = webgpu::g_device.CreateCommandEncoder();
+    gfx::tex_copy_conv::copy_outside(encoder, srcColor.texture, srcDepth.texture, dstColor.texture, dstDepth.texture,
+                                     cleared);
+    const auto commands = encoder.Finish();
+    webgpu::g_queue.Submit(1, &commands);
+  };
+  // the first two are in the cleared part, the others on each side of it
+  static constexpr std::array<std::array<u16, 2>, 6> points{
+      {{32, 16}, {607, 455}, {31, 100}, {608, 100}, {100, 15}, {100, 456}}};
+  const auto peek = [&](const std::function<void()>& draw) {
+    const auto stream = AuroraReadbackCreateStream();
+    run_frame([&] {
+      draw();
+      GXPixModeSync();
+      std::vector<AuroraReadbackPeekRequest> peeks;
+      for (uint32_t i = 0; i < points.size(); ++i) {
+        peeks.push_back({i * 2, AURORA_READBACK_PEEK_ARGB, points[i][0], points[i][1]});
+        peeks.push_back({i * 2 + 1, AURORA_READBACK_PEEK_Z, points[i][0], points[i][1]});
+      }
+      EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, peeks.data(), static_cast<u32>(peeks.size())));
+    });
+    std::array<uint32_t, points.size() * 2> values{};
+    EXPECT_TRUE(wait_published(stream));
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      values[i] = rgb_at(stream, i);
+    }
+    AuroraReadbackDestroyStream(stream);
+    return values;
+  };
+  const auto fill = [&](u8 value, float farZ) {
+    std::memset(pixels, value, sizeof(pixels));
+    return peek([&] {
+      setup_textured_quads(TevSource::Color);
+      GXSetViewport(0.f, 0.f, EfbWidth, EfbHeight, 0.f, farZ);
+      GXSetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+      GXInvalidateTexAll();
+      load_i8_texture(pixels, false);
+      draw_quad(0, 0, EfbWidth);
+    });
+  };
+  const auto before = fill(0x40, 1.f);
+  copy(webgpu::g_frameBuffer, webgpu::g_depthBuffer, color, depth);
+  const auto after = fill(0x80, 0.3f);
+  copy(color, depth, webgpu::g_frameBuffer, webgpu::g_depthBuffer);
+  const auto restored = peek([] {});
+  for (uint32_t i = 0; i < restored.size(); ++i) {
+    EXPECT_NE(before[i], after[i]);
+    EXPECT_EQ(restored[i], i < 4 ? after[i] : before[i]) << "point " << i / 2;
+  }
 }
 
 TEST_F(ReadbackGpuTest, StridedCopiesUpdateTilesAcrossFramesWithoutChangingSharedPixels) {

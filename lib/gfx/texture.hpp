@@ -42,6 +42,11 @@ struct TextureRef {
   // recording thread only, in frame packet order
   uint64_t replayReadFrame = UINT64_MAX;
   uint64_t replayWriteFrame = UINT64_MAX;
+  // the render pass whose copy is in here, as long as nothing has read it
+  uint32_t unreadCopyPass = UINT32_MAX;
+  bool needsReplayBackup = false;
+  // only to be shown, and every picture draws all of it
+  bool onlyShown = false;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

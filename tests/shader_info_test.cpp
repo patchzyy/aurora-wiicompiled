@@ -1,3 +1,4 @@
+#include "gx/depth_plane.hpp"
 #include "gx/shader_info.hpp"
 #include "gx/uber_pipeline_states.hpp"
 
@@ -41,6 +42,51 @@ TEST(ShaderInfoTest, ManyPlacesInOneTextureMakeABlur) {
   config.tevStages[3].texCoordId = GX_TEXCOORD3;
   config.tevStages[3].texMapId = GX_TEXMAP0;
   EXPECT_TRUE(build_shader_info(config).blurredTextures.none());
+}
+
+TEST(ShaderInfoTest, ABlockWithEverythingHasRoom) {
+  ShaderConfig config{};
+  for (auto& channel : config.colorChannels) {
+    channel.lightingEnabled = true;
+    channel.ambSrc = channel.matSrc = GX_SRC_REG;
+  }
+  ShaderInfo info{};
+  info.sampledTextures.set();
+  info.sampledKColors.set();
+  info.sampledColorChannels.set();
+  info.loadsTevReg.set();
+  info.usesPTTexMtx.set();
+  info.usedIndTexMtxs.set();
+  info.usesFog = info.usesZTexture = info.remapsDepth = info.lightingEnabled = true;
+  info.lineMode = 1;
+  const auto layout = build_uniform_layout(config, info);
+  EXPECT_LE(layout.size * sizeof(Vec4<float>), size_t{MaxUniformSize});
+  EXPECT_LE(layout.size, 256u); // offsets have a byte
+  EXPECT_EQ(MaxUniformSize % 256, 0u); // the largest alignment of a block
+}
+
+TEST(DepthPlaneTest, RoundingIsNoArea) {
+  const gfx::Viewport viewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
+  // in a line, apart from the last bits, and with depths that aren't
+  EXPECT_FALSE(triangle_depth_plane(
+      {Vec4<float>{0.1f, 0.3f, -0.2f, 1.f}, {0.2f, 0.6f, -0.9f, 1.f}, {0.3f, 0.9f, -0.4f, 1.f}}, viewport));
+  EXPECT_FALSE(triangle_depth_plane(
+      {Vec4<float>{-0.7f, -0.1f, -0.2f, 1.f}, {0.1f, 0.3f, -0.9f, 1.f}, {0.5f, 0.5f, -0.4f, 1.f}}, viewport));
+  // one ulp off the line, with the shortest edge opposite the first vertex
+  constexpr float end = 0.5f + 0x1p-10f;
+  const Vec4<float> a{0.f, 0.f, -0.5f, 1.f}, b{0.5f, 0.5f, -0.9f, 1.f}, c{end, end + 0x1p-24f, -0.4f, 1.f};
+  EXPECT_FALSE(triangle_depth_plane({a, b, c}, viewport));
+  EXPECT_FALSE(triangle_depth_plane({b, c, a}, viewport));
+  EXPECT_FALSE(triangle_depth_plane({c, a, b}, viewport));
+  // half a pixel, up close and far away
+  for (const float w : {1.f, 10000.f}) {
+    const auto plane = triangle_depth_plane({Vec4<float>{0.f, 0.f, -0.5f * w, w},
+                                             {w / 320.f, 0.f, -0.5f * w, w},
+                                             {0.f, w / 240.f, -0.5f * w, w}},
+                                            viewport);
+    ASSERT_TRUE(plane);
+    EXPECT_NEAR((*plane)[2], 0.5f, 1e-3f);
+  }
 }
 
 TEST(PipelineConfigTest, ReusedConfigMatchesAFreshOne) {
@@ -103,6 +149,62 @@ PipelineConfig pipeline_state(const UberPipelineConfig& state) {
   };
   config.shaderConfig.zTextureOp = (state.flags & UberZTexture) != 0 ? GX_ZT_REPLACE : GX_ZT_DISABLE;
   return config;
+}
+
+TEST(PipelineConfigTest, OnlyOddDepthNeedsTheShader) {
+  auto& state = g_gxState;
+  state = GXState{};
+  state.depthCompare = true;
+  state.depthFunc = GX_EQUAL;
+  const auto config = [] {
+    PipelineConfig config{};
+    populate_pipeline_config(config, GX_TRIANGLES, GX_VTXFMT0);
+    return config;
+  };
+  const auto plain = config();
+  EXPECT_FALSE(plain.shaderConfig.remapsDepth);
+  EXPECT_EQ(plain.shaderConfig.logicSource, 0u);
+
+  // rounding of a register is no odd range
+  state.renderViewport.znear = -1.f / 16777215.f;
+  state.renderViewport.zfar = 1.f + 1.f / 16777215.f;
+  EXPECT_FALSE(config().shaderConfig.remapsDepth);
+  for (const auto& [zNear, zFar] : {std::pair{1.f, 0.f}, std::pair{-0.5f, 1.f}, std::pair{0.f, 2.f}}) {
+    state.renderViewport.znear = zNear;
+    state.renderViewport.zfar = zFar;
+    EXPECT_TRUE(config().shaderConfig.remapsDepth) << zNear << " to " << zFar;
+  }
+  state.depthCompare = false;
+  EXPECT_FALSE(config().shaderConfig.remapsDepth); // nothing reads or writes the depth
+  state.depthCompare = true;
+  state.renderViewport.znear = 0.f;
+  state.renderViewport.zfar = 1.f;
+
+  // nothing to lie on yet
+  state.coplanar.enabled = true;
+  EXPECT_FALSE(config().shaderConfig.remapsDepth);
+  EXPECT_EQ(config().depthFunc, GX_EQUAL);
+  state.coplanar.known = true;
+  EXPECT_TRUE(config().shaderConfig.remapsDepth);
+  EXPECT_EQ(config().depthFunc, GX_LEQUAL);
+  state.coplanar = {};
+  const auto after = config();
+  EXPECT_EQ(std::memcmp(&plain, &after, sizeof(plain)), 0);
+  state = GXState{};
+}
+
+TEST(UberPipelineTest, LogicOpsThatDifferInTheShaderDontShareAPipeline) {
+  auto config = pipeline_state({.flags = UberColor | UberAlpha});
+  const auto copy = uber_pipeline_config(config);
+  config.blendMode = GX_BM_LOGIC;
+  config.blendOp = GX_LO_INVCOPY;
+  EXPECT_EQ(uber_pipeline_config(config).flags, copy.flags | UberInverse);
+  config.blendOp = GX_LO_SET;
+  EXPECT_EQ(uber_pipeline_config(config).flags, copy.flags | UberOnes);
+  config.blendOp = GX_LO_NAND;
+  EXPECT_EQ(uber_pipeline_config(config).flags, copy.flags | UberInverse | UberInvertsDestination);
+  config.colorUpdate = config.alphaUpdate = false;
+  EXPECT_EQ(uber_pipeline_config(config).flags, 0u);
 }
 
 TEST(UberPipelineTest, CommonStatesAreDistinctAndCanonical) {

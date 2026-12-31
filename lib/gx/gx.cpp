@@ -1,5 +1,6 @@
 #include "gx.hpp"
 
+#include "depth_plane.hpp"
 #include "pipeline.hpp"
 #include "scissor.hpp"
 #include "texture.hpp"
@@ -135,7 +136,7 @@ wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, GXBlendF
         .dstFactor = wgpu::BlendFactor::One,
     };
     break;
-  case GX_BM_LOGIC: // GX_LO_OR
+  case GX_BM_LOGIC: // the kinds of GX_LO_OR
     colorBlendComponent = {
         .operation = wgpu::BlendOperation::Max,
         .srcFactor = wgpu::BlendFactor::One,
@@ -213,21 +214,52 @@ BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, 
     }
     return {mode, src, dst};
   case GX_BM_LOGIC:
-    // WebGPU has no fixed-function integer logic op; approximate the rest with blending.
+    // WebGPU has no fixed-function integer logic op; blending does the same for bits that are all 0 or all 1.
     switch (op) {
     case GX_LO_CLEAR:
       return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_ZERO};
+    case GX_LO_AND:
+      return {GX_BM_BLEND, GX_BL_DSTCLR, GX_BL_ZERO};
+    case GX_LO_REVAND:
+    case GX_LO_NOR:
+    case GX_LO_INV:
+      return {GX_BM_BLEND, GX_BL_INVDSTCLR, GX_BL_ZERO};
+    case GX_LO_XOR:
+    case GX_LO_EQUIV:
+      return {GX_BM_BLEND, GX_BL_INVDSTCLR, GX_BL_INVSRCCLR};
     case GX_LO_INVAND:
       return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_INVSRCCLR};
     case GX_LO_NOOP:
       return {GX_BM_BLEND, GX_BL_ZERO, GX_BL_ONE};
     case GX_LO_OR:
+    case GX_LO_REVOR:
+    case GX_LO_INVOR:
+    case GX_LO_NAND:
       return {.mode = mode};
-    default:
+    default: // GX_LO_COPY, GX_LO_INVCOPY and GX_LO_SET
       return {};
     }
   default:
     return {.mode = mode};
+  }
+}
+
+LogicSource logic_source(GXBlendMode mode, GXLogicOp op) noexcept {
+  if (mode != GX_BM_LOGIC) {
+    return LogicSource::Color;
+  }
+  switch (op) {
+  case GX_LO_NOR:
+  case GX_LO_EQUIV:
+  case GX_LO_INVCOPY:
+  case GX_LO_INVOR:
+  case GX_LO_NAND:
+    return LogicSource::Inverse;
+  case GX_LO_INV:
+  case GX_LO_SET:
+    return LogicSource::Ones;
+  default:
+    return LogicSource::Color;
   }
 }
 
@@ -344,8 +376,15 @@ void set_render_viewport(const gfx::Viewport& viewport) noexcept {
       viewport.height != g_gxState.renderViewport.height) {
     g_gxState.dirty |= DirtyUniform;
   }
+  const bool fits = fits_viewport(viewport);
+  if (fits != fits_viewport(g_gxState.renderViewport)) {
+    g_gxState.dirty |= DirtyPipeline | DirtyUniform;
+  } else if (!fits && (viewport.znear != g_gxState.renderViewport.znear ||
+                       viewport.zfar != g_gxState.renderViewport.zfar)) {
+    g_gxState.dirty |= DirtyUniform;
+  }
   g_gxState.renderViewport = viewport;
-  gfx::set_viewport(viewport);
+  gfx::set_viewport(rasterized_viewport(viewport));
 }
 
 void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
@@ -449,6 +488,9 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.shaderConfig.fogType = g_gxState.fog.type;
   config.shaderConfig.set_z_texture(g_gxState);
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
+  config.shaderConfig.remapsDepth =
+      remaps_depth(g_gxState) && (g_gxState.depthCompare || g_gxState.fog.type != GX_FOG_NONE);
+  config.shaderConfig.logicSource = underlying(logic_source(g_gxState.blendMode, g_gxState.blendOp));
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     const auto attr = static_cast<GXAttr>(i);
@@ -582,7 +624,9 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config.depthFunc = g_gxState.depthFunc;
+  // a frozen depth is never exactly equal here, see depth_plane. this also passes where the plane is in front of what
+  // is there, which the hardware rejects.
+  config.depthFunc = frozen_depth(g_gxState) && g_gxState.depthFunc == GX_EQUAL ? GX_LEQUAL : g_gxState.depthFunc;
   config.cullMode = cullMode;
   config.blendMode = g_gxState.blendMode;
   config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);

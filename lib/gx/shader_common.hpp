@@ -2,6 +2,8 @@
 
 #include "gx.hpp"
 
+#include <fmt/format.h>
+
 #include <string>
 #include <string_view>
 
@@ -430,12 +432,30 @@ fn z_texture_depth(texel: vec4f, format: u32, bias: u32, base: u32) -> f32 {
 }
 )""";
 
-// what a fragment shader ends with. `returns` reads `prev`, plus `in.mv_nrm` and `zDepth` when those are asked for.
+// the reversed depth of a pixel for ShaderConfig::remapsDepth. `plane` is the vec4f that depth_plane made.
+inline std::string remapped_depth(std::string_view plane) {
+  return fmt::format("clamp(dot({}, vec4f(in.pos.xy, 1.0, in.pos.z)), 0.0, 1.0)", plane);
+}
+
+// turns the final `prev` into what the blend unit needs. empty for all normal draws.
+constexpr std::string_view logic_source_code(LogicSource source) noexcept {
+  switch (source) {
+  case LogicSource::Inverse:
+    return "\n    prev = 1.0 - clamp(prev, vec4f(0.0), vec4f(1.0));\n";
+  case LogicSource::Ones:
+    return "\n    prev = vec4f(1.0);\n";
+  default:
+    return {};
+  }
+}
+
+// what a fragment shader ends with. `returns` reads `prev`, plus `in.mv_nrm` when that is asked for. `depth` is what
+// it writes as depth, or empty.
 struct FragmentOutput {
   std::string declaration;
   std::string_view type;
   std::string returns;
 };
 FragmentOutput build_fragment_output(DstAlphaMode dstAlphaMode, uint32_t normalAttachment, bool writesNormal,
-                                     bool writesDepth) noexcept;
+                                     std::string_view depth) noexcept;
 } // namespace aurora::gx

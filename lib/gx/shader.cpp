@@ -785,8 +785,9 @@ enum class NbtSlice : u8 {
 auto attr_load_nbt_slice(const ShaderConfig& config, NbtSlice slice, std::string_view vidx) -> std::string {
   const auto& mapping = config.attrs[GX_VA_NRM];
 
-  if (mapping.attrType == GX_NONE || mapping.cnt != 9) {
-    Log.fatal("attr_load_nbt_slice: GX_TG_BINRM/TANGENT requires GX_NRM_NBT or GX_NRM_NBT3");
+  if (!has_binormals(config)) {
+    // the console keeps the ones of an earlier vertex. none at all only leaves out the bump.
+    return "vec3f(0.0)"s;
   }
 
   const auto sliceIdx = static_cast<u32>(slice);
@@ -934,7 +935,7 @@ bool is_new_shader(gfx::ShaderRef hash) {
 } // namespace
 
 FragmentOutput build_fragment_output(DstAlphaMode dstAlphaMode, uint32_t normalAttachment, bool writesNormal,
-                                     bool writesDepth) noexcept {
+                                     std::string_view depth) noexcept {
   std::string fragmentOutput;
   std::string_view fragmentOutputType = "@location(0) vec4f"sv;
   std::string fragmentReturn = "\n    return prev;"s;
@@ -968,8 +969,8 @@ FragmentOutput build_fragment_output(DstAlphaMode dstAlphaMode, uint32_t normalA
     fragmentReturn = "\n    return FragmentOutput(vec4f(prev.rgb, 1.0), prev);";
   }
 
-  if (writesDepth) {
-    const std::string depthValue = UseReversedZ ? "1.0 - zDepth" : "zDepth";
+  if (!depth.empty()) {
+    const std::string depthValue{depth};
     if (fragmentOutput.empty()) {
       fragmentOutput =
           "\nstruct FragmentOutput {\n    @location(0) color: vec4f,\n    @builtin(frag_depth) depth: f32,\n};\n";
@@ -1143,7 +1144,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       continue;
     }
 
-    const bool emboss = is_emboss_texgen(config.tcgs[i].type);
+    const bool emboss = is_emboss_texgen(config.tcgs[i].type) && has_binormals(config);
     needsBinrm = needsBinrm || config.tcgs[i].src == GX_TG_BINRM || emboss;
     needsTangent = needsTangent || config.tcgs[i].src == GX_TG_TANGENT || emboss;
   }
@@ -1270,6 +1271,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     }
   }
 
+  if (info.remapsDepth) {
+    uniBufAttrs += "\n    depth_plane: vec4f,";
+  }
+
   if (info.lightingEnabled) {
     uniBufAttrs += fmt::format(FMT_STRING(R"""(
     lights: array<Light, {}>,
@@ -1339,15 +1344,18 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     }
 
     if (is_emboss_texgen(tcg.type)) {
-      // Emboss bump: offset the source texcoord by the light projected onto tangent/binormal
-      const u32 lightIdx = tcg.type - GX_TG_BUMP0;
-      vtxXfrAttrs += fmt::format(
-          "\n    let bump_ldir{0} = normalize(ubuf.lights[{1}].pos - mv_pos);"
-          "\n    let bump_tan{0} = vec4f(in_tangent, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
-          "\n    let bump_bin{0} = vec4f(in_binrm, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
-          "\n    out.tex{0}_uv = tc{2}_proj.xy + vec2f(dot(bump_ldir{0}, bump_tan{0}), dot(bump_ldir{0}, "
-          "bump_bin{0}));",
-          i, lightIdx, tcg.embossSrc);
+      const auto base = tcg.embossSrc < i ? fmt::format("tc{}_proj.xy", tcg.embossSrc) : "vec2f(0.0)"s;
+      vtxXfrAttrs += fmt::format("\n    var tc{}_proj = {};", i, base);
+      if (has_binormals(config)) {
+        const u32 lightIdx = tcg.type - GX_TG_BUMP0;
+        vtxXfrAttrs += fmt::format(
+            "\n    let bump_ldir{0} = normalize(ubuf.lights[{1}].pos - mv_pos);"
+            "\n    let bump_tan{0} = vec4f(in_tangent, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+            "\n    let bump_bin{0} = vec4f(in_binrm, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+            "\n    tc{0}_proj += vec2f(dot(bump_ldir{0}, bump_tan{0}), dot(bump_ldir{0}, bump_bin{0}));",
+            i, lightIdx);
+      }
+      vtxXfrAttrs += fmt::format("\n    out.tex{0}_uv = tc{0}_proj;", i);
       fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
       continue;
     }
@@ -1687,6 +1695,16 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     fogDepth = "(1.0 - in.pos.z)";
   }
 
+  std::string_view writtenDepth;
+  if (info.remapsDepth) {
+    fragmentFn += fmt::format("\n    let pixelDepth = {};", remapped_depth("ubuf.depth_plane"));
+    fogDepth = "(1.0 - pixelDepth)";
+    writtenDepth = "pixelDepth"sv;
+  }
+  if (config.writes_z_texture()) {
+    writtenDepth = UseReversedZ ? "1.0 - zDepth"sv : "zDepth"sv;
+  }
+
   if (info.usesZTexture) {
     fragmentFn += fmt::format("\n    let zDepth = z_texture_depth(sampled{}, {}u, ubuf.z_texture.x, {});",
                               config.tevStageCount - 1, u32{config.zTextureFormat},
@@ -1824,6 +1842,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     fragmentFn += "\n    prev = vec4f(in.mv_nrm, prev.a);";
   }
 
+  fragmentFn += logic_source_code(static_cast<LogicSource>(config.logicSource));
+
   if (config.forceAlphaOne) {
     fragmentFn += "\n    prev.a = 1.0;";
   }
@@ -1833,8 +1853,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     fragmentFn += "\n    prev.a = 1.0;";
   }
 
-  const auto output = build_fragment_output(dstAlphaMode, normalAttachment, useNormalTarget,
-                                            config.writes_z_texture());
+  const auto output = build_fragment_output(dstAlphaMode, normalAttachment, useNormalTarget, writtenDepth);
   auto shaderSource =
       fmt::format(R"""(
 {12}

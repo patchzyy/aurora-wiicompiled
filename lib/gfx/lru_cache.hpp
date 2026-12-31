@@ -98,6 +98,19 @@ public:
     return insert(std::move(key), std::move(value), bytes, true)->value;
   }
 
+  // Removes the most recently used entry that matches, without calling onEvict.
+  template <typename Predicate>
+  std::optional<Value> take_if(Predicate predicate) {
+    for (auto entry = m_lru.begin(); entry != m_lru.end(); ++entry) {
+      if (predicate(entry->key)) {
+        std::optional<Value> value{std::move(entry->value)};
+        remove(entry);
+        return value;
+      }
+    }
+    return std::nullopt;
+  }
+
   template <typename Predicate>
   void erase_if(Predicate predicate) {
     for (auto it = m_lru.begin(); it != m_lru.end();) {
@@ -167,6 +180,10 @@ private:
     if (m_onEvict) {
       m_onEvict(entry->value);
     }
+    remove(entry);
+  }
+
+  void remove(Iterator entry) {
     m_bytes -= entry->bytes;
     if (entry->pinned) {
       m_pinnedBytes -= entry->bytes;

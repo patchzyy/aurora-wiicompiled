@@ -99,22 +99,15 @@ u32 pack_channel(const ShaderConfig& config, u32 channel) noexcept {
       .put(attr == GX_VA_NULL ? 0 : attr, 5); // white without one
 }
 
-void check_nbt(const ShaderConfig& config) noexcept {
-  const auto& mapping = config.attrs[GX_VA_NRM];
-  if (mapping.attrType == GX_NONE || mapping.cnt != 9) {
-    UNLIKELY FATAL("GX_TG_BINRM/TANGENT requires GX_NRM_NBT or GX_NRM_NBT3");
-  }
-}
-
 u32 pack_texgen(const ShaderConfig& config, const ShaderInfo& info, u32 idx) noexcept {
   const auto& tcg = config.tcgs[idx];
   if (is_emboss_texgen(tcg.type)) {
-    check_nbt(config);
     return FieldWriter{}
         .put(underlying(TexgenType::Emboss), 2)
         .put(0, 3)
         .put(tcg.type - GX_TG_BUMP0, 5)
-        .put(0, 6)
+        .put(has_binormals(config) ? 0 : 3, 2)
+        .put(0, 4)
         .put(tcg.embossSrc, 5);
   }
 
@@ -157,8 +150,8 @@ u32 pack_texgen(const ShaderConfig& config, const ShaderInfo& info, u32 idx) noe
     source = TexgenSource::Vector;
     input = GX_VA_NRM;
     slice = src - GX_TG_NRM;
-    if (slice != 0) {
-      check_nbt(config);
+    if (slice != 0 && !has_binormals(config)) {
+      slice = 3;
     }
   } else if (src == GX_TG_COLOR0 || src == GX_TG_COLOR1) {
     source = TexgenSource::Color;
@@ -441,7 +434,8 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
                               .put(layout.tevRegs[1], 8)
                               .put(layout.tevRegs[2], 8)
                               .put(layout.tevRegs[3], 8);
-  out[CfgPixelOffsets] = FieldWriter{}.put(layout.fog, 8).put(layout.zTexture, 8).put(layout.line, 8);
+  out[CfgPixelOffsets] =
+      FieldWriter{}.put(layout.fog, 8).put(layout.zTexture, 8).put(layout.line, 8).put(layout.depthPlane, 8);
 
   for (u32 i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     out[CfgAttrs + i] = pack_attr(static_cast<GXAttr>(i), config.attrs[i]);
@@ -504,7 +498,7 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
 namespace {
 constexpr std::string_view UberCommonSource = R"""(
 @group(1) @binding(0)
-var<uniform> ubuf: array<vec4u, 240>;
+var<uniform> ubuf: array<vec4u, uniform_block_vec4s>;
 
 fn cfg(word: u32) -> u32 {
   return abuf[imm.uber_config + word];
@@ -561,7 +555,7 @@ fn attr_component_size(desc: u32) -> u32 {
   return 1u << (field(desc, 2u, 3u) >> 1u);
 }
 
-// `slice` picks the normal, binormal or tangent
+// `slice` picks the normal, binormal or tangent, 3 is one the vertices do not have
 fn attr_address(attr: u32, desc: u32, vidx: u32, vtx_stride: u32, slice: u32) -> u32 {
   let attr_type = field(desc, 0u, 2u);
   let direct = imm.vtx_start + vidx * vtx_stride + field(desc, 14u, 8u);
@@ -609,6 +603,9 @@ fn attr_components(p: ptr<storage, array<u32>>, byte_off: u32, desc: u32) -> vec
 fn attr_vec3(attr: u32, vidx: u32, vtx_stride: u32, slice: u32) -> vec3f {
   let desc = cfg(cfg_attrs + attr);
   let attr_type = field(desc, 0u, 2u);
+  if (slice == 3u) {
+    return vec3f(0.0);
+  }
   if (attr_type == 0u) {
     // default normal, or an unset texcoord
     return vec3f(select(0.0, 1.0, attr == attr_nrm), 0.0, 0.0);
@@ -749,7 +746,7 @@ fn channel_color(idx: u32, desc: u32, vidx: u32, vtx_stride: u32, mv_pos: vec3f,
 }
 
 // texgen words: type 2, source 3, input 5, nbt slice 2, ab11 1, normalize 1, matrix kind 2, matrix 5, post matrix 5.
-// emboss ones keep their light in input and their source texcoord in matrix.
+// emboss ones keep their light in input and their source texcoord in matrix. their slice is 3 without binormals.
 fn texgen_source(gen: u32, vidx: u32, vtx_stride: u32, in_pos: vec3f, cc0: vec4f, cc1: vec4f) -> vec4f {
   let input = field(gen, 5u, 5u);
   var coord = vec4f(0.0, 0.0, 1.0, 1.0);
@@ -845,13 +842,15 @@ fn vs_main(
     var coord: vec3f;
     if (gen_type == 3u) {
       // Emboss bump: offset the source texcoord by the light projected onto tangent/binormal
-      let lights = field(cfg(cfg_shared_offsets), 0u, 8u);
-      let light_dir = normalize(uniform_vec4(lights + field(gen, 5u, 5u) * 5u).xyz - mv_pos);
-      let nrm_mtx = uniform_mat3x4(nrm_mtxs + in_pnmtxidx * 3u);
-      let tangent = vec4f(attr_vec3(attr_nrm, in_vidx, vtx_stride, 2u), 0.0) * nrm_mtx;
-      let binormal = vec4f(attr_vec3(attr_nrm, in_vidx, vtx_stride, 1u), 0.0) * nrm_mtx;
-      let bump = vec2f(dot(light_dir, tangent), dot(light_dir, binormal));
-      coord = vec3f(interstage_texcoord(out, gen_mtx).xy + bump, 1.0);
+      coord = vec3f(interstage_texcoord(out, gen_mtx).xy, 1.0);
+      if (field(gen, 10u, 2u) == 0u) {
+        let lights = field(cfg(cfg_shared_offsets), 0u, 8u);
+        let light_dir = normalize(uniform_vec4(lights + field(gen, 5u, 5u) * 5u).xyz - mv_pos);
+        let nrm_mtx = uniform_mat3x4(nrm_mtxs + in_pnmtxidx * 3u);
+        let tangent = vec4f(attr_vec3(attr_nrm, in_vidx, vtx_stride, 2u), 0.0) * nrm_mtx;
+        let binormal = vec4f(attr_vec3(attr_nrm, in_vidx, vtx_stride, 1u), 0.0) * nrm_mtx;
+        coord += vec3f(dot(light_dir, tangent), dot(light_dir, binormal), 0.0);
+      }
     } else {
       let source = texgen_source(gen, in_vidx, vtx_stride, in_pos, out.cc0, out.cc1);
       let mtx_kind = field(gen, 14u, 2u);
@@ -1262,9 +1261,6 @@ constexpr std::string_view UberFragmentEnd = R"""(
       discard;
     }
   }
-  if (flag(flags, 15u)) {
-    prev.a = 1.0;
-  }
 )""";
 } // namespace
 
@@ -1274,7 +1270,8 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   const auto dstAlphaMode = key.dualSource        ? DstAlphaMode::DualSource
                             : key.dstAlphaReplace ? DstAlphaMode::Replace
                                                   : DstAlphaMode::None;
-  const auto output = build_fragment_output(dstAlphaMode, key.normalAttachment, writesNormal, key.zTexture);
+  const auto output =
+      build_fragment_output(dstAlphaMode, key.normalAttachment, writesNormal, key.writesDepth ? "depth" : "");
 
   std::string source;
   if (key.dualSource) {
@@ -1285,6 +1282,7 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
     source += fmt::format("const {} = {}u;\n", name, value);
   };
   source += "\n";
+  constant("uniform_block_vec4s", MaxUniformSize / sizeof(Vec4<float>));
   constant("cfg_vertex", CfgVertex);
   constant("cfg_vertex_offsets", CfgVertexOffsets);
   constant("cfg_fragment", CfgFragment);
@@ -1344,21 +1342,40 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   source += output.declaration;
   source += fmt::format("\n@fragment\nfn fs_main(in: VertexOutput) -> {} {{", output.type);
   source += UberFragmentMain;
-  source += fmt::format("  var fog_depth = {};\n", UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z");
-  if (!key.zTexture) source += "  if (flag(flags, 25u)) {\n";
+  if (key.writesDepth) {
+    source += fmt::format(
+        "  var depth = in.pos.z;\n"
+        "  let plane_offset = field(pixel_offsets, 24u, 8u);\n"
+        "  if (plane_offset != 0u) {{\n"
+        "    depth = {};\n"
+        "  }}\n"
+        "  var fog_depth = {};\n"
+        "  if (field(pixel_offsets, 8u, 8u) != 0u) {{\n",
+        remapped_depth("uniform_vec4(plane_offset)"), UseReversedZ ? "(1.0 - depth)" : "depth");
+  } else {
+    source += fmt::format("  var fog_depth = {};\n", UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z");
+    source += "  if (flag(flags, 25u)) {\n";
+  }
   source +=
       "  let z_base = select(0u, u32(clamp(fog_depth, 0.0, 1.0) * 16777215.0), flag(flags, 21u));\n"
       "  let z_bias = ubuf[field(pixel_offsets, 8u, 8u)].x;\n"
       "  let zDepth = z_texture_depth(texel, field(flags, 22u, 2u), z_bias, z_base);\n"
       "  fog_depth = zDepth;\n";
-  if (!key.zTexture) source += "  }\n";
+  if (key.writesDepth) {
+    source += fmt::format("  if (!flag(flags, 25u)) {{\n    depth = {};\n  }}\n",
+                          UseReversedZ ? "1.0 - zDepth" : "zDepth");
+  }
+  source += "  }\n";
   source += UberFragmentEnd;
   if constexpr (EnableNormalVisualization) {
     source += "  prev = vec4f(in.mv_nrm, prev.a);\n";
   }
+  source += logic_source_code(key.logicSource);
   if (key.dstAlphaReplace) {
     // GX destination alpha is set via the blend constant
     source += "  prev.a = 1.0;\n";
+  } else {
+    source += "  if (flag(flags, 15u)) { prev.a = 1.0; }\n";
   }
   source += output.returns;
   source += "\n}\n";
@@ -1378,8 +1395,11 @@ void clear_uber_shader_cache() noexcept { uberModules.clear(); }
 
 wgpu::ShaderModule build_uber_shader(const UberShaderKey& key) noexcept {
   ZoneScoped;
-  const auto name = fmt::format("GX Ubershader dual {} replace {} z {} normal {}", key.dualSource, key.dstAlphaReplace,
-                                key.zTexture, key.normalAttachment);
+  auto name = fmt::format("GX Ubershader dual {} replace {} z {} normal {}", key.dualSource, key.dstAlphaReplace,
+                          key.writesDepth, key.normalAttachment);
+  if (key.logicSource != LogicSource::Color) {
+    name += fmt::format(" logic {}", underlying(key.logicSource));
+  }
   const auto shared = uberModules.get_or_create(name, [&] {
     const auto source = build_uber_shader_source(key);
     wgpu::ShaderSourceWGSL wgslDescriptor{};
