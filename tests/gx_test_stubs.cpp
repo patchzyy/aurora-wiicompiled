@@ -374,6 +374,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
 }
 void end_offscreen() { testing::endOffscreenCount.fetch_add(1, std::memory_order_release); }
 bool is_offscreen() noexcept { return false; }
+bool has_render_pass() noexcept { return true; }
 } // namespace aurora::gfx
 
 namespace aurora::gfx::presentation {

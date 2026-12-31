@@ -7,6 +7,7 @@
 #include "gfx/recording.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
+#include "gx/fifo.hpp"
 #include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
@@ -616,6 +617,49 @@ TEST_F(GfxRecordingTest, LargeScissorsOnlyKeepPixelsInsideTheViewport) {
     next_frame();
     EXPECT_EQ(frame.renderPasses.front().clearDepth, origin == 64);
   }
+}
+
+TEST_F(GfxRecordingTest, DrawDoneBetweenFramesKeepsStateAndCallbacks) {
+  finish();
+  detail::end_recording();
+  auto previous = std::exchange(gx::g_gxState, gx::GXState{});
+  gx::fifo::init();
+  GXInit(nullptr, 0);
+  gx::fifo::clear_buffer();
+
+  static std::vector<u16> events;
+  events.clear();
+  const auto sync = GXSetDrawSyncCallback([](u16 token) { events.push_back(token); });
+  const auto done = GXSetDrawDoneCallback([] { events.push_back(0); });
+  GXSetViewport(0, 0, 320, 240, 0, 1);
+  GXSetScissorBoxOffset(0, 0);
+  GXSetScissor(0, 0, 320, 240);
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XY, GX_F32, 0);
+  GXBegin(GX_POINTS, GX_VTXFMT0, 1);
+  GXPosition2f32(1.f, 2.f);
+  GXEnd();
+  GXCopyDisp(nullptr, GX_FALSE);
+  GXSetDrawSync(42);
+  GXDrawDone();
+
+  EXPECT_EQ(events, (std::vector<u16>{42, 0}));
+  EXPECT_EQ(gx::g_gxState.logicalViewport.width, 320.f);
+  EXPECT_EQ(gx::g_gxState.logicalScissor.height, 240);
+  EXPECT_EQ(gx::fifo::get_buffer_size(), 0u);
+
+  frame = {};
+  begin_frame();
+  gx::fifo::begin_frame();
+  GXDrawDone();
+  gx::fifo::end_frame();
+  EXPECT_EQ(events, (std::vector<u16>{42, 0, 0}));
+  EXPECT_EQ(frame.renderPasses.front().commands.front().data.setViewport.width, gx::mapped_render_viewport().width);
+  GXSetDrawSyncCallback(sync);
+  GXSetDrawDoneCallback(done);
+  gx::fifo::shutdown();
+  gx::g_gxState = std::move(previous);
 }
 
 TEST_F(GfxRecordingTest, FramesStartWithADepthRangeThatWebGPUTakes) {

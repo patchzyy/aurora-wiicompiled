@@ -1200,10 +1200,14 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const u16 usableCount = usable_vertex_count(prim, vtxCount);
   const bool culledAll =
       g_gxState.cullMode == GX_CULL_ALL && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
-  if (usableCount == 0 || culledAll) {
-    const auto data = reader.take(totalVtxBytes);
+  // a draw barrier still drains registers and signals callbacks while the window has no surface.
+  if (usableCount == 0 || culledAll || !gfx::has_render_pass()) {
+    const auto data = reader.take(totalVtxBytes).first(usableCount * vtxSize);
+    if (usableCount != 0 && !culledAll && g_gxState.boundingBox.active) {
+      measure_draw(prim, fmt, data, vtxSize);
+    }
     if (usableCount != 0 && g_gxState.coplanar.tracked) {
-      measure_depth_plane(prim, fmt, data.first(usableCount * vtxSize), vtxSize);
+      measure_depth_plane(prim, fmt, data, vtxSize);
     }
     return;
   }
@@ -1351,6 +1355,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 
 // A write of the CPU to one pixel, which skips the whole pixel pipeline.
 static void poke_efb(s32 x, s32 y, u32 value, bool depth) noexcept {
+  if (!gfx::has_render_pass()) return;
   const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
   auto rect = map_logical_scissor({x, y, 1, 1});
   rect.width = std::min(rect.width, static_cast<s32>(targetWidth) - rect.x);
@@ -1573,9 +1578,9 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();
     const u32 height = reader.read<u32>();
-    gfx::begin_offscreen(width, height);
+    if (gfx::has_render_pass()) gfx::begin_offscreen(width, height);
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
-    gfx::end_offscreen();
+    if (gfx::has_render_pass()) gfx::end_offscreen();
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
     evict_texture_object(reader.read<u32>());
   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {
@@ -1617,17 +1622,19 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
-    if (!prepare_draw_staging(totalVtxBytes, idxBytes)) {
+    const bool render = gfx::has_render_pass();
+    if (render && !prepare_draw_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);
       return reader;
     }
-    // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const auto vertexData = reader.take(totalVtxBytes);
     if (indexCount && g_gxState.boundingBox.active) measure_draw(prim, fmt, vertexData, vtxSize, indexData);
     if (indexCount && g_gxState.coplanar.tracked) measure_depth_plane(prim, fmt, vertexData, vtxSize, indexData);
+    if (!render) return reader;
+    // Index data is always host-endian; push it to the GPU buffer as-is
+    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount, indexData.data());

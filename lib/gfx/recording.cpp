@@ -23,7 +23,6 @@
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
-#include "../window.hpp"
 
 #include <algorithm>
 #include <array>
@@ -966,9 +965,13 @@ void end_color_pass() {
   g_recorder.currentRenderPass = UINT32_MAX;
 }
 
+bool has_render_pass() noexcept {
+  return g_recorder.active() && g_recorder.currentRenderPass < current_render_passes().size();
+}
+
 template <>
 gx::DrawData* get_last_draw_command() {
-  if (g_recorder.currentRenderPass >= current_render_passes().size()) {
+  if (!has_render_pass()) {
     return nullptr;
   }
   auto& last = current_render_passes()[g_recorder.currentRenderPass].commands.back();
@@ -979,17 +982,17 @@ gx::DrawData* get_last_draw_command() {
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
-  if (g_recorder.currentRenderPass < current_render_passes().size()) {
+  if (has_render_pass()) {
     const auto& size =
         current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;
     return {size.width, size.height};
   }
-  const auto windowSize = window::get_window_size();
-  return {windowSize.fb_width, windowSize.fb_height};
+  // a fifo drain can update the viewport between frames, without a window or a render pass.
+  return {webgpu::g_frameBuffer.size.width, webgpu::g_frameBuffer.size.height};
 }
 
 void set_viewport(const Viewport& cmd) noexcept {
-  if (cmd != g_recorder.cachedViewport) {
+  if (has_render_pass() && cmd != g_recorder.cachedViewport) {
     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
     g_recorder.cachedViewport = cmd;
     g_recorder.efbViewDrawn = false;
@@ -997,7 +1000,7 @@ void set_viewport(const Viewport& cmd) noexcept {
 }
 
 void set_scissor(const ClipRect& cmd) noexcept {
-  if (cmd != g_recorder.cachedScissor) {
+  if (has_render_pass() && cmd != g_recorder.cachedScissor) {
     push_command(CommandType::SetScissor, Command::Data{.setScissor = cmd});
     g_recorder.cachedScissor = cmd;
     g_recorder.efbViewDrawn = false;
@@ -1603,6 +1606,7 @@ uint32_t align_uniform(uint32_t value) {
 
 void insert_debug_marker(std::string label) {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
+  if (!has_render_pass()) return;
   auto& markers = current_frame_packet().debugMarkers;
   const auto idx = markers.size();
   markers.emplace_back(std::move(label));

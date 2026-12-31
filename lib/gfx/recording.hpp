@@ -95,6 +95,7 @@ void end_color_pass();
 void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size);
 void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();
+bool has_render_pass() noexcept;
 bool has_normal_attachment() noexcept;
 RenderTargetLayout get_render_target_layout() noexcept;
 namespace tex_palette_conv {

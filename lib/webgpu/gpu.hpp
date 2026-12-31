@@ -79,6 +79,9 @@ const TextureWithSampler& present_source() noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 void set_resampler(AuroraSampler sampler) noexcept;
 AuroraSampler get_resampler() noexcept;
+namespace testing {
+bool has_area_pipeline() noexcept;
+} // namespace testing
 Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_height, uint32_t content_width,
                                     uint32_t content_height) noexcept;
 Viewport calculate_present_viewport_for_aspect(uint32_t surface_width, uint32_t surface_height,

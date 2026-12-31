@@ -1,5 +1,6 @@
 #include "regs.hpp"
 
+#include "../gfx/recording.hpp"
 #include "gx_fmt.hpp"
 #include "texture.hpp"
 
@@ -311,6 +312,7 @@ void bp_bounding_box(u8 reg, u32 value) noexcept {
 
 // EFB copy trigger (0x52)
 void bp_efb_copy(u8, u32 value) noexcept {
+  if (!gfx::has_render_pass()) return;
   const bool clear = reg_get(value, 1, 11) != 0;
   if (reg_get(value, 1, 14) != 0) {
     copy_disp(clear, value);

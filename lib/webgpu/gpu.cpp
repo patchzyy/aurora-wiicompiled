@@ -53,7 +53,7 @@ wgpu::RenderPipeline g_CopyPipeline;
 wgpu::RenderPipeline g_CopyDimmedPipeline;
 wgpu::RenderPipeline g_CopyPremultipliedAlphaPipeline;
 wgpu::BindGroup g_CopyBindGroup;
-static AuroraSampler g_Resampler = SAMPLER_BILINEAR;
+static std::atomic<AuroraSampler> g_Resampler{SAMPLER_BILINEAR};
 static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
 static wgpu::RenderPipeline g_ResamplePipeline;
 static wgpu::Buffer g_ResampleUniformBuffer;
@@ -696,21 +696,16 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   return g_device.CreateBindGroup(&bindGroupDescriptor);
 }
 
-const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
-                                                  const TextureWithSampler& source) {
-  const uint32_t width = viewport_extent(viewport.width);
-  const uint32_t height = viewport_extent(viewport.height);
-  if (!g_resampledFrameBuffer.view || g_resampledFrameBuffer.size.width != width ||
-      g_resampledFrameBuffer.size.height != height || g_resampledFrameBuffer.format != source.format) {
-    g_resampledFrameBuffer = create_render_texture(width, height, false);
+static wgpu::BindGroup create_area_bind_group(const TextureWithSampler& source, uint32_t width, uint32_t height) {
+  if (!g_ResamplePipeline) {
+    create_resample_pipeline();
   }
 
   const ResampleUniformBlock uniform{
-      .samplerMode = sampler_mode(g_Resampler),
+      .samplerMode = sampler_mode(SAMPLER_AREA),
       .frameWidth = static_cast<float>(width),
       .frameHeight = static_cast<float>(height),
   };
-  AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
   g_queue.WriteBuffer(g_ResampleUniformBuffer, 0, &uniform, sizeof(uniform));
 
   const std::array bindGroupEntries{
@@ -733,7 +728,26 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  return g_device.CreateBindGroup(&bindGroupDescriptor);
+}
+
+namespace testing {
+bool has_area_pipeline() noexcept { return static_cast<bool>(g_ResamplePipeline); }
+} // namespace testing
+
+const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
+                                                  const TextureWithSampler& source) {
+  AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resampling must run on the render worker");
+  const uint32_t width = viewport_extent(viewport.width);
+  const uint32_t height = viewport_extent(viewport.height);
+  if (!g_resampledFrameBuffer.view || g_resampledFrameBuffer.size.width != width ||
+      g_resampledFrameBuffer.size.height != height || g_resampledFrameBuffer.format != source.format) {
+    g_resampledFrameBuffer = create_render_texture(width, height, false);
+  }
+
+  // the opaque copy already samples bilinearly. some intel drivers crash compiling the area shader.
+  const bool area = get_resampler() == SAMPLER_AREA;
+  const auto bindGroup = area ? create_area_bind_group(source, width, height) : create_copy_bind_group(source);
 
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
@@ -749,7 +763,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .timestampWrites = gpu_prof::pass_writes("Present resample"),
   };
   const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
-  pass.SetPipeline(g_ResamplePipeline);
+  pass.SetPipeline(area ? g_ResamplePipeline : g_CopyPipeline);
   pass.SetBindGroup(0, bindGroup, 0, nullptr);
   pass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
   pass.Draw(3);
@@ -1174,7 +1188,6 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
       .textureAnisotropy = g_config.maxTextureAnisotropy,
   };
   create_copy_pipeline();
-  create_resample_pipeline();
   gpu_prof::initialize();
   resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
   // Creating the swapchain is where a driver most often gives up (DXGI_ERROR_DEVICE_REMOVED on hybrid
