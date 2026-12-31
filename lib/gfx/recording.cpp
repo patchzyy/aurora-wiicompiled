@@ -18,6 +18,7 @@
 #include "../gx/frame_interpolation.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
+#include "../gx/texture.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -186,6 +187,13 @@ struct OffscreenCacheEntry {
   }
 };
 LruCache<OffscreenCacheKey, OffscreenCacheEntry> g_offscreenCache{RenderTextureCacheLimits};
+
+// games switch between several full screen copies every frame, and those grow with the resolution.
+uint64_t render_texture_cache_budget() {
+  const auto& target = webgpu::g_frameBuffer;
+  return std::max(RenderTextureCacheLimits.bytes,
+                  uint64_t{8} * calc_texture_size(target.format, target.size.width, target.size.height, 1));
+}
 
 // Pooled destinations for the public resolve_pass API. Entries are recycled
 // per frame slot: a slot is only re-acquired after the render worker has
@@ -632,6 +640,9 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.mergedDrawCallCount = 0;
   g_recorder.hasDepthSnapshotPass = false;
   g_recorder.suspendedEfbPass.reset();
+  const uint64_t cacheBudget = render_texture_cache_budget();
+  g_offscreenCache.set_budget(cacheBudget);
+  gx::texture::set_copy_cache_budget(cacheBudget);
 
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];

@@ -503,7 +503,7 @@ TEST_F(GxTextureCacheTest, CopyCacheKeysIncludeBothDimensionsFormatAndDestinatio
 }
 
 TEST_F(GxTextureCacheTest, CopyCacheBudgetUsesLruOrderWithinOneFrame) {
-  texture::set_copy_cache_budget_for_testing(80);
+  texture::set_copy_cache_budget(80);
   uint8_t destination{};
   const std::weak_ptr<gfx::TextureRef> a = copy_texture(&destination, 4).handle; // 16 bytes
   const std::weak_ptr<gfx::TextureRef> b = copy_texture(&destination, 8).handle; // 32 bytes
@@ -522,7 +522,7 @@ TEST_F(GxTextureCacheTest, CopyCacheBudgetUsesLruOrderWithinOneFrame) {
 }
 
 TEST_F(GxTextureCacheTest, CopyCacheBudgetIsSharedAcrossDestinations) {
-  texture::set_copy_cache_budget_for_testing(64);
+  texture::set_copy_cache_budget(64);
   std::array<uint8_t, 2> destinations{};
   const std::weak_ptr<gfx::TextureRef> a = copy_texture(&destinations[0], 16).handle;
   copy_texture(&destinations[0], 8);
@@ -536,7 +536,7 @@ TEST_F(GxTextureCacheTest, CopyCacheBudgetIsSharedAcrossDestinations) {
 }
 
 TEST_F(GxTextureCacheTest, CopyCacheHitAlsoTrimsNewlySupersededLargeCopy) {
-  texture::set_copy_cache_budget_for_testing(32);
+  texture::set_copy_cache_budget(32);
   uint8_t destination{};
   const auto small = copy_texture(&destination, 4);
   const std::weak_ptr<gfx::TextureRef> large = copy_texture(&destination, 64).handle;
@@ -573,7 +573,7 @@ TEST_F(GxTextureCacheTest, CopyCacheSweepExpiresVariantsButPreservesCurrentConte
 }
 
 TEST_F(GxTextureCacheTest, CopyCacheCanDisableReuseWithoutDiscardingCurrentCopies) {
-  texture::set_copy_cache_budget_for_testing(0);
+  texture::set_copy_cache_budget(0);
   uint8_t destination{};
   const std::weak_ptr<gfx::TextureRef> large = copy_texture(&destination, 4096, 4096).handle;
   EXPECT_FALSE(large.expired());
@@ -606,7 +606,7 @@ TEST_F(GxTextureCacheTest, CopyCacheEvictionRetainsOutstandingOwners) {
   auto recordedCopy = copy_texture(&destination, 8);
   const std::weak_ptr<gfx::TextureRef> old = recordedCopy.handle;
   copy_texture(&destination, 4);
-  texture::set_copy_cache_budget_for_testing(0);
+  texture::set_copy_cache_budget(0);
   EXPECT_EQ(texture_stats().copyCacheBytes, 0);
   EXPECT_FALSE(old.expired());
   // Render passes retain TextureHandles in the same way until their work is retired.
@@ -626,7 +626,7 @@ TEST_F(GxTextureCacheTest, CopyCacheEvictionRetiresDependentPaletteConversions) 
   const std::weak_ptr<gfx::TextureRef> converted = g_gxState.textures[0].ref;
   g_gxState.textures[0].reset();
 
-  texture::set_copy_cache_budget_for_testing(0);
+  texture::set_copy_cache_budget(0);
   EXPECT_FALSE(converted.expired()); // Its source is still the current copy.
   copy_texture(&destination, 16, 8, GX_TF_I8);
   EXPECT_TRUE(converted.expired());

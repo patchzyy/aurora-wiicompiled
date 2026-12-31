@@ -456,6 +456,10 @@ TEST_F(ReadbackGpuTest, CpuCopiesFinishInOrderAndResumeRendering) {
     EXPECT_EQ(pixels[32], 255);
     pixels[1] = 123;
     GXDestroyCopyTex(pixels);
+    // a missing copy must not wait for a result that never comes
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(AuroraReadbackCopyToRam(pixels, pixels, sizeof(pixels)));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds{200});
   });
   EXPECT_EQ(pixels[1], 123);
 }

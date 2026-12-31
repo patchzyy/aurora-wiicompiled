@@ -1014,7 +1014,8 @@ GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
   GXBool copied = GX_FALSE;
   gx::fifo::drain();
   const auto capture = gfx::readback_capture();
-  if (capture.active && !capture.offscreen && AuroraReadbackCaptureCopies(stream, &source, 1)) {
+  if (capture.active && !capture.offscreen && gx::g_gxState.copyTextures.contains(copy) &&
+      AuroraReadbackCaptureCopies(stream, &source, 1)) {
     gx::fifo::drain();
     gx::fifo::end_frame();
     if (gfx::submit_readback(stream)) {

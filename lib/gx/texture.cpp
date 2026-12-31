@@ -1178,10 +1178,12 @@ void set_content_cache_budget_for_testing(uint64_t bytes) noexcept {
   update_cache_stats();
 }
 
-void set_copy_cache_budget_for_testing(uint64_t bytes) noexcept {
+void set_copy_cache_budget(uint64_t bytes) noexcept {
   s_copyCache.set_budget(bytes);
   update_cache_stats();
 }
+
+uint64_t copy_cache_budget() noexcept { return s_copyCache.budget(); }
 } // namespace texture
 
 void evict_texture_object(u32 texObjId) noexcept {

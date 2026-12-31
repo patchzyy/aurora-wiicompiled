@@ -9,6 +9,7 @@
 #include "gfx/texture.hpp"
 #include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
+#include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
 #include <algorithm>
@@ -468,6 +469,22 @@ TEST_F(GfxRecordingTest, OversizedOffscreenDoesNotDisplaceReusableSizes) {
   EXPECT_TRUE(cached(320, 240));
   EXPECT_FALSE(cached(4096, 4096));
   EXPECT_EQ(detail::testing::offscreen_cache_stats().entries, 1);
+}
+
+TEST_F(GfxRecordingTest, FullScreenTexturesStayCachedAtEveryResolution) {
+  webgpu::g_frameBuffer.size = {7680, 4320, 1};
+  next_frame();
+  seed(7680, 4320);
+  seed(7680, 4319);
+  EXPECT_TRUE(cached(7680, 4320));
+  EXPECT_TRUE(cached(7680, 4319));
+
+  EXPECT_GE(gx::texture::copy_cache_budget(), uint64_t{4} * 7680 * 4320 * 4);
+
+  webgpu::g_frameBuffer.size = {640, 480, 1};
+  next_frame();
+  EXPECT_FALSE(cached(7680, 4320));
+  EXPECT_EQ(gx::texture::copy_cache_budget(), RenderTextureCacheLimits.bytes);
 }
 
 TEST_F(GfxRecordingTest, OffscreenSweepKeepsHotSizesAndExpiresIdleOnes) {

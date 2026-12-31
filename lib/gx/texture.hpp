@@ -53,11 +53,12 @@ void end_frame() noexcept;
 void shutdown() noexcept;
 
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept;
+void set_copy_cache_budget(uint64_t bytes) noexcept;
+uint64_t copy_cache_budget() noexcept;
 
 // Internal resolvers exposed for cache tests.
 gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj);
 gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GXTlutObj_& tlut);
 void set_content_cache_budget_for_testing(uint64_t bytes) noexcept;
-void set_copy_cache_budget_for_testing(uint64_t bytes) noexcept;
 } // namespace texture
 } // namespace aurora::gx
