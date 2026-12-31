@@ -517,7 +517,7 @@ bool read_depth(uint16_t, uint16_t, uint32_t&) {
 }
 
 namespace aurora::gfx {
-bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t)) {
+bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t), bool) {
   if (callback != nullptr) {
     callback(token);
   }

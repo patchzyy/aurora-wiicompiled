@@ -378,11 +378,6 @@ protected:
     return false;
   }
 
-  static uint32_t expected_z24(uint32_t z) {
-    const float depth = 1.f - static_cast<float>(z) / 16777215.f;
-    return std::min(static_cast<uint32_t>(std::clamp(1.f - depth, 0.f, 1.f) * 16777215.f + 0.5f), 0xFFFFFFu);
-  }
-
   static inline bool s_ready = false;
 };
 
@@ -408,7 +403,7 @@ TEST_F(ReadbackGpuTest, PeekZCapturesTheSceneBeforeDisplayCopyClearsDepth) {
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
   ASSERT_TRUE(gfx::depth_peek::read_latest(100, 100, z));
-  EXPECT_NEAR(static_cast<double>(z), static_cast<double>(expected_z24(sceneDepth)), 1.0);
+  EXPECT_EQ(z, sceneDepth);
 }
 
 TEST_F(ReadbackGpuTest, PeekARGBReadsTheSceneBeforeDisplayCopyClearsIt) {
@@ -556,7 +551,7 @@ TEST_F(ReadbackGpuTest, CaptureObservesItsCommandStreamPosition) {
   ASSERT_TRUE(AuroraReadbackGet(after, results, 2));
   ASSERT_TRUE(results[0].found);
   ASSERT_TRUE(results[1].found);
-  EXPECT_NEAR(static_cast<double>(z), static_cast<double>(expected_z24(DepthB)), 1.0);
+  EXPECT_EQ(z, DepthB);
   EXPECT_EQ(argb, (q(ColorB.a) << 24) | (q(ColorB.r) << 16) | (q(ColorB.g) << 8) | q(ColorB.b));
 
   std::array<u8, sizeof(ids)> outIds{};
@@ -576,7 +571,7 @@ TEST_F(ReadbackGpuTest, CaptureObservesItsCommandStreamPosition) {
   }
   for (size_t i = 0; i < outLow.size(); ++i) {
     const u32 z24 = (u32{outHigh[i * 2 + 1]} << 16) | (u32{outHigh[i * 2]} << 8) | outLow[i];
-    ASSERT_NEAR(static_cast<double>(z24), static_cast<double>(expected_z24(DepthB)), 1.0) << "texel byte " << i;
+    ASSERT_EQ(z24, DepthB) << "texel byte " << i;
   }
   AuroraReadbackDestroyStream(before);
   AuroraReadbackDestroyStream(after);
@@ -749,7 +744,7 @@ struct Out { @builtin(frag_depth) depth: f32 };
   }
   const auto depth_at = [](uint32_t x, uint32_t y) {
     const float d = static_cast<float>(y * TargetWidth + x) / static_cast<float>(TargetWidth * TargetHeight);
-    return std::min(static_cast<uint32_t>(std::clamp(1.f - d, 0.f, 1.f) * 16777215.f + 0.5f), 0xFFFFFFu);
+    return static_cast<uint32_t>(std::round((1.0 - d) * 16777215.0));
   };
   const rb::test::EfbModel model{
       .depth = depth_at,
@@ -861,15 +856,15 @@ void setup_textured_quads(TevSource source) {
   GXSetAlphaUpdate(GX_TRUE);
 }
 
-void draw_quad(float x, float y, float size) {
+void draw_quad(float x, float y, float size, float z = -0.5f) {
   GXBegin(GX_QUADS, GX_VTXFMT0, 4);
-  GXPosition3f32(x, y, -0.5f);
+  GXPosition3f32(x, y, z);
   GXTexCoord2f32(0.f, 0.f);
-  GXPosition3f32(x + size, y, -0.5f);
+  GXPosition3f32(x + size, y, z);
   GXTexCoord2f32(1.f, 0.f);
-  GXPosition3f32(x + size, y + size, -0.5f);
+  GXPosition3f32(x + size, y + size, z);
   GXTexCoord2f32(1.f, 1.f);
-  GXPosition3f32(x, y + size, -0.5f);
+  GXPosition3f32(x, y + size, z);
   GXTexCoord2f32(0.f, 1.f);
   GXEnd();
 }
@@ -898,6 +893,48 @@ uint32_t rgb_at(AuroraReadbackStream stream, uint32_t key) {
 }
 
 constexpr uint32_t gray(uint8_t value) { return (uint32_t{value} << 16) | (uint32_t{value} << 8) | value; }
+
+// derived from dolphin hwtests f28077b1, gxtest/rasterization.cpp
+TEST_F(ReadbackGpuTest, HwtestsSubpixelViewportsCoverOnlyTheGxSample) {
+  alignas(32) static u8 black[64]{};
+  alignas(32) static u8 white[64];
+  std::memset(white, 0xff, sizeof(white));
+  const auto stream = AuroraReadbackCreateStream();
+  run_frame([&] {
+    setup_textured_quads(TevSource::Color);
+    GXInvalidateTexAll();
+    load_i8_texture(black, false);
+    draw_quad(0, 0, 64);
+    load_i8_texture(white, false);
+    constexpr float Sample = 7.f / 12.f;
+    constexpr float Width = 1.f / 16384.f;
+    for (int i = -1; i <= 1; ++i) {
+      GXSetViewport(8.f + Sample + (i - 0.5f) * Width, 16.f + 4 * i, Width, 4.f, 0.f, 1.f);
+      draw_quad(0, 0, EfbWidth);
+    }
+    // a quad starting halfway across a translated viewport
+    GXSetViewport(Sample - Width, 24.f, 16.f, 8.f, 0.f, 1.f);
+    draw_quad(EfbWidth / 2, 0, EfbWidth / 2);
+    GXSetViewport(Sample + Width, 32.f, 16.f, 8.f, 0.f, 1.f);
+    draw_quad(EfbWidth / 2, 0, EfbWidth / 2);
+    // the gx sample lies in the right half of this subpixel viewport
+    GXSetViewport(8.5625f, 40.f, 0.03125f, 4.f, 0.f, 1.f);
+    draw_quad(0, 0, EfbWidth / 2);
+    GXSetViewport(8.5625f, 44.f, 0.03125f, 4.f, 0.f, 1.f);
+    draw_quad(EfbWidth / 2, 0, EfbWidth / 2);
+    const AuroraReadbackPeekRequest peeks[] = {
+        {0, AURORA_READBACK_PEEK_ARGB, 8, 14}, {1, AURORA_READBACK_PEEK_ARGB, 8, 18},
+        {2, AURORA_READBACK_PEEK_ARGB, 8, 22}, {3, AURORA_READBACK_PEEK_ARGB, 8, 26},
+        {4, AURORA_READBACK_PEEK_ARGB, 8, 34}, {5, AURORA_READBACK_PEEK_ARGB, 9, 18},
+        {6, AURORA_READBACK_PEEK_ARGB, 8, 41}, {7, AURORA_READBACK_PEEK_ARGB, 8, 45}};
+    EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, peeks, std::size(peeks)));
+  });
+  ASSERT_TRUE(wait_published(stream));
+  for (uint32_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(rgb_at(stream, i), gray(i == 1 || i == 3 || i == 7 ? 255 : 0)) << "sample " << i;
+  }
+  AuroraReadbackDestroyStream(stream);
+}
 
 TEST_F(ReadbackGpuTest, ReplaysKeepThePreviousCopyUntilNativeSubmission) {
   alignas(32) static u8 feedback[8 * 8 * 4]{};
@@ -1159,6 +1196,178 @@ TEST_F(ReadbackGpuTest, StreamingI8TextureRewrittenAfterDrawInSamePassKeepsEarli
   EXPECT_EQ(rgb_at(stream, 0), gray(Before));
   EXPECT_EQ(rgb_at(stream, 1), gray(After));
   AuroraReadbackDestroyStream(stream);
+}
+
+// derived from dolphin hwtests f28077b1, gxtest/intensity.cpp and copyfilter.cpp
+using CopyPixel = std::array<u8, 4>;
+constexpr u32 CopyIntensity = 1u << 15;
+constexpr u32 CopyAuto = 1u << 16;
+
+CopyPixel copy_pixel(u32 control, GXTexFmt format = GX_TF_RGBA8) {
+  // keep depth copies above the asynchronous probe size.
+  alignas(32) u8 pixels[8 * 12 * 4]{};
+  GXSetTexCopySrc(0, 0, 8, 12);
+  GXSetTexCopyDst(8, 12, format, GX_FALSE);
+  if (control == 0) {
+    GXCopyTex(pixels, GX_FALSE);
+  } else {
+    AuroraCopyTexWithControl(pixels, (6u << 4) | control);
+  }
+  EXPECT_TRUE(AuroraReadbackCopyToRam(pixels, pixels, sizeof(pixels)));
+  GXDestroyCopyTex(pixels);
+  // texel (0, 1) in the first ar and gb blocks
+  return {pixels[9], pixels[40], pixels[41], pixels[8]};
+}
+
+TEST_F(ReadbackGpuTest, HwtestsRgba8IntensityNeedsBothCopyBits) {
+  run_frame([] {
+    GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_FALSE, nullptr);
+    GXPokeColorUpdate(GX_TRUE);
+    GXPokeARGB(0, 1, 0x114080c0);
+    for (u32 extra : {0u, 4u}) {
+      EXPECT_EQ(copy_pixel(extra | CopyIntensity), (CopyPixel{64, 128, 192, 255}));
+      EXPECT_EQ(copy_pixel(extra | CopyAuto), (CopyPixel{64, 128, 192, 255}));
+      EXPECT_EQ(copy_pixel(extra | CopyIntensity | CopyAuto), (CopyPixel{116, 166, 96, 255}));
+      EXPECT_EQ(copy_pixel(extra), (CopyPixel{64, 128, 192, 255}));
+    }
+  });
+}
+
+TEST_F(ReadbackGpuTest, HwtestsCopyFilterWrapsBeforeGammaAndIntensityAndKeepsAlpha) {
+  run_frame([] {
+    GXSetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_FALSE, nullptr);
+    GXPokeColorUpdate(GX_TRUE);
+    GXPokeAlphaUpdate(GX_TRUE);
+    GXPokeARGB(0, 0, 0x00a1ffa1);
+    GXPokeARGB(0, 1, 0xa1a1a1a1);
+    GXPokeARGB(0, 2, 0xffa100a1);
+    EXPECT_EQ(copy_pixel(CopyIntensity | CopyAuto), (CopyPixel{155, 128, 128, 162}));
+    u8 taps[7]{48, 0, 63, 63, 34, 24, 0};
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_TRUE, taps);
+    EXPECT_EQ(copy_pixel(0), (CopyPixel{75, 84, 75, 162}));
+    EXPECT_EQ(copy_pixel(1u << 7), (CopyPixel{124, 133, 124, 162}));
+    EXPECT_EQ(copy_pixel(2u << 7), (CopyPixel{146, 154, 146, 162}));
+    EXPECT_EQ(copy_pixel(3u << 7), (CopyPixel{146, 154, 146, 162}));
+    EXPECT_EQ(copy_pixel((1u << 7) | CopyIntensity | CopyAuto), (CopyPixel{127, 125, 125, 162}));
+    u8 saturating[7]{0, 0, 63, 63, 34, 0, 0};
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_TRUE, saturating);
+    EXPECT_EQ(copy_pixel(0), (CopyPixel{255, 255, 255, 162}));
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_FALSE, nullptr);
+  });
+}
+
+TEST_F(ReadbackGpuTest, HwtestsZ24CopyConvertsTheDepthBytesOnlyWhenRequested) {
+  run_frame([] {
+    GXSetPixelFmt(GX_PF_Z24, GX_ZC_LINEAR);
+    GXSetCopyFilter(GX_FALSE, nullptr, GX_FALSE, nullptr);
+    GXPokeZ(0, 1, 0x102040);
+    EXPECT_EQ(copy_pixel(0, GX_TF_Z24X8), (CopyPixel{16, 32, 64, 255}));
+    EXPECT_EQ(copy_pixel((2u << 7) | CopyIntensity | CopyAuto, GX_TF_Z24X8), (CopyPixel{98, 148, 114, 255}));
+    GXPokeZ(0, 1, 0x818181);
+    EXPECT_EQ(copy_pixel(0, GX_TF_Z24X8), (CopyPixel{129, 129, 129, 255}));
+    GXPokeZ(0, 1, 0x414141);
+    EXPECT_EQ(copy_pixel(0, GX_TF_Z24X8), (CopyPixel{65, 65, 65, 255}));
+    GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+  });
+}
+
+// derived from dolphin hwtests f28077b1, gxtest/copyfilter.cpp, row 4 of the Z24 texture.
+TEST_F(ReadbackGpuTest, HwtestsZTexturePreservesOddDepthValuesThroughPeek) {
+  run_frame([] {
+    setup_textured_quads(TevSource::Color);
+    GXSetZCompLoc(GX_FALSE);
+    GXSetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GXSetZTexture(GX_ZT_REPLACE, GX_TF_Z24X8, 0);
+    constexpr std::array<u8, 8> values{0, 1, 0x40, 0x41, 0x7f, 0x80, 0x81, 0xff};
+    alignas(32) std::array<u8, 64> texels{};
+    for (size_t i = 0; i < texels.size(); ++i) texels[i] = values[i % values.size()];
+    load_i8_texture(texels.data(), false);
+    draw_quad(0, 0, 8);
+    EXPECT_EQ(AuroraRefreshPokes(), AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH);
+    for (u16 x = 0; x < values.size(); ++x) {
+      u32 depth = 0;
+      GXPeekZ(x, 4, &depth);
+      EXPECT_EQ(depth, gray(values[x])) << "column " << x;
+    }
+    GXSetZTexture(GX_ZT_DISABLE, GX_TF_Z8, 0);
+    GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    GXSetZCompLoc(GX_TRUE);
+  });
+}
+
+TEST_F(ReadbackGpuTest, ZTextureAddsToTheRoundedBaseDepth) {
+  run_frame([] {
+    setup_textured_quads(TevSource::Color);
+    GXSetZCompLoc(GX_FALSE);
+    GXSetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GXSetZTexture(GX_ZT_ADD, GX_TF_Z24X8, 0);
+    alignas(32) std::array<u8, 64> texels{};
+    load_i8_texture(texels.data(), false);
+    // the orthographic projection maps -0.25 to a reversed depth of 0.75.
+    draw_quad(0, 0, 8, -0.25f);
+    EXPECT_EQ(AuroraRefreshPokes(), AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH);
+    u32 depth = 0;
+    GXPeekZ(0, 4, &depth);
+    EXPECT_EQ(depth, 0x400000u);
+    GXSetZTexture(GX_ZT_DISABLE, GX_TF_Z8, 0);
+    GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    GXSetZCompLoc(GX_TRUE);
+  });
+}
+
+TEST_F(ReadbackGpuTest, PokesAreVisibleBeforeDisplayCopyAndRespectWriteState) {
+  run_frame([] {
+    GXSetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+    GXPokeAlphaRead(GX_READ_NONE);
+    GXPokeARGB(0, 1, 0xff0000ff);
+    GXPokeAlphaMode(GX_GREATER, 0x80);
+    GXPokeARGB(0, 1, 0x80ffffff);
+    GXPokeAlphaMode(GX_ALWAYS, 0);
+    GXPokeColorUpdate(GX_FALSE);
+    GXPokeARGB(0, 1, 0x40ff0000);
+    GXPokeColorUpdate(GX_TRUE);
+    GXPokeDstAlpha(GX_TRUE, 0x80);
+    GXPokeARGB(1, 1, 0xff00ff00);
+    GXPokeDstAlpha(GX_FALSE, 0);
+    GXPokeDither(GX_TRUE);
+    GXPokeARGB(0, 0, 0xff020202);
+    GXPokeARGB(1, 0, 0xff020202);
+    GXPokeDither(GX_FALSE);
+    GXPokeZ(0, 1, 0x818181);
+    GXPokeZMode(GX_TRUE, GX_LESS, GX_TRUE);
+    GXPokeZ(0, 1, 0xffffff);
+    GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_FALSE);
+    GXPokeZ(0, 1, 0);
+    GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    AuroraRefreshPokes();
+    u32 value = 0;
+    GXPeekARGB(0, 1, &value);
+    EXPECT_EQ(value, 0x410000ffu);
+    GXPeekARGB(1, 1, &value);
+    EXPECT_EQ(value, 0x8200ff00u);
+    GXPeekARGB(0, 0, &value);
+    EXPECT_EQ(value, 0xff000000u);
+    GXPeekARGB(1, 0, &value);
+    EXPECT_EQ(value, 0xff040404u);
+    GXPeekZ(0, 1, &value);
+    EXPECT_EQ(value, 0x818181u);
+    GXSetDispCopySrc(0, 0, EfbWidth, EfbHeight);
+    GXSetDispCopyDst(EfbWidth, EfbHeight);
+    GXCopyDisp(nullptr, GX_FALSE);
+    gx::fifo::drain();
+    GXPeekZ(0, 1, &value);
+    EXPECT_EQ(value, 0x818181u);
+    GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+    GXPokeARGB(0, 1, 0xff112233);
+    GXPokeBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
+    GXPokeARGB(0, 1, 0xff102030);
+    GXPokeBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_COPY);
+    AuroraRefreshPokes();
+    GXPeekARGB(0, 1, &value);
+    EXPECT_EQ(value, 0xff214263u);
+  });
 }
 
 } // namespace

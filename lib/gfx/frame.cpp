@@ -983,7 +983,7 @@ void end_frame(EndFrameCallback callback, bool present) {
 
 uint32_t current_frame() noexcept { return g_frameIndex; }
 
-bool submit_readback(uint64_t stream) {
+void submit_pending_readbacks() {
   finish();
   end_frame([](wgpu::CommandEncoder& encoder, std::vector<AfterSubmitCallback> callbacks, const InterpolationReplay&) {
     webgpu::gpu_prof::frame_end(encoder);
@@ -995,6 +995,10 @@ bool submit_readback(uint64_t stream) {
     }
     depth_peek::after_submit();
   }, false);
+}
+
+bool submit_readback(uint64_t stream) {
+  submit_pending_readbacks();
   render_worker::synchronize();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
   while (!readback::latest(stream)) {

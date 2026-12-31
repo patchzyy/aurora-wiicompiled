@@ -103,6 +103,7 @@ struct RenderPass {
   ClipRect resolveRect;
   Range resolveUniformRange;
   bool resolveCopyFilterActive = false;
+  bool resolveColorConversion = false;
   wgpu::Texture snapshotColorDst;
   wgpu::TextureView snapshotDepthDst;
   wgpu::Texture snapshotNormalDst;

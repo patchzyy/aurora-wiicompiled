@@ -80,6 +80,12 @@ GXPixelFmt decode_pixel_fmt(u32 peCtrl, u32 cmode1) noexcept {
 
 // genMode (0x00)
 void bp_gen_mode(u8, u32 value) noexcept {
+  if (const bool multisample = reg_get(value, 1, 9) != 0; multisample != g_gxState.multisample) {
+    g_gxState.multisample = multisample;
+    if (!g_gxState.renderViewportOverride && !gfx::is_offscreen()) {
+      set_render_viewport(mapped_render_viewport());
+    }
+  }
   g_gxState.numTexGens = reg_get(value, 4, 0);
   g_gxState.numChans = reg_get(value, 3, 4);
   g_gxState.numTevStages = reg_get(value, 4, 10) + 1;
@@ -814,6 +820,10 @@ constexpr auto kCpRegs = [] {
 
 // XF register decode
 
+void xf_clip_disable(u8, u32 value) noexcept {
+  g_gxState.clipDisabled = reg_get(value, 1, 0) != 0;
+}
+
 // numChans (0x09)
 void xf_num_chans(u8, u32 value) noexcept {
   g_gxState.numChans = value;
@@ -946,6 +956,7 @@ constexpr auto kXfRegs = [] {
   for (auto& reg : regs) {
     reg = {xf_unhandled};
   }
+  regs[0x05] = {xf_clip_disable, DirtyPipeline | DirtyUniform};
   regs[0x08] = {}; // vertex specs (numColors/numNormals/numTexCoords)
   regs[0x09] = {xf_num_chans};
   for (u8 r = 0x0A; r <= 0x0D; ++r) {
@@ -1003,8 +1014,8 @@ void xf_load_viewport() noexcept {
   f32 width = sx * 2.0f;
   f32 height = -sy * 2.0f;
   set_logical_viewport({
-      .left = ox - 342.0f - width / 2.0f,
-      .top = oy - 342.0f - height / 2.0f,
+      .left = static_cast<float>(double{ox} - 342.0 - sx),
+      .top = static_cast<float>(double{oy} - 342.0 + sy),
       .width = width,
       .height = height,
       .znear = (oz - sz) / 1.6777215e7f,

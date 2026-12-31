@@ -249,14 +249,14 @@ GXFifoObj* GXInit(void* base, u32 size) {
   // GXSetDispCopyFrame2Field(GX_COPY_PROGRESSIVE);
   // GXClearBoundingBox();
 
-  // GXPokeColorUpdate(GX_TRUE);
-  // GXPokeAlphaUpdate(GX_TRUE);
-  // GXPokeDither(GX_FALSE);
-  // GXPokeBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ONE, GX_LO_SET);
-  // GXPokeAlphaMode(GX_ALWAYS, 0);
+  GXPokeColorUpdate(GX_TRUE);
+  GXPokeAlphaUpdate(GX_TRUE);
+  GXPokeDither(GX_FALSE);
+  GXPokeBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ONE, GX_LO_SET);
+  GXPokeAlphaMode(GX_ALWAYS, 0);
   GXPokeAlphaRead(GX_READ_FF);
-  // GXPokeDstAlpha(GX_DISABLE, 0);
-  // GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+  GXPokeDstAlpha(GX_FALSE, 0);
+  GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
 
   return &sFifoObj;
 }

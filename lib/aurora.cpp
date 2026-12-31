@@ -12,6 +12,7 @@
 #include <aurora/texture.hpp>
 #include "gfx/frame.hpp"
 #include "gfx/depth_peek.hpp"
+#include "gfx/color_peek.hpp"
 #include "gfx/recording.hpp"
 #include "gfx/render_worker.hpp"
 #include "gx/command_processor.hpp"
@@ -1027,6 +1028,18 @@ static GXBool readback_to_ram(void* dest, u32 size, Record record) {
   }
   AuroraReadbackDestroyStream(stream);
   return copied;
+}
+
+u32 AuroraRefreshPokes() {
+  using namespace aurora;
+  gx::fifo::drain();
+  if (!gfx::queue_draw_sync(0, nullptr, true)) return 0;
+  gx::fifo::end_frame();
+  gfx::submit_pending_readbacks();
+  gfx::wait_draw_sync();
+  AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after EFB peek");
+  gx::fifo::begin_frame();
+  return gfx::color_peek::publish_immediate();
 }
 
 GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {

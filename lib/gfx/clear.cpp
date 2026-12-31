@@ -1,6 +1,8 @@
 #include "clear.hpp"
 
 #include "encoding.hpp"
+#include "resources.hpp"
+#include "../gx/gx.hpp"
 #include "../webgpu/gpu.hpp"
 #include "tracy/Tracy.hpp"
 
@@ -20,9 +22,22 @@ wgpu::ColorWriteMask clear_write_mask(bool clearColor, bool clearAlpha) {
 }
 
 std::string shader_source(const PipelineConfig& config, const RenderTargetLayout& layout) {
-  std::string source{R"""(
+  std::string source{config.instances ? R"""(
+struct VertexOutput {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) color: vec4f,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32, @location(0) bounds: vec4f, @location(1) color: vec4f) -> VertexOutput {
+    let corner = array<u32, 6>(0, 1, 2, 2, 1, 3)[i];
+    let x = select(bounds.x, bounds.z, (corner & 1u) != 0u);
+    let y = select(bounds.y, bounds.w, (corner & 2u) != 0u);
+    return VertexOutput(vec4f(2.0*x-1.0, 1.0-2.0*y, 0.0, 1.0), color);
+}
+)""" : R"""(
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4f,
 };
 
 var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
@@ -32,9 +47,10 @@ var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
 );
 
 @vertex
-fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
+fn vs_main(@builtin(vertex_index) vtxIdx: u32, @builtin(instance_index) color: u32) -> VertexOutput {
     var out: VertexOutput;
     out.pos = vec4<f32>(pos[vtxIdx], 0.0, 1.0);
+    out.color = unpack4x8unorm(color);
     return out;
 }
 )"""};
@@ -43,7 +59,8 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
   std::string values;
   if (config.clearColor || config.clearAlpha) {
     outputs += fmt::format("    @location({}) color: vec4f,\n", SceneColorAttachmentIndex);
-    values += "    out.color = vec4f(1.0);\n";
+    values += config.instances || config.blendMode != GX_BM_NONE ? "    out.color = input.color;\n"
+                                                                 : "    out.color = vec4f(1.0);\n";
   }
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     if (config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) {
@@ -56,7 +73,7 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
 struct FragmentOutput {{
 {0}}};
 @fragment
-fn fs_main() -> FragmentOutput {{
+fn fs_main(input: VertexOutput) -> FragmentOutput {{
     var out: FragmentOutput;
 {1}    return out;
 }}
@@ -65,7 +82,7 @@ fn fs_main() -> FragmentOutput {{
   } else {
     source += R"""(
 @fragment
-fn fs_main() {
+fn fs_main(input: VertexOutput) {
 }
 )""";
   }
@@ -88,7 +105,7 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
       .bindGroupLayouts = nullptr,
   };
   auto pipelineLayout = g_device.CreatePipelineLayout(&layoutDescriptor);
-  constexpr wgpu::BlendState blendState{
+  wgpu::BlendState blendState{
       .color =
           wgpu::BlendComponent{
               .operation = wgpu::BlendOperation::Add,
@@ -102,6 +119,12 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
               .dstFactor = wgpu::BlendFactor::Zero,
           },
   };
+  if (config.instances || config.blendMode != GX_BM_NONE) {
+    blendState = gx::to_blend_state(static_cast<GXBlendMode>(config.blendMode),
+                                    static_cast<GXBlendFactor>(config.srcFactor),
+                                    static_cast<GXBlendFactor>(config.dstFactor),
+                                    static_cast<GXLogicOp>(config.logicOp), UINT32_MAX, false);
+  }
   std::array<wgpu::ColorTargetState, MaxColorAttachments> colorTargets{};
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     colorTargets[i] = {
@@ -122,14 +145,26 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
   const wgpu::DepthStencilState depthStencil{
       .format = layout.depthStencilFormat,
       .depthWriteEnabled = config.clearDepth,
-      .depthCompare = wgpu::CompareFunction::Always,
+      .depthCompare = gx::to_compare_function(static_cast<GXCompare>(config.depthFunc)),
   };
   const auto label = fmt::format("EFB Clear Pipeline (color {}, alpha {}, depth {})", config.clearColor,
                                  config.clearAlpha, config.clearDepth);
+  constexpr wgpu::VertexAttribute attributes[] = {
+      {.format = wgpu::VertexFormat::Unorm16x4, .offset = offsetof(PokeInstance, bounds), .shaderLocation = 0},
+      {.format = wgpu::VertexFormat::Unorm8x4, .offset = offsetof(PokeInstance, rgba), .shaderLocation = 1},
+  };
+  const wgpu::VertexBufferLayout instances{
+      .stepMode = wgpu::VertexStepMode::Instance,
+      .arrayStride = sizeof(PokeInstance),
+      .attributeCount = 2,
+      .attributes = attributes,
+  };
   const wgpu::RenderPipelineDescriptor pipelineDescriptor{
       .label = label.c_str(),
       .layout = pipelineLayout,
-      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
+      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main",
+                                  .bufferCount = config.instances ? 1u : 0u,
+                                  .buffers = config.instances ? &instances : nullptr},
       .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleList},
       .depthStencil = layout.depthStencilFormat != wgpu::TextureFormat::Undefined ? &depthStencil : nullptr,
       .multisample = wgpu::MultisampleState{.count = layout.sampleCount},
@@ -143,10 +178,17 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgp
     return;
   }
 
+  if (data.instances.size != 0) {
+    pass.SetViewport(0.f, 0.f, targetSize.width, targetSize.height, 0.f, 1.f);
+    pass.SetScissorRect(0, 0, targetSize.width, targetSize.height);
+    pass.SetVertexBuffer(0, detail::resources().vertexBuffer, data.instances.offset, data.instances.size);
+    pass.Draw(6, data.instances.size / sizeof(PokeInstance));
+    return;
+  }
   pass.SetBlendConstant(&data.color);
   pass.SetViewport(0.f, 0.f, static_cast<float>(targetSize.width), static_cast<float>(targetSize.height), data.depth,
                    data.depth);
   pass.SetScissorRect(data.rect.x, data.rect.y, data.rect.width, data.rect.height);
-  pass.Draw(3);
+  pass.Draw(3, 1, 0, data.singleColor);
 }
 } // namespace aurora::gfx::clear

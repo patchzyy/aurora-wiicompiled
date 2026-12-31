@@ -21,10 +21,7 @@ static Module Log("aurora::gfx::tex_copy_conv");
 
 using webgpu::g_device;
 
-static constexpr std::string_view ShaderPreamble = R"(
-@group(0) @binding(0) var src_samp: sampler;
-@group(0) @binding(1) var src: texture_2d<f32>;
-
+static constexpr std::string_view CopyPreamble = R"(
 struct Uniforms {
     offset: vec2f,
     scale: vec2f,
@@ -32,7 +29,35 @@ struct Uniforms {
     copy_filter: vec4f,
     // x: opaque alpha, y: filter row stride in texels, z/w: clamp UV range for the filter taps.
     flags: vec4f,
+    gamma_exponent: f32,
+    convert_to_yuv: u32,
+    quantize_rgba6: u32,
+    filter_mask: u32,
 };
+
+fn filter_rgb(prev: vec3u, current: vec3u, next: vec3u, settings: Uniforms) -> vec3u {
+    let taps = vec3u(settings.copy_filter.xyz);
+    let sum = prev * taps.x + current * taps.y + next * taps.z;
+    // texture copies wrap to nine bits before saturation.
+    return min((sum >> vec3u(6u)) & vec3u(settings.filter_mask), vec3u(255u));
+}
+
+fn convert_rgb(rgb: vec3u, gamma_exponent: f32, convert_to_yuv: u32) -> vec3f {
+    var c = vec3i(rgb);
+    if (gamma_exponent != 1.0) {
+        c = vec3i(pow(vec3f(rgb) / 255.0, vec3f(gamma_exponent)) * 255.0 + 0.5);
+    }
+    if (convert_to_yuv != 0u) {
+        let yuv = c.r * vec3i(66, -38, 112) + c.g * vec3i(129, -74, -94) + c.b * vec3i(25, 112, -18);
+        c = ((yuv + vec3i(128)) >> vec3u(8u)) + vec3i(16, 128, 128);
+    }
+    return vec3f(c) / 255.0;
+}
+)"sv;
+
+static constexpr std::string_view ColorShaderPreambleBody = R"(
+@group(0) @binding(0) var src_samp: sampler;
+@group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> ubuf: Uniforms;
 
 struct VertexOutput {
@@ -66,23 +91,29 @@ fn clamp_copy_uv(uv: vec2f) -> vec2f {
     return vec2f(uv.x, clamp(uv.y, ubuf.flags.z, ubuf.flags.w));
 }
 
-fn sample_efb(uv: vec2f) -> vec4f {
-    let current = textureSample(src, src_samp, clamp_copy_uv(uv));
-    if (ubuf.copy_filter.w == 0.0) {
-        return apply_opaque_alpha(current);
+fn copy_bytes(c: vec4f) -> vec4u {
+    let bytes = unorm8(c);
+    if (ubuf.quantize_rgba6 != 0u) {
+        return efb_quantize_rgba6(bytes);
     }
+    return bytes;
+}
 
-    let pixel_size = vec2f(1.0, 1.0) / vec2f(textureDimensions(src));
-    let row_stride = max(ubuf.flags.y, 1.0);
-    let prev = textureSample(src, src_samp, clamp_copy_uv(uv - vec2f(0.0, pixel_size.y * row_stride)));
-    let next = textureSample(src, src_samp, clamp_copy_uv(uv + vec2f(0.0, pixel_size.y * row_stride)));
-    let prev_rgb = floor(prev.rgb * 255.0 + vec3f(0.5));
-    let current_rgb = floor(current.rgb * 255.0 + vec3f(0.5));
-    let next_rgb = floor(next.rgb * 255.0 + vec3f(0.5));
-    let filtered_rgb = min(floor((prev_rgb * ubuf.copy_filter.x + current_rgb * ubuf.copy_filter.y +
-                                  next_rgb * ubuf.copy_filter.z) / 64.0),
-                           vec3f(255.0));
-    return apply_opaque_alpha(vec4f(filtered_rgb / 255.0, current.a));
+fn sample_efb(uv: vec2f) -> vec4f {
+    let sample_color = textureSample(src, src_samp, clamp_copy_uv(uv));
+    if (ubuf.copy_filter.w == 0.0 && ubuf.gamma_exponent == 1.0 && ubuf.convert_to_yuv == 0u) {
+        return apply_opaque_alpha(sample_color);
+    }
+    let current = copy_bytes(sample_color);
+    var rgb = current.rgb;
+    if (ubuf.copy_filter.w != 0.0) {
+        let offset = vec2f(0.0, ubuf.flags.y / f32(textureDimensions(src).y));
+        let prev = copy_bytes(textureSample(src, src_samp, clamp_copy_uv(uv - offset)));
+        let next = copy_bytes(textureSample(src, src_samp, clamp_copy_uv(uv + offset)));
+        rgb = filter_rgb(prev.rgb, current.rgb, next.rgb, ubuf);
+    }
+    let converted = convert_rgb(rgb, ubuf.gamma_exponent, ubuf.convert_to_yuv);
+    return apply_opaque_alpha(vec4f(converted, f32(current.a) / 255.0));
 }
 
 fn intensity(rgb: vec3f) -> f32 {
@@ -95,16 +126,12 @@ fn quantize4(v: f32) -> f32 {
 }
 )"sv;
 
+static const std::string ShaderPreamble =
+    std::string{efb_wgsl::Color} + std::string{CopyPreamble} + std::string{ColorShaderPreambleBody};
+
 static constexpr std::string_view DepthShaderPreambleBody = R"(
 @group(0) @binding(0) var src: texture_depth_2d;
-
-struct UVTransform {
-    offset: vec2f,
-    scale: vec2f,
-    copy_filter: vec4f,
-    flags: vec4f,
-};
-@group(0) @binding(1) var<uniform> uv_xf: UVTransform;
+@group(0) @binding(1) var<uniform> uv_xf: Uniforms;
 
 struct VertexOutput {
     @builtin(position) pos: vec4f,
@@ -156,13 +183,7 @@ fn gx_z24(uv: vec2f) -> u32 {
     let rowStride = max(i32(round(uv_xf.flags.y)), 1);
     let prev = gx_depth_bytes(gx_z24_at_coord(clamp_copy_coord(currentCoord - vec2i(0, rowStride), texSize)));
     let next = gx_depth_bytes(gx_z24_at_coord(clamp_copy_coord(currentCoord + vec2i(0, rowStride), texSize)));
-    let coefficients = vec3u(uv_xf.copy_filter.xyz);
-    var filtered = (prev * coefficients.x + current * coefficients.y + next * coefficients.z) >> vec3u(6u);
-    // The filter accumulator wraps to nine bits when the taps can reach 512, before saturating.
-    if (coefficients.x + coefficients.y + coefficients.z >= 128u) {
-        filtered = filtered & vec3u(0x1ffu);
-    }
-    filtered = min(filtered, vec3u(255u));
+    let filtered = filter_rgb(prev, current, next, uv_xf);
     return (filtered.r << 16u) | (filtered.g << 8u) | filtered.b;
 }
 
@@ -171,7 +192,8 @@ fn z_byte(z24: u32, shift: u32) -> f32 {
 }
 )"sv;
 
-static const std::string DepthShaderPreamble = std::string{efb_wgsl::z24()} + std::string{DepthShaderPreambleBody};
+static const std::string DepthShaderPreamble =
+    std::string{efb_wgsl::z24()} + std::string{CopyPreamble} + std::string{DepthShaderPreambleBody};
 
 // Passthrough blit (for scaling)
 static constexpr std::string_view FragPassthrough = R"(
@@ -351,8 +373,8 @@ static constexpr std::string_view FragZ16L = R"(
 // GX_TF_Z24X8: Depth -> RGBA8 (R = Z[23:16], G = Z[15:8], B = Z[7:0])
 static constexpr std::string_view FragZ24X8 = R"(
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let z24 = gx_z24(in.uv);
-    return vec4f(z_byte(z24, 16u), z_byte(z24, 8u), z_byte(z24, 0u), 1.0);
+    let rgb = gx_depth_bytes(gx_z24(in.uv));
+    return vec4f(convert_rgb(rgb, uv_xf.gamma_exponent, uv_xf.convert_to_yuv), 1.0);
 }
 )"sv;
 

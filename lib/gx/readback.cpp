@@ -319,7 +319,7 @@ void handle_capture_copies(ByteReader& reader) {
                            .srcHeight = copy.handle->size.height,
                            .wordCount = size / 4,
                            .outWord = static_cast<uint32_t>(words),
-                           .quantizeRgba6 = format->rawColor && copy.pixelFormat == GX_PF_RGBA6_Z24 ? 1u : 0u,
+                           .quantizeRgba6 = format->rawColor && copy.quantizeRgba6 ? 1u : 0u,
                        });
     words += size / 4;
     if (words * 4 > MaxPayloadBytes) {

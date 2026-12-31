@@ -10,13 +10,13 @@ namespace aurora::gfx::efb_wgsl {
 // fn gx_z24_from_depth(depth: f32) -> u32: forward GX Z24 (far = 0xFFFFFF) from host depth
 inline constexpr std::string_view Z24Reversed = R"(
 fn gx_z24_from_depth(depth: f32) -> u32 {
-    return min(u32(clamp(1.0 - depth, 0.0, 1.0) * 16777215.0 + 0.5), 0x00ffffffu);
+    return 0x00ffffffu - u32(round(clamp(depth, 0.0, 1.0) * 16777215.0));
 }
 )";
 
 inline constexpr std::string_view Z24Forward = R"(
 fn gx_z24_from_depth(depth: f32) -> u32 {
-    return min(u32(clamp(depth, 0.0, 1.0) * 16777215.0 + 0.5), 0x00ffffffu);
+    return u32(round(clamp(depth, 0.0, 1.0) * 16777215.0));
 }
 )";
 

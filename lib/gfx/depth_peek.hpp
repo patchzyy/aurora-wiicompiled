@@ -22,6 +22,7 @@ void shutdown();
 void request_snapshot() noexcept;
 bool claim_snapshot() noexcept;
 bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept;
+void publish_immediate(uint32_t width, uint32_t height, const uint8_t* pixels);
 
 // the rendered pixel a game's framebuffer pixel ends up at
 Vec2<uint32_t> source_pixel(Vec2<uint32_t> pixel, wgpu::Extent3D sourceSize, Vec2<uint32_t> logicalSize,

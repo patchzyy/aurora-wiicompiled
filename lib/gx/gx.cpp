@@ -87,6 +87,8 @@ wgpu::BlendFactor to_blend_factor(GXBlendFactor fac, bool isDst) {
   }
 }
 
+} // namespace
+
 wgpu::CompareFunction to_compare_function(GXCompare func) {
   switch (func) {
     DEFAULT_FATAL("invalid depth fn {}", underlying(func));
@@ -173,6 +175,7 @@ wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, GXBlendF
   };
 }
 
+namespace {
 wgpu::ColorWriteMask to_write_mask(bool colorUpdate, bool alphaUpdate) {
   wgpu::ColorWriteMask writeMask = wgpu::ColorWriteMask::None;
   if (colorUpdate) {
@@ -241,25 +244,6 @@ BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, 
     }
   default:
     return {.mode = mode};
-  }
-}
-
-LogicSource logic_source(GXBlendMode mode, GXLogicOp op) noexcept {
-  if (mode != GX_BM_LOGIC) {
-    return LogicSource::Color;
-  }
-  switch (op) {
-  case GX_LO_NOR:
-  case GX_LO_EQUIV:
-  case GX_LO_INVCOPY:
-  case GX_LO_INVOR:
-  case GX_LO_NAND:
-    return LogicSource::Inverse;
-  case GX_LO_INV:
-  case GX_LO_SET:
-    return LogicSource::Ones;
-  default:
-    return LogicSource::Color;
   }
 }
 
@@ -341,15 +325,60 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   };
 }
 
-gfx::Viewport mapped_render_viewport() noexcept {
-  if (!has_scissor_offset()) {
-    return map_logical_viewport(g_gxState.logicalViewport);
+namespace {
+// gx samples at 7/12, while the host samples at 1/2.
+void fit_sample_edges(float& origin, float& extent) noexcept {
+  if (!(extent > 0.f)) return;
+  constexpr double sample = 7.0 / 12.0;
+  const double limit = double{origin} + extent;
+  if (extent < 1.f) {
+    // a narrow axis can contain at most one sample. keep its position within the
+    // primitive when widening a viewport that would collapse on the host grid.
+    const double pixel = std::ceil(origin - sample);
+    if (pixel + sample < limit) {
+      const double fraction = (pixel + sample - origin) / extent;
+      // leave the far edge at or beyond the end of the covered host pixel.
+      // keep the near edge clear of the previous sample on an 8-bit subpixel grid.
+      if (fraction > 0.5) {
+        extent = static_cast<float>(std::min(0.5 / (1.0 - fraction), 1.5 - 1.0 / 256.0));
+        origin = static_cast<float>(pixel + 1.0 - extent);
+      } else {
+        extent = 1.f;
+        origin = static_cast<float>(pixel + 0.5 - fraction);
+      }
+    } else if (std::ceil(origin - 0.5) + 0.5 < limit) {
+      extent = std::min(extent, 0.5f);
+      origin = static_cast<float>(pixel + 0.5 - extent);
+    }
+    return;
   }
-  const auto offset = offset_scissor();
+
+  // translate the entire viewport so edge corrections never stretch the image.
+  const auto shift = [](double position) {
+    const double fraction = position - std::floor(position);
+    return fraction > 0.5 && fraction < sample ? fraction - 0.5 : 0.0;
+  };
+  origin -= static_cast<float>(std::max(shift(origin), shift(limit)));
+}
+} // namespace
+
+gfx::Viewport mapped_render_viewport() noexcept {
   auto shifted = g_gxState.logicalViewport;
-  shifted.left -= static_cast<float>(offset.xOff);
-  shifted.top -= static_cast<float>(offset.yOff);
-  return map_logical_viewport(shifted);
+  if (has_scissor_offset()) {
+    const auto offset = offset_scissor();
+    shifted.left -= static_cast<float>(offset.xOff);
+    shifted.top -= static_cast<float>(offset.yOff);
+  }
+  auto viewport = map_logical_viewport(shifted);
+  if (!g_gxState.multisample && g_graphicsConfig.msaaSamples == 1 && !gfx::is_offscreen()) {
+    if (viewport.width == shifted.width) {
+      fit_sample_edges(viewport.left, viewport.width);
+    }
+    if (viewport.height == shifted.height) {
+      fit_sample_edges(viewport.top, viewport.height);
+    }
+  }
+  return viewport;
 }
 
 gfx::ClipRect mapped_render_scissor() noexcept {
@@ -372,6 +401,7 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
 }
 
 void set_render_viewport(const gfx::Viewport& viewport) noexcept {
+  g_gxState.renderViewportOverride = false;
   if (viewport.left != g_gxState.renderViewport.left || viewport.width != g_gxState.renderViewport.width ||
       viewport.height != g_gxState.renderViewport.height) {
     g_gxState.dirty |= DirtyUniform;
@@ -379,8 +409,8 @@ void set_render_viewport(const gfx::Viewport& viewport) noexcept {
   const bool fits = fits_viewport(viewport);
   if (fits != fits_viewport(g_gxState.renderViewport)) {
     g_gxState.dirty |= DirtyPipeline | DirtyUniform;
-  } else if (!fits && (viewport.znear != g_gxState.renderViewport.znear ||
-                       viewport.zfar != g_gxState.renderViewport.zfar)) {
+  } else if ((!fits || g_gxState.clipDisabled) && (viewport.znear != g_gxState.renderViewport.znear ||
+                                                  viewport.zfar != g_gxState.renderViewport.zfar)) {
     g_gxState.dirty |= DirtyUniform;
   }
   g_gxState.renderViewport = viewport;
@@ -488,8 +518,9 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.shaderConfig.fogType = g_gxState.fog.type;
   config.shaderConfig.set_z_texture(g_gxState);
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
+  config.shaderConfig.clipDisabled = g_gxState.clipDisabled;
   config.shaderConfig.remapsDepth =
-      remaps_depth(g_gxState) && (g_gxState.depthCompare || g_gxState.fog.type != GX_FOG_NONE);
+      (g_gxState.clipDisabled || remaps_depth(g_gxState)) && (g_gxState.depthCompare || g_gxState.fog.type != GX_FOG_NONE);
   config.shaderConfig.logicSource = underlying(logic_source(g_gxState.blendMode, g_gxState.blendOp));
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
@@ -613,24 +644,13 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(cullMode);
   const bool hasAlpha = efb_has_alpha(g_gxState.pixelFmt);
   const bool alphaUpdate = hasAlpha && g_gxState.alphaUpdate;
-  const auto blendFactor = [hasAlpha](GXBlendFactor factor) {
-    if (!hasAlpha) {
-      if (factor == GX_BL_DSTALPHA) {
-        return GX_BL_ONE;
-      }
-      if (factor == GX_BL_INVDSTALPHA) {
-        return GX_BL_ZERO;
-      }
-    }
-    return factor;
-  };
   // a frozen depth is never exactly equal here, see depth_plane. this also passes where the plane is in front of what
   // is there, which the hardware rejects.
   config.depthFunc = frozen_depth(g_gxState) && g_gxState.depthFunc == GX_EQUAL ? GX_LEQUAL : g_gxState.depthFunc;
   config.cullMode = cullMode;
   config.blendMode = g_gxState.blendMode;
-  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
-  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendFacSrc = efb_blend_factor(g_gxState.blendFacSrc, hasAlpha);
+  config.blendFacDst = efb_blend_factor(g_gxState.blendFacDst, hasAlpha);
   config.blendOp = g_gxState.blendOp;
   config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
   config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);

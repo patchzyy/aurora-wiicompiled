@@ -11,6 +11,7 @@
 #include "gx/frame_interpolation.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
+#include "gx/regs.hpp"
 #include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -683,6 +684,45 @@ TEST_F(GfxRecordingTest, FramesStartWithADepthRangeThatWebGPUTakes) {
     }
   }
   viewport = before;
+}
+
+TEST_F(GfxRecordingTest, FractionalViewportEdgesFollowTheActiveSampleMode) {
+  auto& state = gx::g_gxState;
+  auto previous = std::exchange(state, gx::GXState{});
+  state.viewportPolicy = AURORA_VIEWPORT_NATIVE;
+  const Viewport logical{5.5625f, 9.5625f, 12.f, 16.f, 0.25f, 0.75f};
+  gx::set_logical_viewport(logical);
+  const Viewport single{5.5f, 9.5f, 12.f, 16.f, 0.25f, 0.75f};
+  EXPECT_EQ(state.logicalViewport, logical);
+  EXPECT_EQ(state.renderViewport, single);
+  next_frame();
+  EXPECT_EQ(frame.renderPasses.front().commands.front().data.setViewport, single);
+
+  gx::fifo::handle_bp(1u << 9);
+  EXPECT_EQ(state.renderViewport, logical);
+  gx::fifo::handle_bp(0);
+  EXPECT_EQ(state.renderViewport, single);
+  webgpu::g_graphicsConfig.msaaSamples = 4;
+  EXPECT_EQ(gx::mapped_render_viewport(), logical);
+  webgpu::g_graphicsConfig.msaaSamples = 1;
+
+  state.renderViewportOverride = true;
+  state.renderViewport = {0.5625f, 0.f, 640.f, 480.f, 0.f, 1.f};
+  gx::fifo::handle_bp(1u << 9);
+  EXPECT_EQ(state.renderViewport.left, 0.5625f);
+  gx::set_logical_viewport(logical);
+  EXPECT_FALSE(state.renderViewportOverride);
+  gx::fifo::handle_bp(0);
+  EXPECT_EQ(state.renderViewport, single);
+
+  state.viewportPolicy = AURORA_VIEWPORT_FIT;
+  const auto [width, height] = gx::logical_fb_size();
+  webgpu::g_frameBuffer.size = webgpu::g_depthBuffer.size = {2 * width, 2 * height, 1};
+  next_frame();
+  const Viewport scaled{5.28125f, 9.28125f, 12.f, 16.f, 0.f, 1.f};
+  gx::set_logical_viewport(scaled);
+  EXPECT_EQ(state.renderViewport, gx::map_logical_viewport(scaled));
+  state = std::move(previous);
 }
 
 TEST_F(GfxRecordingTest, FullViewportsReachTheEdgeAtEveryScale) {

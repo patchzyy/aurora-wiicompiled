@@ -1353,9 +1353,18 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
                        direct);
 }
 
-// A write of the CPU to one pixel, which skips the whole pixel pipeline.
-static void poke_efb(s32 x, s32 y, u32 value, bool depth) noexcept {
+static u8 poke_channel(u8 value, unsigned bits, int dither = -1) noexcept {
+  if (dither >= 0) value = value - (value >> 6) + dither;
+  return (value & (0xff << (8 - bits))) | (value >> bits);
+}
+
+static void poke_efb(s32 x, s32 y, u32 value, u8 flags, u16 blend, u8 dstAlpha, GXCompare depthFunc) noexcept {
   if (!gfx::has_render_pass()) return;
+  const bool depth = (flags & GX_AURORA_POKE_DEPTH) != 0;
+  const bool color = !depth && !(flags & GX_AURORA_POKE_SKIP_RGB);
+  const bool hasAlpha = efb_has_alpha(g_gxState.pixelFmt);
+  const bool alpha = !depth && !(flags & GX_AURORA_POKE_SKIP_ALPHA) && hasAlpha;
+  if (!depth && !color && !alpha) return;
   const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
   auto rect = map_logical_scissor({x, y, 1, 1});
   rect.width = std::min(rect.width, static_cast<s32>(targetWidth) - rect.x);
@@ -1363,18 +1372,67 @@ static void poke_efb(s32 x, s32 y, u32 value, bool depth) noexcept {
   if (rect.width <= 0 || rect.height <= 0) {
     return;
   }
-  const auto channel = [value](u32 shift) { return ((value >> shift) & 0xFFu) / 255.0; };
-  const float z = static_cast<float>(value & 0xFFFFFFu) / 16777215.f;
-  gfx::push_draw_command(gfx::clear::DrawData{
-      .pipeline = gfx::pipeline_ref(gfx::clear::PipelineConfig{
-          .clearColor = !depth,
-          .clearAlpha = !depth && efb_has_alpha(g_gxState.pixelFmt),
-          .clearDepth = depth,
-      }),
-      .color = {channel(16), channel(8), channel(0), channel(24)},
-      .depth = UseReversedZ ? 1.f - z : z,
-      .rect = rect,
-  });
+  if (depth) {
+    gfx::push_draw_command(gfx::clear::DrawData{
+        .pipeline = gfx::pipeline_ref(gfx::clear::PipelineConfig{
+            .clearColor = false, .clearAlpha = false, .depthFunc = static_cast<u8>(depthFunc)}),
+        .depth = depth_from_z24(value),
+        .rect = rect,
+    });
+    return;
+  }
+
+  const auto mode = static_cast<GXBlendMode>(blend & 3);
+  const auto op = static_cast<GXLogicOp>((blend >> 8) & 15);
+  const bool replaceAlpha = alpha && (flags & GX_AURORA_POKE_DST_ALPHA);
+  const auto draw = [&](u32 argb, bool rgb, bool a, GXBlendMode type, GXLogicOp logic) {
+    switch (logic_source(type, logic)) {
+    case LogicSource::Inverse: argb = ~argb; break;
+    case LogicSource::Ones: argb = 0xffffffffu; break;
+    default: break;
+    }
+    u8 r = argb >> 16, g = argb >> 8, b = argb, opacity = argb >> 24;
+    if (g_gxState.pixelFmt == GX_PF_RGBA6_Z24) {
+      constexpr int offsets[2][2] = {{0, 2}, {3, 1}};
+      const int dither = flags & GX_AURORA_POKE_DITHER ? offsets[y & 1][x & 1] : -1;
+      r = poke_channel(r, 6, dither);
+      g = poke_channel(g, 6, dither);
+      b = poke_channel(b, 6, dither);
+      if (type == GX_BM_NONE) opacity = poke_channel(opacity, 6);
+    } else if (g_gxState.pixelFmt == GX_PF_RGB565_Z16) {
+      r = poke_channel(r, 5);
+      g = poke_channel(g, 6);
+      b = poke_channel(b, 5);
+    }
+
+    // a full staging buffer falls back to one scissored triangle.
+    const bool batch = gfx::draw_space_available(sizeof(gfx::clear::PokeInstance), 0, 0, 0, 0);
+    gfx::clear::PipelineConfig config{.clearColor = rgb, .clearAlpha = a, .clearDepth = false, .instances = batch};
+    config.blendMode = type;
+    if (type == GX_BM_BLEND) {
+      config.srcFactor = efb_blend_factor(static_cast<GXBlendFactor>((blend >> 2) & 7), hasAlpha);
+      config.dstFactor = efb_blend_factor(static_cast<GXBlendFactor>((blend >> 5) & 7), hasAlpha);
+    }
+    if (type == GX_BM_LOGIC) config.logicOp = logic;
+    gfx::clear::DrawData data{.pipeline = gfx::pipeline_ref(config),
+                              .color = {r / 255.0, g / 255.0, b / 255.0, opacity / 255.0}, .rect = rect};
+    if (batch) {
+      const auto edge = [](s32 position, u32 size) { return static_cast<u16>((position * 65535u + size / 2) / size); };
+      const gfx::clear::PokeInstance pixel{
+          {edge(rect.x, targetWidth), edge(rect.y, targetHeight), edge(rect.x + rect.width, targetWidth),
+           edge(rect.y + rect.height, targetHeight)}, {r, g, b, opacity}};
+      data.instances = gfx::push_verts(reinterpret_cast<const u8*>(&pixel), sizeof(pixel), 4);
+    } else if (type != GX_BM_NONE) {
+      data.singleColor = r | (u32(g) << 8) | (u32(b) << 16) | (u32(opacity) << 24);
+    }
+    gfx::push_draw_command(data);
+  };
+  if (color || !replaceAlpha) {
+    if (inverts_destination(mode, op)) draw(0xffffffffu, color, alpha && !replaceAlpha, GX_BM_LOGIC, GX_LO_INV);
+    draw(value, color, alpha && !replaceAlpha, mode, op);
+  }
+  // preserve the source alpha for rgb blending, then replace only the stored alpha.
+  if (replaceAlpha) draw(u32(dstAlpha) << 24, false, true, GX_BM_NONE, GX_LO_COPY);
 }
 
 static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept {
@@ -1407,6 +1465,7 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
         .znear = nearZ,
         .zfar = farZ,
     });
+    g_gxState.renderViewportOverride = true;
   } else if (subCmd == GX_AURORA_LOAD_SCISSOR_RENDER) {
     const s32 left = reader.read<s32>();
     const s32 top = reader.read<s32>();
@@ -1437,7 +1496,11 @@ ByteReader handle_aurora(ByteReader reader) noexcept {
     const u16 x = reader.read<u16>();
     const u16 y = reader.read<u16>();
     const u32 value = reader.read<u32>();
-    poke_efb(x, y, value, reader.read<u8>() != 0);
+    const u8 flags = reader.read<u8>();
+    const u16 blend = flags & GX_AURORA_POKE_BLEND ? reader.read<u16>() : 0;
+    const u8 dstAlpha = flags & GX_AURORA_POKE_DST_ALPHA ? reader.read<u8>() : 0;
+    const auto func = flags & GX_AURORA_POKE_Z_COMPARE ? static_cast<GXCompare>(reader.read<u8>()) : GX_ALWAYS;
+    poke_efb(x, y, value, flags, blend, dstAlpha, func);
   } else if (subCmd == GX_AURORA_VERTEX_OWNER) {
     g_gxState.vertexOwner = reader.read<u64>();
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {

@@ -63,32 +63,29 @@ Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
   return {width, height, tex.texObj.lod_bias() + vpBias, 0.0f};
 }
 
-void color_arg_reg_info(GXTevColorArg arg, const TevStage& stage, ShaderInfo& info) {
+struct TevWrites {
+  std::bitset<MaxTevRegs> color;
+  std::bitset<MaxTevRegs> alpha;
+};
+
+void color_arg_reg_info(GXTevColorArg arg, const TevStage& stage, const TevWrites& written, ShaderInfo& info) {
   switch (arg) {
   case GX_CC_CPREV:
   case GX_CC_APREV:
-    if (!info.writesTevReg.test(GX_TEVPREV)) {
-      info.loadsTevReg.set(GX_TEVPREV);
-    }
-    break;
   case GX_CC_C0:
   case GX_CC_A0:
-    if (!info.writesTevReg.test(GX_TEVREG0)) {
-      info.loadsTevReg.set(GX_TEVREG0);
-    }
-    break;
   case GX_CC_C1:
   case GX_CC_A1:
-    if (!info.writesTevReg.test(GX_TEVREG1)) {
-      info.loadsTevReg.set(GX_TEVREG1);
-    }
-    break;
   case GX_CC_C2:
-  case GX_CC_A2:
-    if (!info.writesTevReg.test(GX_TEVREG2)) {
-      info.loadsTevReg.set(GX_TEVREG2);
+  case GX_CC_A2: {
+    // color selectors alternate between rgb and alpha for each register.
+    const auto reg = arg / 2;
+    const auto& components = (arg & 1) ? written.alpha : written.color;
+    if (!components.test(reg)) {
+      info.loadsTevReg.set(reg);
     }
     break;
+  }
   case GX_CC_TEXC:
   case GX_CC_TEXA:
     if (stage.texMapId != GX_TEXMAP_NULL) {
@@ -143,26 +140,14 @@ void color_arg_reg_info(GXTevColorArg arg, const TevStage& stage, ShaderInfo& in
   }
 }
 
-void alpha_arg_reg_info(GXTevAlphaArg arg, const TevStage& stage, ShaderInfo& info) {
+void alpha_arg_reg_info(GXTevAlphaArg arg, const TevStage& stage, const TevWrites& written, ShaderInfo& info) {
   switch (arg) {
   case GX_CA_APREV:
-    if (!info.writesTevReg.test(GX_TEVPREV)) {
-      info.loadsTevReg.set(GX_TEVPREV);
-    }
-    break;
   case GX_CA_A0:
-    if (!info.writesTevReg.test(GX_TEVREG0)) {
-      info.loadsTevReg.set(GX_TEVREG0);
-    }
-    break;
   case GX_CA_A1:
-    if (!info.writesTevReg.test(GX_TEVREG1)) {
-      info.loadsTevReg.set(GX_TEVREG1);
-    }
-    break;
   case GX_CA_A2:
-    if (!info.writesTevReg.test(GX_TEVREG2)) {
-      info.loadsTevReg.set(GX_TEVREG2);
+    if (!written.alpha.test(arg)) {
+      info.loadsTevReg.set(arg);
     }
     break;
   case GX_CA_TEXA:
@@ -266,27 +251,20 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
+  TevWrites written;
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
-    // Color pass
-    color_arg_reg_info(stage.colorPass.a, stage, info);
-    color_arg_reg_info(stage.colorPass.b, stage, info);
-    color_arg_reg_info(stage.colorPass.c, stage, info);
-    color_arg_reg_info(stage.colorPass.d, stage, info);
-    info.writesTevReg.set(stage.colorOp.outReg);
-
-    // Alpha pass
-    alpha_arg_reg_info(stage.alphaPass.a, stage, info);
-    alpha_arg_reg_info(stage.alphaPass.b, stage, info);
-    alpha_arg_reg_info(stage.alphaPass.c, stage, info);
-    alpha_arg_reg_info(stage.alphaPass.d, stage, info);
-    if (!info.writesTevReg.test(stage.alphaOp.outReg)) {
-      // If we're writing alpha to a register that's not been
-      // written to in the shader, load from uniform buffer
-      info.loadsTevReg.set(stage.alphaOp.outReg);
-      info.writesTevReg.set(stage.alphaOp.outReg);
+    // both passes read the old register values before either writes.
+    for (auto arg : {stage.colorPass.a, stage.colorPass.b, stage.colorPass.c, stage.colorPass.d}) {
+      color_arg_reg_info(arg, stage, written, info);
     }
+    for (auto arg : {stage.alphaPass.a, stage.alphaPass.b, stage.alphaPass.c, stage.alphaPass.d}) {
+      alpha_arg_reg_info(arg, stage, written, info);
+    }
+    written.color.set(stage.colorOp.outReg);
+    written.alpha.set(stage.alphaOp.outReg);
   }
+  info.writesTevReg = written.color | written.alpha;
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
     const bool usesTevTexCoord = tev_stage_uses_coord_state(config, i);
@@ -487,42 +465,14 @@ bool uses_texture_sample(const TevStage& stage) noexcept {
          a.c == GX_CA_TEXA || a.d == GX_CA_TEXA;
 }
 
-bool TevNormalized::test(GXTevColorArg arg) const noexcept {
-  switch (arg) {
-  case GX_CC_CPREV:
-    return color[GX_TEVPREV];
-  case GX_CC_APREV:
-    return alpha[GX_TEVPREV];
-  case GX_CC_C0:
-    return color[GX_TEVREG0];
-  case GX_CC_A0:
-    return alpha[GX_TEVREG0];
-  case GX_CC_C1:
-    return color[GX_TEVREG1];
-  case GX_CC_A1:
-    return alpha[GX_TEVREG1];
-  case GX_CC_C2:
-    return color[GX_TEVREG2];
-  case GX_CC_A2:
-    return alpha[GX_TEVREG2];
-  default:
-    return true;
+u32 pack_tev_op(const TevOp& op) noexcept {
+  if (op.op > GX_TEV_SUB && (op.op < GX_TEV_COMP_R8_GT || op.op > GX_TEV_COMP_RGB8_EQ)) {
+    UNLIKELY FATAL("unimplemented tev op {}", underlying(op.op));
   }
-}
-
-bool TevNormalized::test(GXTevAlphaArg arg) const noexcept {
-  switch (arg) {
-  case GX_CA_APREV:
-    return alpha[GX_TEVPREV];
-  case GX_CA_A0:
-    return alpha[GX_TEVREG0];
-  case GX_CA_A1:
-    return alpha[GX_TEVREG1];
-  case GX_CA_A2:
-    return alpha[GX_TEVREG2];
-  default:
-    return true;
+  if (op.bias >= GX_MAX_TEVBIAS || op.scale >= GX_MAX_TEVSCALE) {
+    UNLIKELY FATAL("invalid tev bias {} or scale {}", underlying(op.bias), underlying(op.scale));
   }
+  return u32{op.op} | (u32{op.bias} << 4) | (u32{op.scale} << 6) | (u32{op.clamp} << 8) | (u32{op.outReg} << 9);
 }
 
 namespace {

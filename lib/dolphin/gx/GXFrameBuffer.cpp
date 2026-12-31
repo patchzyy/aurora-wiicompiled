@@ -259,19 +259,24 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   auto& current = g_gxState.copyTextures[dest];
   current.width = width;
   current.height = height;
-  current.pixelFormat = g_gxState.pixelFmt;
+  constexpr u32 intensityAndAuto = (1u << 15) | (1u << 16);
+  const gfx::ResolveOptions options{
+      .copyFilter = copy_filter_taps(),
+      .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
+      .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
+      .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
+      .gamma = (copyControl >> 7) & 3u,
+      .convertToYuv = (texCopyFmt == GX_TF_RGBA8 || texCopyFmt == GX_TF_Z24X8) &&
+                      (copyControl & intensityAndAuto) == intensityAndAuto,
+  };
+  // filtered and converted bytes already include the source precision.
+  current.quantizeRgba6 = g_gxState.pixelFmt == GX_PF_RGBA6_Z24 && !options.quantizeBeforeCopy(g_gxState.pixelFmt);
 
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
   gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
-                         clear_depth_value(), texCopyFmt, g_gxState.pixelFmt,
-                         {
-                             .copyFilter = copy_filter_taps(),
-                             .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
-                             .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
-                             .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
-                         });
+                         clear_depth_value(), texCopyFmt, g_gxState.pixelFmt, options);
   const bool depth = is_depth_format(texCopyFmt);
   const bool cleared = clears_efb(src, clearColor, clearAlpha, clearDepth);
   const std::array<u32, 3> kind{width, height, static_cast<u32>(texCopyFmt)};
@@ -490,18 +495,22 @@ void GXCopyDisp(void* dest, GXBool clear) {
   __gx->bpSent = 0;
 }
 
-void GXCopyTex(void* dest, GXBool clear) {
+void AuroraCopyTexWithControl(void* dest, u32 control) {
   GX_WRITE_AURORA(GX_AURORA_LOAD_COPY_DEST);
   GX_WRITE_U64(reinterpret_cast<u64>(dest));
 
+  // keep the copy trigger with its host pointer and dimensions.
+  GX_WRITE_U8(0x61);
+  GX_WRITE_U32(0x52000000u | (control & 0x00ffffffu & ~(1u << 14)));
+  read_back_probe(dest);
+  aurora::gx::fifo::publish();
+}
+
+void GXCopyTex(void* dest, GXBool clear) {
   SET_REG_FIELD(0, __gx->cpTex, 1, 11, clear != GX_FALSE);
   SET_REG_FIELD(0, __gx->cpTex, 1, 14, 0);
   SET_REG_FIELD(0, __gx->cpTex, 8, 24, 0x52);
-  // keep the copy trigger with its host pointer and dimensions.
-  GX_WRITE_U8(0x61);
-  GX_WRITE_U32(__gx->cpTex);
-  read_back_probe(dest);
-  aurora::gx::fifo::publish();
+  AuroraCopyTexWithControl(dest, __gx->cpTex);
 }
 
 static u32 getXfbLines(u32 height, u32 scale) {

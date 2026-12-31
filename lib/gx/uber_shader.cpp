@@ -2,6 +2,7 @@
 
 #include "../webgpu/gpu.hpp"
 #include "shader_common.hpp"
+#include "../gfx/efb_wgsl.hpp"
 #include "shader_module_cache.hpp"
 
 #include <algorithm>
@@ -36,6 +37,7 @@ static_assert(UberConfigWords == CfgStages + CfgStageWords * MaxTevStages && Ube
 
 constexpr u32 SwapIdentity = 0xE4;
 constexpr u32 KonstRgb = 4;
+constexpr u32 KonstLiteral = 5;
 
 enum class TexgenType : u8 { Projected, Affine, Srtg, Emboss };
 enum class TexgenSource : u8 { Default, TexCoord, Position, Vector, Color };
@@ -205,28 +207,18 @@ u32 pack_swap(const TevSwap& swap) noexcept {
   return FieldWriter{}.put(swap.red, 2).put(swap.green, 2).put(swap.blue, 2).put(swap.alpha, 2);
 }
 
-// either a constant in eighths, or a konst color in the uniform block and the component to replicate.
+// low byte holds the literal or the uniform offset. the high nibble selects the source.
 u32 pack_konst(u32 sel, bool alpha, const UniformLayout& layout) noexcept {
   if (sel <= GX_TEV_KCSEL_1_8) {
-    return FieldWriter{}.put(0, 8).put(8 - sel, 4);
+    return FieldWriter{}.put(TevKonstValues[sel], 8).put(KonstLiteral, 4);
   }
   // unsourced selectors read as zero on hardware.
   if (sel < (alpha ? u32{GX_TEV_KASEL_K0_R} : u32{GX_TEV_KCSEL_K0}) || sel > GX_TEV_KCSEL_K3_A) {
-    return 0;
+    return FieldWriter{}.put(0, 8).put(KonstLiteral, 4);
   }
   return FieldWriter{}
       .put(layout.kcolors[sel % MaxKColors], 8)
       .put(sel < GX_TEV_KCSEL_K0_R ? KonstRgb : (sel - GX_TEV_KCSEL_K0_R) / MaxKColors, 4);
-}
-
-u32 pack_tev_op(const TevOp& op) noexcept {
-  if (op.op > GX_TEV_SUB && (op.op < GX_TEV_COMP_R8_GT || op.op > GX_TEV_COMP_RGB8_EQ)) {
-    UNLIKELY FATAL("unimplemented tev op {}", underlying(op.op));
-  }
-  if (op.bias >= GX_MAX_TEVBIAS || op.scale >= GX_MAX_TEVSCALE) {
-    UNLIKELY FATAL("invalid tev bias {} or scale {}", underlying(op.bias), underlying(op.scale));
-  }
-  return FieldWriter{}.put(op.op, 4).put(op.bias, 2).put(op.scale, 2).put(op.clamp, 1).put(op.outReg, 2);
 }
 
 // coordinates wrap to a power of two in S17.7 texels. 16 bits that sign-extend to a mask keeping everything, a wrapped
@@ -248,8 +240,7 @@ u32 wrap_mask(GXIndTexWrap wrap) noexcept {
   }
 }
 
-void pack_tev_stage(u32* out, const ShaderConfig& config, const UniformLayout& layout, const TevNormalized& normalized,
-                    u32 idx) noexcept {
+void pack_tev_stage(u32* out, const ShaderConfig& config, const UniformLayout& layout, u32 idx) noexcept {
   const auto& stage = config.tevStages[idx];
   const auto& color = stage.colorPass;
   const auto& alpha = stage.alphaPass;
@@ -316,16 +307,9 @@ void pack_tev_stage(u32* out, const ShaderConfig& config, const UniformLayout& l
                .put(alpha_input(alpha.c), 4)
                .put(alpha_input(alpha.d), 4);
 
-  // d never wraps
   out[1] = FieldWriter{}
                .put(pack_tev_op(stage.colorOp), 11)
                .put(pack_tev_op(stage.alphaOp), 11)
-               .put(!normalized.test(color.a), 1)
-               .put(!normalized.test(color.b), 1)
-               .put(!normalized.test(color.c), 1)
-               .put(!normalized.test(alpha.a), 1)
-               .put(!normalized.test(alpha.b), 1)
-               .put(!normalized.test(alpha.c), 1)
                .put(samples, 1)
                .put(usesCoordState, 1)
                .put(underlying(raster), 2);
@@ -346,7 +330,6 @@ void pack_tev_stage(u32* out, const ShaderConfig& config, const UniformLayout& l
     UNLIKELY FATAL("unhandled indirect format {}", underlying(stage.indTexFormat));
   }
   static constexpr std::array<u32, GX_MAX_ITFORMAT> FormatShifts{0, 3, 4, 5};
-  static constexpr std::array<u32, GX_MAX_ITFORMAT> BumpMasks{0xF8, 0xE0, 0xF0, 0xF8};
   auto matrix = IndirectMatrix::None;
   u32 matrixIdx = 0;
   if (hasIndStage) {
@@ -371,7 +354,7 @@ void pack_tev_stage(u32* out, const ShaderConfig& config, const UniformLayout& l
                .put(stage.indTexAddPrev, 1)
                .put(hasTexCoord, 1)
                .put(stage.indTexAlphaSel, 2)
-               .put(BumpMasks[stage.indTexFormat], 8);
+               .put(BumpShifts[stage.indTexFormat], 3);
   if (usesCoordState) {
     out[5] = FieldWriter{}.put(wrap_mask(stage.indTexWrapS), 16).put(wrap_mask(stage.indTexWrapT), 16);
   }
@@ -421,7 +404,8 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
                        .put(config.lineMode, 2)
                        .put(info.sampledTexCoords.to_ulong(), 8)
                        .put(info.lightingEnabled, 1)
-                       .put(config.attrs[GX_VA_NRM].attrType != GX_NONE, 1);
+                       .put(config.attrs[GX_VA_NRM].attrType != GX_NONE, 1)
+                       .put(config.clipDisabled, 1);
   out[CfgVertexOffsets] =
       FieldWriter{}.put(layout.proj, 8).put(layout.posTexMtxs, 8).put(layout.nrmMtxs, 8).put(layout.ptTexMtxs, 8);
   out[CfgSharedOffsets] = FieldWriter{}
@@ -461,12 +445,8 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
     }
   }
 
-  TevNormalized normalized;
   for (u32 i = 0; i < stageCount; ++i) {
-    const auto& stage = config.tevStages[i];
-    pack_tev_stage(&out[CfgStages + i * CfgStageWords], config, layout, normalized, i);
-    normalized.color[stage.colorOp.outReg] = stage.colorOp.clamp;
-    normalized.alpha[stage.alphaOp.outReg] = stage.alphaOp.clamp;
+    pack_tev_stage(&out[CfgStages + i * CfgStageWords], config, layout, i);
   }
 
   const auto& lastStage = config.tevStages[stageCount - 1];
@@ -476,8 +456,7 @@ UberConfig build_uber_config(const ShaderConfig& config, const ShaderInfo& info)
                          .put(info.usedIndStages.to_ulong(), 4)
                          .put(lastStage.colorOp.outReg, 2)
                          .put(lastStage.alphaOp.outReg, 2)
-                         .put(!normalized.color[lastStage.colorOp.outReg], 1)
-                         .put(!normalized.alpha[lastStage.alphaOp.outReg], 1)
+                         .put(0, 2)
                          .put(config.forceAlphaOne, 1)
                          .put(underlying(fog_curve(config.fogType)), 3)
                          .put((config.fogType & 0x08) != 0, 1)
@@ -769,7 +748,7 @@ fn vs_main(
     @builtin(instance_index) iidx: u32
 ) -> VertexOutput {
   var out: VertexOutput;
-  // stride 8, line mode 2, live texgens 8, lit 1, has normals 1
+  // stride 8, line mode 2, live texgens 8, lit 1, has normals 1, clip disabled 1
   let flags = cfg(cfg_vertex);
   let vtx_stride = field(flags, 0u, 8u);
   let line_mode = field(flags, 8u, 2u);
@@ -903,20 +882,20 @@ fn vs_main(
 )""";
 
 constexpr std::string_view UberFragmentSource = R"""(
-var<private> tev_prev: vec4f;
-var<private> tev_reg0: vec4f;
-var<private> tev_reg1: vec4f;
-var<private> tev_reg2: vec4f;
+var<private> tev_prev: vec4i;
+var<private> tev_reg0: vec4i;
+var<private> tev_reg1: vec4i;
+var<private> tev_reg2: vec4i;
 
-fn tev_initial(offset: u32) -> vec4f {
+fn tev_initial(offset: u32) -> vec4i {
   if (offset == 0u) {
-    return vec4f(0.0);
+    return vec4i(0);
   }
-  return uniform_vec4(offset);
+  return tev_channels(uniform_vec4(offset));
 }
 
-fn tev_register(idx: u32) -> vec4f {
-  var value: vec4f;
+fn tev_register(idx: u32) -> vec4i {
+  var value: vec4i;
   switch (idx) {
     case 0u { value = tev_prev; }
     case 1u { value = tev_reg0; }
@@ -939,74 +918,37 @@ fn swizzle(v: vec4f, swap: u32) -> vec4f {
   return value;
 }
 
-// konst fields: uniform offset 8, component 4. without an offset the component is a constant in eighths.
-fn tev_konst(sel: u32) -> vec4f {
-  let offset = field(sel, 0u, 8u);
+fn tev_konst(sel: u32) -> vec4i {
+  let source = field(sel, 0u, 8u);
   let component = field(sel, 8u, 4u);
-  var value = vec4f(f32(component) * 0.125);
-  if (offset != 0u) {
-    value = uniform_vec4(offset);
-    if (component != konst_rgb) {
-      value = vec4f(pick(value, component));
-    }
+  if (component == konst_literal) {
+    return vec4i(i32(source));
   }
-  return value;
+  var value = uniform_vec4(source);
+  if (component != konst_rgb) {
+    value = vec4f(pick(value, component));
+  }
+  return tev_channels(value);
 }
 
 // `arg` is a GXTevColorArg: sources come in pairs of color and replicated alpha
-fn tev_source(arg: u32, tex: vec4f, ras: vec4f, konst: vec4f) -> vec4f {
+fn tev_source(arg: u32, tex: vec4i, ras: vec4i, konst: vec4i) -> vec4i {
   let odd = (arg & 1u) != 0u;
-  var value: vec4f;
+  var value: vec4i;
   switch (arg >> 1u) {
     case 4u { value = tex; }
     case 5u { value = ras; }
-    case 6u { value = vec4f(select(1.0, 0.5, odd)); }
-    case 7u { value = select(konst, vec4f(0.0), odd); }
+    case 6u { value = vec4i(select(255, 128, odd)); }
+    case 7u { value = select(konst, vec4i(0), odd); }
     default { value = tev_register(arg >> 1u); }
   }
   return value;
 }
 
-fn tev_input(color_arg: u32, alpha_arg: u32, tex: vec4f, ras: vec4f, konst: vec4f) -> vec4f {
+fn tev_input(color_arg: u32, alpha_arg: u32, tex: vec4i, ras: vec4i, konst: vec4i) -> vec4i {
   let color = tev_source(color_arg, tex, ras, konst);
   let alpha = tev_source(alpha_arg, tex, ras, konst).a;
-  return vec4f(select(color.rgb, color.aaa, (color_arg & 1u) != 0u), alpha);
-}
-
-fn tev_wrap(v: vec4f, color: bool, alpha: bool) -> vec4f {
-  return select(v, tev_overflow_vec4f(v), vec4<bool>(color, color, color, alpha));
-}
-
-fn tev_compare(op: u32, a: vec3f, b: vec3f) -> vec3<bool> {
-  var lhs: vec3f;
-  var rhs: vec3f;
-  switch ((op >> 1u) & 3u) {
-    case 0u {
-      lhs = vec3f(round(a.r * 255.0));
-      rhs = vec3f(round(b.r * 255.0));
-    }
-    case 1u {
-      lhs = vec3f(round(dot(a.rg * 255.0, vec2f(1.0, 256.0))));
-      rhs = vec3f(round(dot(b.rg * 255.0, vec2f(1.0, 256.0))));
-    }
-    case 2u {
-      lhs = vec3f(round(dot(a * 255.0, vec3f(1.0, 256.0, 65536.0))));
-      rhs = vec3f(round(dot(b * 255.0, vec3f(1.0, 256.0, 65536.0))));
-    }
-    default {
-      lhs = round(a * 255.0);
-      rhs = round(b * 255.0);
-    }
-  }
-  return select(lhs > rhs, lhs == rhs, vec3<bool>((op & 1u) != 0u));
-}
-
-fn tev_bias(bias: u32) -> f32 {
-  return select(select(0.0, 0.5, bias == 1u), -0.5, bias == 2u);
-}
-
-fn tev_scale(scale: u32) -> f32 {
-  return select(select(1.0, 2.0, scale == 1u), select(4.0, 0.5, scale == 3u), scale >= 2u);
+  return vec4i(select(color.rgb, color.aaa, (color_arg & 1u) != 0u), alpha);
 }
 
 fn texcoord_uv(in: VertexOutput, idx: u32, projected: bool) -> vec2f {
@@ -1024,7 +966,7 @@ fn texcoord_fixed(in: VertexOutput, idx: u32, projected: bool, coord_scales: u32
 }
 
 // indirect words: format shift 3, bias s/t/u 3, 8-bit format 1, stage 2, matrix kind 2, matrix 2, add previous 1,
-// has a texcoord 1, bump component 2, bump mask 8
+// has a texcoord 1, bump component 2, bump shift 3
 fn indirect_coord(desc: u32, wraps: u32, fixed_uv: vec2i, ind: vec3f, ind_mtxs: u32, previous: vec2i) -> vec2i {
   var coord = fixed_uv & vec2i(bitcast<i32>(wraps << 16u) >> 16u, bitcast<i32>(wraps) >> 16u);
   let mtx_kind = field(desc, 9u, 2u);
@@ -1073,7 +1015,7 @@ fn alpha_test(compare: u32, value: u32, reference: u32) -> bool {
 // everything up to the combined color in `prev`. sampling needs uniform control flow, so branches and loops here may
 // only depend on the config and never on an interpolated or sampled value.
 constexpr std::string_view UberFragmentMain = R"""(
-  // stages 5, indirect stages 4, color register 2, alpha register 2, color wraps 1, alpha wraps 1, force alpha 1,
+  // stages 5, indirect stages 4, color register 2, alpha register 2, reserved 2, force alpha 1,
   // fog curve 3, orthographic 1, fog range 1, z texture adds 1, z texture format 2, alpha test 1
   let flags = cfg(cfg_fragment);
   let stage_count = field(flags, 0u, 5u);
@@ -1118,14 +1060,14 @@ constexpr std::string_view UberFragmentMain = R"""(
   for (var i = 0u; i < stage_count; i++) {
     let base = cfg_stages + i * cfg_stage_words;
     let args = cfg(base);
-    // color and alpha op 11 each (op 4, bias 2, scale 2, clamp 1, register 2), wrap color a/b/c and alpha a/b/c 6,
+    // color and alpha op 11 each (op 4, bias 2, scale 2, clamp 1, register 2),
     // samples 1, uses the coordinate state 1, raster input 2
     let ops = cfg(base + 1u);
     let konsts = cfg(base + 2u);
     // texcoord 3, projected 1, texture 3, texture size 8, texture swap 8, raster swap 8
     let tex = cfg(base + 3u);
-    let uses_coord = flag(ops, 29u);
-    let ras_input = field(ops, 30u, 2u);
+    let uses_coord = flag(ops, 23u);
+    let ras_input = field(ops, 24u, 2u);
 
     var indirect = 0u;
     var ind: vec3f;
@@ -1145,7 +1087,7 @@ constexpr std::string_view UberFragmentMain = R"""(
       }
       tev_coord = indirect_coord(indirect, cfg(base + 5u), fixed_uv, ind, ind_mtxs, tev_coord);
     }
-    if (flag(ops, 28u)) {
+    if (flag(ops, 22u)) {
       let size_bias = uniform_vec4(field(tex, 7u, 8u));
       var uv: vec2f;
       if (uses_coord) {
@@ -1156,53 +1098,29 @@ constexpr std::string_view UberFragmentMain = R"""(
       texel = sample_texture(field(tex, 4u, 3u), uv, size_bias.z);
     }
 
-    let tex_color = swizzle(texel, field(tex, 15u, 8u));
-    var ras_color: vec4f;
+    let tex_color = tev_channels(swizzle(texel, field(tex, 15u, 8u)));
+    var raster: vec4f;
     if (ras_input >= 2u) {
       let bump = pick(vec4f(0.0, ind), field(indirect, 15u, 2u));
-      let alpha = f32(u32(bump) & field(indirect, 17u, 8u)) / 255.0;
-      ras_color = vec4f(select(alpha, alpha * (255.0 / 248.0), ras_input == 3u));
+      let alpha = tev_bump_alpha(bump, field(indirect, 17u, 3u), ras_input == 3u);
+      raster = vec4f(f32(alpha) / 255.0);
     } else {
-      ras_color = swizzle(select(in.cc0, in.cc1, ras_input == 1u), field(tex, 23u, 8u));
+      raster = swizzle(select(in.cc0, in.cc1, ras_input == 1u), field(tex, 23u, 8u));
     }
-    let konst = vec4f(tev_konst(field(konsts, 0u, 12u)).rgb, tev_konst(field(konsts, 12u, 12u)).a);
+    let ras_color = tev_channels(raster);
+    let konst = vec4i(tev_konst(field(konsts, 0u, 12u)).rgb, tev_konst(field(konsts, 12u, 12u)).a);
 
-    var a = tev_input(field(args, 0u, 4u), field(args, 16u, 4u), tex_color, ras_color, konst);
-    var b = tev_input(field(args, 4u, 4u), field(args, 20u, 4u), tex_color, ras_color, konst);
-    var c = tev_input(field(args, 8u, 4u), field(args, 24u, 4u), tex_color, ras_color, konst);
+    let a = tev_input(field(args, 0u, 4u), field(args, 16u, 4u), tex_color, ras_color, konst);
+    let b = tev_input(field(args, 4u, 4u), field(args, 20u, 4u), tex_color, ras_color, konst);
+    let c = tev_input(field(args, 8u, 4u), field(args, 24u, 4u), tex_color, ras_color, konst);
     let d = tev_input(field(args, 12u, 4u), field(args, 28u, 4u), tex_color, ras_color, konst);
-    if (field(ops, 22u, 6u) != 0u) {
-      a = tev_wrap(a, flag(ops, 22u), flag(ops, 25u));
-      b = tev_wrap(b, flag(ops, 23u), flag(ops, 26u));
-      c = tev_wrap(c, flag(ops, 24u), flag(ops, 27u));
-    }
-
-    let color_op = field(ops, 0u, 4u);
-    let alpha_op = field(ops, 11u, 4u);
-    let direction = vec4f(vec3f(select(1.0, -1.0, color_op == 1u)), select(1.0, -1.0, alpha_op == 1u));
-    let bias = vec4f(vec3f(tev_bias(field(ops, 4u, 2u))), tev_bias(field(ops, 15u, 2u)));
-    let scale = vec4f(vec3f(tev_scale(field(ops, 6u, 2u))), tev_scale(field(ops, 17u, 2u)));
-    var result = (direction * mix(a, b, c) + d + bias) * scale;
-    if (color_op >= 8u) {
-      result = vec4f(select(vec3f(0.0), c.rgb, tev_compare(color_op, a.rgb, b.rgb)) + d.rgb, result.a);
-    }
-    if (alpha_op >= 8u) {
-      // packed alpha comparisons use color A/B, only the 8-bit alpha ones use alpha A/B.
-      let alpha_inputs = alpha_op >= 14u;
-      let passed = tev_compare(alpha_op, select(a.rgb, a.aaa, alpha_inputs), select(b.rgb, b.aaa, alpha_inputs)).x;
-      result.a = select(0.0, c.a, passed) + d.a;
-    }
-    let color_clamp = flag(ops, 8u);
-    let alpha_clamp = flag(ops, 19u);
-    let low = vec4f(vec3f(select(-4.0, 0.0, color_clamp)), select(-4.0, 0.0, alpha_clamp));
-    let high = vec4f(vec3f(select(4.0, 1.0, color_clamp)), select(4.0, 1.0, alpha_clamp));
-    result = clamp(result, low, high);
+    let result = tev_combine(a, b, c, d, field(ops, 0u, 9u), field(ops, 11u, 9u));
 
     switch (field(ops, 9u, 2u)) {
-      case 0u { tev_prev = vec4f(result.rgb, tev_prev.a); }
-      case 1u { tev_reg0 = vec4f(result.rgb, tev_reg0.a); }
-      case 2u { tev_reg1 = vec4f(result.rgb, tev_reg1.a); }
-      default { tev_reg2 = vec4f(result.rgb, tev_reg2.a); }
+      case 0u { tev_prev = vec4i(result.rgb, tev_prev.a); }
+      case 1u { tev_reg0 = vec4i(result.rgb, tev_reg0.a); }
+      case 2u { tev_reg1 = vec4i(result.rgb, tev_reg1.a); }
+      default { tev_reg2 = vec4i(result.rgb, tev_reg2.a); }
     }
     switch (field(ops, 20u, 2u)) {
       case 0u { tev_prev.a = result.a; }
@@ -1211,7 +1129,7 @@ constexpr std::string_view UberFragmentMain = R"""(
       default { tev_reg2.a = result.a; }
     }
   }
-  var prev = vec4f(tev_register(field(flags, 9u, 2u)).rgb, tev_register(field(flags, 11u, 2u)).a);
+  var prev = tev_output(tev_register(field(flags, 9u, 2u)).rgb, tev_register(field(flags, 11u, 2u)).a);
 )""";
 
 // needs `fog_depth`
@@ -1242,7 +1160,6 @@ constexpr std::string_view UberFragmentEnd = R"""(
     prev = vec4f(mix(prev.rgb, fog_color, clamp(density, 0.0, 1.0)), prev.a);
   }
 
-  prev = tev_wrap(prev, flag(flags, 13u), flag(flags, 14u));
 
   if (flag(flags, 24u)) {
     // compare 3, reference 8, compare 3, reference 8, op 2
@@ -1278,6 +1195,7 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
     source += "enable dual_source_blending;\n";
   }
   source += SharedShaderSource;
+  source += gfx::efb_wgsl::z24();
   const auto constant = [&](std::string_view name, u32 value) {
     source += fmt::format("const {} = {}u;\n", name, value);
   };
@@ -1301,6 +1219,7 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   constant("attr_nrm", GX_VA_NRM);
   constant("swap_identity", SwapIdentity);
   constant("konst_rgb", KonstRgb);
+  constant("konst_literal", KonstLiteral);
   source += fmt::format("const reversed_z = {};\nconst writes_normal = {};\n", UseReversedZ, writesNormal);
 
   source +=
@@ -1314,10 +1233,15 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   if (writesNormal) {
     source += fmt::format("    @location({}) mv_nrm: vec3f,\n", MaxTexCoord + 2);
   }
+  source += fmt::format("    @location({}) depth_clip: vec3f,\n", MaxTexCoord + 2 + writesNormal);
   source += "};\n";
 
   source += UberCommonSource;
   source += UberVertexSource;
+  source += "  if (flag(flags, 20u)) {\n"
+            "    out.depth_clip = depth_clip_data(out.pos);\n"
+            "    out.pos = unclipped_position(out.pos);\n"
+            "  }\n";
   if (writesNormal) {
     source += "  if (has_normals) {\n    out.mv_nrm = mv_nrm;\n  }\n";
   }
@@ -1342,28 +1266,32 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
   source += output.declaration;
   source += fmt::format("\n@fragment\nfn fs_main(in: VertexOutput) -> {} {{", output.type);
   source += UberFragmentMain;
+  source += "  let clip_disabled = flag(cfg(cfg_vertex), 20u);\n"
+            "  if (clip_disabled) { reject_outside_depth(in.depth_clip.yz); }\n";
   if (key.writesDepth) {
     source += fmt::format(
-        "  var depth = in.pos.z;\n"
+        "  var depth = select(in.pos.z, in.depth_clip.x * in.pos.w, clip_disabled);\n"
         "  let plane_offset = field(pixel_offsets, 24u, 8u);\n"
         "  if (plane_offset != 0u) {{\n"
         "    depth = {};\n"
         "  }}\n"
         "  var fog_depth = {};\n"
         "  if (field(pixel_offsets, 8u, 8u) != 0u) {{\n",
-        remapped_depth("uniform_vec4(plane_offset)"), UseReversedZ ? "(1.0 - depth)" : "depth");
+        remapped_depth("uniform_vec4(plane_offset)", "depth"), UseReversedZ ? "(1.0 - depth)" : "depth");
   } else {
     source += fmt::format("  var fog_depth = {};\n", UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z");
     source += "  if (flag(flags, 25u)) {\n";
   }
+  source += fmt::format("  let z_base = select(0u, gx_z24_from_depth({}), flag(flags, 21u));\n",
+                        key.writesDepth ? "depth" : "in.pos.z");
   source +=
-      "  let z_base = select(0u, u32(clamp(fog_depth, 0.0, 1.0) * 16777215.0), flag(flags, 21u));\n"
       "  let z_bias = ubuf[field(pixel_offsets, 8u, 8u)].x;\n"
-      "  let zDepth = z_texture_depth(texel, field(flags, 22u, 2u), z_bias, z_base);\n"
+      "  let zValue = z_texture_value(texel, field(flags, 22u, 2u), z_bias, z_base);\n"
+      "  let zDepth = z_texture_depth(zValue);\n"
       "  fog_depth = zDepth;\n";
   if (key.writesDepth) {
     source += fmt::format("  if (!flag(flags, 25u)) {{\n    depth = {};\n  }}\n",
-                          UseReversedZ ? "1.0 - zDepth" : "zDepth");
+                          UseReversedZ ? "z_texture_depth(0xFFFFFFu - zValue)" : "zDepth");
   }
   source += "  }\n";
   source += UberFragmentEnd;

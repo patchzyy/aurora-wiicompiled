@@ -6,6 +6,7 @@
 #include "gx.hpp"
 #include "gx_fmt.hpp"
 #include "shader_common.hpp"
+#include "../gfx/efb_wgsl.hpp"
 #include "shader_info.hpp"
 #include "shader_module_cache.hpp"
 
@@ -41,14 +42,9 @@ std::string_view chan_comp(GXTevColorChan chan) noexcept {
   }
 }
 
-std::string tev_mask_expr(const std::string& value, u32 mask) {
-  // t_IndTexCoord is already expanded into the 0..255 indirect sample domain.
-  return fmt::format("(f32(u32({}) & 0x{:X}u) / 255.0)", value, mask);
-}
-
-std::string alpha_bump_sel(size_t stageIdx, const ShaderConfig& config, const TevStage& stage) {
+std::string tev_bump(size_t stageIdx, const ShaderConfig& config, const TevStage& stage) {
   if (stage.indTexStage >= config.numIndStages || stage.indTexAlphaSel == GX_ITBA_OFF) {
-    return "0.0";
+    return "0";
   }
 
   std::string baseCoord;
@@ -65,175 +61,113 @@ std::string alpha_bump_sel(size_t stageIdx, const ShaderConfig& config, const Te
     baseCoord = fmt::format("t_IndTexCoord{}.z", underlying(stage.indTexStage));
     break;
   case GX_ITBA_OFF:
-    return "0.0";
+    return "0";
   }
 
-  switch (stage.indTexFormat) {
-    DEFAULT_FATAL("invalid indirect format {} for stage {}", underlying(stage.indTexFormat), stageIdx);
-  case GX_ITF_8:
-    return tev_mask_expr(baseCoord, 0xF8u);
-  case GX_ITF_5:
-    return tev_mask_expr(baseCoord, 0xE0u);
-  case GX_ITF_4:
-    return tev_mask_expr(baseCoord, 0xF0u);
-  case GX_ITF_3:
-    return tev_mask_expr(baseCoord, 0xF8u);
+  if (stage.indTexFormat >= GX_MAX_ITFORMAT) {
+    UNLIKELY FATAL("invalid indirect format {} for stage {}", underlying(stage.indTexFormat), stageIdx);
   }
+  return fmt::format("tev_bump_alpha({}, {}u, {})", baseCoord, BumpShifts[stage.indTexFormat],
+                     stage.channelId == GX_ALPHA_BUMPN);
+}
+
+std::string konst_component(u32 sel) {
+  if (sel < GX_TEV_KCSEL_K0_R || sel > GX_TEV_KCSEL_K3_A) {
+    return "0";
+  }
+  const char channel = "rgba"[(sel - GX_TEV_KCSEL_K0_R) / MaxKColors];
+  return fmt::format("tev_channels(ubuf.kcolor{}).{}", sel % MaxKColors, channel);
 }
 
 std::string color_arg_reg(GXTevColorArg arg, size_t stageIdx, const ShaderConfig& config, const TevStage& stage) {
   switch (arg) {
     DEFAULT_FATAL("invalid color arg {}", underlying(arg));
   case GX_CC_CPREV:
-    return "prev.rgb";
+    return "tevprev.rgb";
   case GX_CC_APREV:
-    return "vec3f(prev.a)";
+    return "vec3i(tevprev.a)";
   case GX_CC_C0:
     return "tevreg0.rgb";
   case GX_CC_A0:
-    return "vec3f(tevreg0.a)";
+    return "vec3i(tevreg0.a)";
   case GX_CC_C1:
     return "tevreg1.rgb";
   case GX_CC_A1:
-    return "vec3f(tevreg1.a)";
+    return "vec3i(tevreg1.a)";
   case GX_CC_C2:
     return "tevreg2.rgb";
   case GX_CC_A2:
-    return "vec3f(tevreg2.a)";
+    return "vec3i(tevreg2.a)";
   case GX_CC_TEXC: {
     if (stage.texMapId == GX_TEXMAP_NULL) {
-      return "vec3f(1.0)";
+      return "vec3i(255)";
     }
 
     CHECK(stage.texMapId >= GX_TEXMAP0 && stage.texMapId <= GX_TEXMAP7, "invalid texture {} for stage {}",
           underlying(stage.texMapId), stageIdx);
     const auto& swap = config.tevSwapTable[stage.tevSwapTex];
-    return fmt::format("sampled{}.{}{}{}", stageIdx, chan_comp(swap.red), chan_comp(swap.green), chan_comp(swap.blue));
+    return fmt::format("tev_channels(sampled{}).{}{}{}", stageIdx, chan_comp(swap.red), chan_comp(swap.green),
+                       chan_comp(swap.blue));
   }
 
   case GX_CC_TEXA: {
     if (stage.texMapId == GX_TEXMAP_NULL) {
-      return "vec3f(1.0)";
+      return "vec3i(255)";
     }
 
     CHECK(stage.texMapId >= GX_TEXMAP0 && stage.texMapId <= GX_TEXMAP7, "invalid texture {} for stage {}",
           underlying(stage.texMapId), stageIdx);
     const auto& swap = config.tevSwapTable[stage.tevSwapTex];
-    return fmt::format("vec3f(sampled{}.{})", stageIdx, chan_comp(swap.alpha));
+    return fmt::format("vec3i(tev_channels(sampled{}).{})", stageIdx, chan_comp(swap.alpha));
   }
 
   case GX_CC_RASC: {
     // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
-      return "vec3f(0.0)";
+      return "vec3i(0)";
     }
 
     if (is_alpha_bump_channel(stage.channelId)) {
-      std::string alpha = alpha_bump_sel(stageIdx, config, stage);
-
-      if (stage.channelId == GX_ALPHA_BUMPN) {
-        alpha = fmt::format("({} * (255.0 / 248.0))", alpha);
-      }
-
-      return fmt::format("vec3f({})", alpha);
+      return fmt::format("vec3i({})", tev_bump(stageIdx, config, stage));
     }
 
     u32 idx = color_channel(stage.channelId);
     const auto& swap = config.tevSwapTable[stage.tevSwapRas];
-    return fmt::format("rast{}.{}{}{}", idx, chan_comp(swap.red), chan_comp(swap.green), chan_comp(swap.blue));
+    return fmt::format("tev_channels(rast{}).{}{}{}", idx, chan_comp(swap.red), chan_comp(swap.green),
+                       chan_comp(swap.blue));
   }
 
   case GX_CC_RASA: {
     // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
-      return "vec3f(0.0)";
+      return "vec3i(0)";
     }
 
     if (is_alpha_bump_channel(stage.channelId)) {
-      std::string alpha = alpha_bump_sel(stageIdx, config, stage);
-
-      if (stage.channelId == GX_ALPHA_BUMPN) {
-        alpha = fmt::format("({} * (255.0 / 248.0))", alpha);
-      }
-
-      return fmt::format("vec3f({})", alpha);
+      return fmt::format("vec3i({})", tev_bump(stageIdx, config, stage));
     }
 
     u32 idx = color_channel(stage.channelId);
     const auto& swap = config.tevSwapTable[stage.tevSwapRas];
-    return fmt::format("vec3f(rast{}.{})", idx, chan_comp(swap.alpha));
+    return fmt::format("vec3i(tev_channels(rast{}).{})", idx, chan_comp(swap.alpha));
   }
 
   case GX_CC_ONE:
-    return "vec3f(1.0)";
+    return "vec3i(255)";
   case GX_CC_HALF:
-    return "vec3f(0.5)";
+    return "vec3i(128)";
   case GX_CC_KONST: {
-    switch (stage.kcSel) {
-    // Unsourced selectors (0x08-0x0B) read as zero on hardware.
-    default:
-      return "vec3f(0.0)";
-    case GX_TEV_KCSEL_8_8:
-      return "vec3f(1.0)";
-    case GX_TEV_KCSEL_7_8:
-      return "vec3f(7.0/8.0)";
-    case GX_TEV_KCSEL_6_8:
-      return "vec3f(6.0/8.0)";
-    case GX_TEV_KCSEL_5_8:
-      return "vec3f(5.0/8.0)";
-    case GX_TEV_KCSEL_4_8:
-      return "vec3f(4.0/8.0)";
-    case GX_TEV_KCSEL_3_8:
-      return "vec3f(3.0/8.0)";
-    case GX_TEV_KCSEL_2_8:
-      return "vec3f(2.0/8.0)";
-    case GX_TEV_KCSEL_1_8:
-      return "vec3f(1.0/8.0)";
-    case GX_TEV_KCSEL_K0:
-      return "ubuf.kcolor0.rgb";
-    case GX_TEV_KCSEL_K1:
-      return "ubuf.kcolor1.rgb";
-    case GX_TEV_KCSEL_K2:
-      return "ubuf.kcolor2.rgb";
-    case GX_TEV_KCSEL_K3:
-      return "ubuf.kcolor3.rgb";
-    case GX_TEV_KCSEL_K0_R:
-      return "vec3f(ubuf.kcolor0.r)";
-    case GX_TEV_KCSEL_K1_R:
-      return "vec3f(ubuf.kcolor1.r)";
-    case GX_TEV_KCSEL_K2_R:
-      return "vec3f(ubuf.kcolor2.r)";
-    case GX_TEV_KCSEL_K3_R:
-      return "vec3f(ubuf.kcolor3.r)";
-    case GX_TEV_KCSEL_K0_G:
-      return "vec3f(ubuf.kcolor0.g)";
-    case GX_TEV_KCSEL_K1_G:
-      return "vec3f(ubuf.kcolor1.g)";
-    case GX_TEV_KCSEL_K2_G:
-      return "vec3f(ubuf.kcolor2.g)";
-    case GX_TEV_KCSEL_K3_G:
-      return "vec3f(ubuf.kcolor3.g)";
-    case GX_TEV_KCSEL_K0_B:
-      return "vec3f(ubuf.kcolor0.b)";
-    case GX_TEV_KCSEL_K1_B:
-      return "vec3f(ubuf.kcolor1.b)";
-    case GX_TEV_KCSEL_K2_B:
-      return "vec3f(ubuf.kcolor2.b)";
-    case GX_TEV_KCSEL_K3_B:
-      return "vec3f(ubuf.kcolor3.b)";
-    case GX_TEV_KCSEL_K0_A:
-      return "vec3f(ubuf.kcolor0.a)";
-    case GX_TEV_KCSEL_K1_A:
-      return "vec3f(ubuf.kcolor1.a)";
-    case GX_TEV_KCSEL_K2_A:
-      return "vec3f(ubuf.kcolor2.a)";
-    case GX_TEV_KCSEL_K3_A:
-      return "vec3f(ubuf.kcolor3.a)";
+    const u32 sel = stage.kcSel;
+    if (sel < TevKonstValues.size()) {
+      return fmt::format("vec3i({})", TevKonstValues[sel]);
     }
+    if (sel >= GX_TEV_KCSEL_K0 && sel < GX_TEV_KCSEL_K0_R) {
+      return fmt::format("tev_channels(ubuf.kcolor{}).rgb", sel % MaxKColors);
+    }
+    return fmt::format("vec3i({})", konst_component(sel));
   }
-
   case GX_CC_ZERO:
-    return "vec3f(0.0)";
+    return "vec3i(0)";
   }
 }
 
@@ -241,7 +175,7 @@ std::string alpha_arg_reg(GXTevAlphaArg arg, size_t stageIdx, const ShaderConfig
   switch (arg) {
     DEFAULT_FATAL("invalid alpha arg {}", underlying(arg));
   case GX_CA_APREV:
-    return "prev.a";
+    return "tevprev.a";
   case GX_CA_A0:
     return "tevreg0.a";
   case GX_CA_A1:
@@ -250,162 +184,37 @@ std::string alpha_arg_reg(GXTevAlphaArg arg, size_t stageIdx, const ShaderConfig
     return "tevreg2.a";
   case GX_CA_TEXA: {
     if (stage.texMapId == GX_TEXMAP_NULL) {
-      return "1.0";
+      return "255";
     }
 
     CHECK(stage.texMapId >= GX_TEXMAP0 && stage.texMapId <= GX_TEXMAP7, "invalid texture {} for stage {}",
           underlying(stage.texMapId), stageIdx);
     const auto& swap = config.tevSwapTable[stage.tevSwapTex];
-    return fmt::format("sampled{}.{}", stageIdx, chan_comp(swap.alpha));
+    return fmt::format("tev_channels(sampled{}).{}", stageIdx, chan_comp(swap.alpha));
   }
 
   case GX_CA_RASA: {
     // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
-      return "0.0";
+      return "0";
     }
 
     if (is_alpha_bump_channel(stage.channelId)) {
-      std::string alpha = alpha_bump_sel(stageIdx, config, stage);
-
-      if (stage.channelId == GX_ALPHA_BUMPN) {
-        alpha = fmt::format("({} * (255.0 / 248.0))", alpha);
-      }
-
-      return alpha;
+      return tev_bump(stageIdx, config, stage);
     }
 
     u32 idx = color_channel(stage.channelId);
     const auto& swap = config.tevSwapTable[stage.tevSwapRas];
-    return fmt::format("rast{}.{}", idx, chan_comp(swap.alpha));
+    return fmt::format("tev_channels(rast{}).{}", idx, chan_comp(swap.alpha));
   }
 
-  case GX_CA_KONST: {
-    switch (stage.kaSel) {
-    // Unsourced selectors (0x08-0x0F) read as zero on hardware.
-    default:
-      return "0.0";
-    case GX_TEV_KASEL_8_8:
-      return "1.0";
-    case GX_TEV_KASEL_7_8:
-      return "(7.0/8.0)";
-    case GX_TEV_KASEL_6_8:
-      return "(6.0/8.0)";
-    case GX_TEV_KASEL_5_8:
-      return "(5.0/8.0)";
-    case GX_TEV_KASEL_4_8:
-      return "(4.0/8.0)";
-    case GX_TEV_KASEL_3_8:
-      return "(3.0/8.0)";
-    case GX_TEV_KASEL_2_8:
-      return "(2.0/8.0)";
-    case GX_TEV_KASEL_1_8:
-      return "(1.0/8.0)";
-    case GX_TEV_KASEL_K0_R:
-      return "ubuf.kcolor0.r";
-    case GX_TEV_KASEL_K1_R:
-      return "ubuf.kcolor1.r";
-    case GX_TEV_KASEL_K2_R:
-      return "ubuf.kcolor2.r";
-    case GX_TEV_KASEL_K3_R:
-      return "ubuf.kcolor3.r";
-    case GX_TEV_KASEL_K0_G:
-      return "ubuf.kcolor0.g";
-    case GX_TEV_KASEL_K1_G:
-      return "ubuf.kcolor1.g";
-    case GX_TEV_KASEL_K2_G:
-      return "ubuf.kcolor2.g";
-    case GX_TEV_KASEL_K3_G:
-      return "ubuf.kcolor3.g";
-    case GX_TEV_KASEL_K0_B:
-      return "ubuf.kcolor0.b";
-    case GX_TEV_KASEL_K1_B:
-      return "ubuf.kcolor1.b";
-    case GX_TEV_KASEL_K2_B:
-      return "ubuf.kcolor2.b";
-    case GX_TEV_KASEL_K3_B:
-      return "ubuf.kcolor3.b";
-    case GX_TEV_KASEL_K0_A:
-      return "ubuf.kcolor0.a";
-    case GX_TEV_KASEL_K1_A:
-      return "ubuf.kcolor1.a";
-    case GX_TEV_KASEL_K2_A:
-      return "ubuf.kcolor2.a";
-    case GX_TEV_KASEL_K3_A:
-      return "ubuf.kcolor3.a";
+  case GX_CA_KONST:
+    if (stage.kaSel < TevKonstValues.size()) {
+      return fmt::format("{}", TevKonstValues[stage.kaSel]);
     }
-  }
-
+    return konst_component(stage.kaSel);
   case GX_CA_ZERO:
-    return "0.0";
-  }
-}
-
-std::string tev_op(GXTevOp op, std::string_view bias, std::string_view scale, std::string_view a, std::string_view b,
-                   std::string_view c, std::string_view d, std::string_view zero) {
-  switch (op) {
-    DEFAULT_FATAL("unimplemented tev op {}", underlying(op));
-  case GX_TEV_ADD:
-  case GX_TEV_SUB: {
-    std::string_view neg = op == GX_TEV_SUB ? "-"sv : ""sv;
-    return fmt::format("(({0}mix({1}, {2}, {3}) + {4}){5}){6}", neg, a, b, c, d, bias, scale);
-  }
-
-  case GX_TEV_COMP_R8_GT:
-    return fmt::format("select({3}, {2}, round({0}.r * 255.0) > round({1}.r * 255.0)) + {4}", a, b, c, zero, d);
-  case GX_TEV_COMP_R8_EQ:
-    return fmt::format("select({3}, {2}, round({0}.r * 255.0) == round({1}.r * 255.0)) + {4}", a, b, c, zero, d);
-  case GX_TEV_COMP_GR16_GT:
-    return fmt::format(
-        "select({3}, {2}, round(dot({0}.rg * 255.0, vec2(1.0, 256.0))) > round(dot({1}.rg * 255.0, "
-        "vec2(1.0, 256.0))))"
-        " + {4}",
-        a, b, c, zero, d);
-  case GX_TEV_COMP_GR16_EQ:
-    return fmt::format(
-        "select({3}, {2}, round(dot({0}.rg * 255.0, vec2(1.0, 256.0))) == round(dot({1}.rg * 255.0, "
-        "vec2(1.0, 256.0))))"
-        " + {4}",
-        a, b, c, zero, d);
-  case GX_TEV_COMP_BGR24_GT:
-    return fmt::format(
-        "select({3}, {2}, round(dot({0}.rgb * 255.0, vec3(1.0, 256.0, 65536.0))) > round(dot({1}.rgb * 255.0, "
-        "vec3(1.0, 256.0, 65536.0)))) + {4}",
-        a, b, c, zero, d);
-  case GX_TEV_COMP_BGR24_EQ:
-    return fmt::format(
-        "select({3}, {2}, round(dot({0}.rgb * 255.0, vec3(1.0, 256.0, 65536.0))) == round(dot({1}.rgb * 255.0, "
-        "vec3(1.0, 256.0, 65536.0)))) + {4}",
-        a, b, c, zero, d);
-  case GX_TEV_COMP_RGB8_GT:
-    return fmt::format("select({3}, {2}, round({0} * 255.0) > round({1} * 255.0)) + {4}", a, b, c, zero, d);
-  case GX_TEV_COMP_RGB8_EQ:
-    return fmt::format("select({3}, {2}, round({0} * 255.0) == round({1} * 255.0)) + {4}", a, b, c, zero, d);
-  }
-}
-
-std::string tev_color_op(GXTevOp op, std::string_view bias, std::string_view scale, bool clamp, std::string_view a,
-                         std::string_view b, std::string_view c, std::string_view d) {
-  std::string expr = tev_op(op, bias, scale, a, b, c, d, "vec3(0)"sv);
-  return clamp ? fmt::format("clamp({}, vec3f(0.0), vec3f(1.0))", expr)
-               : fmt::format("clamp({}, vec3f(-4.0), vec3f(4.0))", expr);
-}
-
-std::string tev_alpha_op(GXTevOp op, std::string_view bias, std::string_view scale, bool clamp, std::string_view a,
-                         std::string_view b, std::string_view c, std::string_view d) {
-  std::string expr = tev_op(op, bias, scale, a, b, c, d, "0.0"sv);
-  return clamp ? fmt::format("clamp({}, 0.0, 1.0)", expr) : fmt::format("clamp({}, -4.0, 4.0)", expr);
-}
-
-std::string_view tev_bias(GXTevBias bias) {
-  switch (bias) {
-    DEFAULT_FATAL("invalid tev bias {}", underlying(bias));
-  case GX_TB_ZERO:
-    return ""sv;
-  case GX_TB_ADDHALF:
-    return " + 0.5"sv;
-  case GX_TB_SUBHALF:
-    return " - 0.5"sv;
+    return "0";
   }
 }
 
@@ -542,20 +351,6 @@ AlphaCompareExpr alpha_compare(GXCompare comp, u8 ref) {
     return {fmt::format("(alphaCompare > {}u)", iref), -1};
   case GX_ALWAYS:
     return alpha_compare_const(true);
-  }
-}
-
-std::string_view tev_scale(GXTevScale scale) {
-  switch (scale) {
-    DEFAULT_FATAL("invalid tev scale {}", underlying(scale));
-  case GX_CS_SCALE_1:
-    return ""sv;
-  case GX_CS_SCALE_2:
-    return " * 2.0"sv;
-  case GX_CS_SCALE_4:
-    return " * 4.0"sv;
-  case GX_CS_DIVIDE_2:
-    return " / 2.0"sv;
   }
 }
 
@@ -1177,6 +972,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   if constexpr (UseReversedZ) {
     vtxXfrAttrsPre += "\n    out.pos = snap_near_plane(out.pos);";
   }
+  if (config.clipDisabled) {
+    vtxOutAttrs += fmt::format("\n    @location({}) depth_clip: vec3f,", vtxOutIdx++);
+    vtxXfrAttrsPre += "\n    out.depth_clip = depth_clip_data(out.pos);\n    out.pos = unclipped_position(out.pos);";
+  }
 
   vtxXfrAttrsPre += fmt::format(
       "\n    let nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
@@ -1194,80 +993,36 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   std::string fragmentFnPre;
   std::string fragmentFn;
 
-  static std::array regName{"prev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
-  TevNormalized normalized;
-
+  static constexpr std::array regName{"tevprev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
   for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
     const auto& stage = config.tevStages[idx];
-    const auto color_arg = [&](GXTevColorArg arg) {
-      auto value = color_arg_reg(arg, idx, config, stage);
-      if (normalized.test(arg)) {
-        return fmt::format("vec3f({})", value);
-      }
-      return fmt::format("tev_overflow_vec3f({})", value);
+    const auto input = [&](GXTevColorArg color, GXTevAlphaArg alpha) {
+      return fmt::format("vec4i({}, {})", color_arg_reg(color, idx, config, stage),
+                         alpha_arg_reg(alpha, idx, config, stage));
     };
-    const bool alphaCompareColor = stage.alphaOp.op >= GX_TEV_COMP_R8_GT && stage.alphaOp.op <= GX_TEV_COMP_BGR24_EQ;
-    // Packed alpha comparisons use color A/B from before this stage writes its color result.
-    if (alphaCompareColor) {
-      fragmentFn += fmt::format("\n    let tev_cmp_a{0} = {1};\n    let tev_cmp_b{0} = {2};", idx,
-                                color_arg(stage.colorPass.a), color_arg(stage.colorPass.b));
-    }
-    {
-      std::string_view outReg = regName[stage.colorOp.outReg];
-      std::string op = tev_color_op(stage.colorOp.op, tev_bias(stage.colorOp.bias), tev_scale(stage.colorOp.scale),
-                                    stage.colorOp.clamp, color_arg(stage.colorPass.a), color_arg(stage.colorPass.b),
-                                    color_arg(stage.colorPass.c), color_arg_reg(stage.colorPass.d, idx, config, stage));
-      fragmentFn += fmt::format("\n    // TEV stage {2}\n    {0} = vec4f({1}, {0}.a);", outReg, op, idx);
-      normalized.color[stage.colorOp.outReg] = stage.colorOp.clamp;
-    }
-
-    {
-      const auto alpha_arg = [&](GXTevAlphaArg arg) {
-        auto value = alpha_arg_reg(arg, idx, config, stage);
-
-        if (normalized.test(arg)) {
-          return value;
-        }
-
-        return fmt::format("tev_overflow_f32({})", value);
-      };
-
-      std::string_view outReg = regName[stage.alphaOp.outReg];
-      std::string op = tev_alpha_op(stage.alphaOp.op, tev_bias(stage.alphaOp.bias), tev_scale(stage.alphaOp.scale),
-                                    stage.alphaOp.clamp,
-                                    alphaCompareColor ? fmt::format("tev_cmp_a{}", idx) : alpha_arg(stage.alphaPass.a),
-                                    alphaCompareColor ? fmt::format("tev_cmp_b{}", idx) : alpha_arg(stage.alphaPass.b),
-                                    alpha_arg(stage.alphaPass.c), alpha_arg_reg(stage.alphaPass.d, idx, config, stage));
-      fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
-      normalized.alpha[stage.alphaOp.outReg] = stage.alphaOp.clamp;
+    const auto& color = stage.colorPass;
+    const auto& alpha = stage.alphaPass;
+    fragmentFn += fmt::format("\n    let tev{} = tev_combine({}, {}, {}, {}, {}u, {}u);", idx, input(color.a, alpha.a),
+                              input(color.b, alpha.b), input(color.c, alpha.c), input(color.d, alpha.d),
+                              pack_tev_op(stage.colorOp), pack_tev_op(stage.alphaOp));
+    if (stage.colorOp.outReg == stage.alphaOp.outReg) {
+      fragmentFn += fmt::format("\n    {} = tev{};", regName[stage.colorOp.outReg], idx);
+    } else {
+      fragmentFn += fmt::format("\n    {0} = vec4i(tev{2}.rgb, {0}.a);\n    {1}.a = tev{2}.a;",
+                                regName[stage.colorOp.outReg], regName[stage.alphaOp.outReg], idx);
     }
   }
 
   const auto& lastStage = config.tevStages[config.tevStageCount - 1];
-  const bool prevColorNormalized = normalized.color[lastStage.colorOp.outReg];
-  const bool prevAlphaNormalized = normalized.alpha[lastStage.alphaOp.outReg];
+  fragmentFn += fmt::format("\n    var prev = tev_output({}.rgb, {}.a);", regName[lastStage.colorOp.outReg],
+                            regName[lastStage.alphaOp.outReg]);
 
-  if (lastStage.colorOp.outReg != 0) {
-    fragmentFn += fmt::format("\n    prev = vec4f({0}.rgb, prev.a);", regName[lastStage.colorOp.outReg]);
-  }
-
-  if (lastStage.alphaOp.outReg != 0) {
-    fragmentFn += fmt::format("\n    prev.a = {0}.a;", regName[lastStage.alphaOp.outReg]);
-  }
-
-  if (info.loadsTevReg.test(0)) {
-    uniBufAttrs += "\n    tevprev: vec4f,";
-    fragmentFnPre += "\n    var prev = ubuf.tevprev;";
-  } else {
-    fragmentFnPre += "\n    var prev: vec4f;";
-  }
-
-  for (int i = 1 /* Skip TEVPREV */; i < info.loadsTevReg.size(); ++i) {
+  for (size_t i = 0; i < regName.size(); ++i) {
     if (info.loadsTevReg.test(i)) {
-      uniBufAttrs += fmt::format("\n    tevreg{}: vec4f,", i - 1);
-      fragmentFnPre += fmt::format("\n    var tevreg{0} = ubuf.tevreg{0};", i - 1);
+      uniBufAttrs += fmt::format("\n    {}: vec4f,", regName[i]);
+      fragmentFnPre += fmt::format("\n    var {0} = tev_channels(ubuf.{0});", regName[i]);
     } else if (info.writesTevReg.test(i)) {
-      fragmentFnPre += fmt::format("\n    var tevreg{0}: vec4f;", i - 1);
+      fragmentFnPre += fmt::format("\n    var {}: vec4i;", regName[i]);
     }
   }
 
@@ -1696,20 +1451,25 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   }
 
   std::string_view writtenDepth;
+  if (config.clipDisabled) {
+    fragmentFn += "\n    reject_outside_depth(in.depth_clip.yz);";
+  }
   if (info.remapsDepth) {
-    fragmentFn += fmt::format("\n    let pixelDepth = {};", remapped_depth("ubuf.depth_plane"));
+    const auto depth = config.clipDisabled ? "in.depth_clip.x * in.pos.w"sv : "in.pos.z"sv;
+    fragmentFn += fmt::format("\n    let pixelDepth = {};", remapped_depth("ubuf.depth_plane", depth));
     fogDepth = "(1.0 - pixelDepth)";
     writtenDepth = "pixelDepth"sv;
   }
   if (config.writes_z_texture()) {
-    writtenDepth = UseReversedZ ? "1.0 - zDepth"sv : "zDepth"sv;
+    writtenDepth = UseReversedZ ? "z_texture_depth(0xFFFFFFu - zValue)"sv : "zDepth"sv;
   }
 
   if (info.usesZTexture) {
-    fragmentFn += fmt::format("\n    let zDepth = z_texture_depth(sampled{}, {}u, ubuf.z_texture.x, {});",
+    fragmentFn += fmt::format("\n    let zValue = z_texture_value(sampled{}, {}u, ubuf.z_texture.x, {});"
+                              "\n    let zDepth = z_texture_depth(zValue);",
                               config.tevStageCount - 1, u32{config.zTextureFormat},
                               config.zTextureOp == GX_ZT_ADD
-                                  ? fmt::format("u32(clamp({}, 0.0, 1.0) * 16777215.0)", fogDepth)
+                                  ? fmt::format("gx_z24_from_depth({})", info.remapsDepth ? "pixelDepth" : "in.pos.z")
                                   : "0u"s);
     fogDepth = "zDepth";
   }
@@ -1797,14 +1557,6 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         i, i * 2, i * 2 + 1);
   }
 
-  if (!prevColorNormalized && !prevAlphaNormalized) {
-    fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
-  } else if (!prevColorNormalized) {
-    fragmentFn += "\n    prev = vec4f(tev_overflow_vec3f(prev.rgb), prev.a);";
-  } else if (!prevAlphaNormalized) {
-    fragmentFn += "\n    prev.a = tev_overflow_f32(prev.a);";
-  }
-
   if (config.alphaCompare) {
     const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
     const auto comp1 = alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1);
@@ -1856,7 +1608,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   const auto output = build_fragment_output(dstAlphaMode, normalAttachment, useNormalTarget, writtenDepth);
   auto shaderSource =
       fmt::format(R"""(
-{12}
+{12}{13}
 {8}
 
 struct Uniform {{
@@ -1884,7 +1636,8 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
 }}
 )""",
                   uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn, fragmentFnPre,
-                  vtxXfrAttrsPre, uniformPre, output.declaration, output.type, output.returns, SharedShaderSource);
+                  vtxXfrAttrsPre, uniformPre, output.declaration, output.type, output.returns,
+                  SharedShaderSource, gfx::efb_wgsl::z24());
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
   }

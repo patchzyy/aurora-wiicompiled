@@ -7,6 +7,36 @@
 #include <cstring>
 
 namespace aurora::gx {
+TEST(ShaderInfoTest, TevReadsAlphaBeforeWritingSameRegister) {
+  ShaderConfig config{};
+  config.tevStageCount = 1;
+  auto& stage = config.tevStages[0];
+  stage.alphaPass.d = GX_CA_APREV;
+  const auto info = build_shader_info(config);
+  EXPECT_TRUE(info.loadsTevReg.test(GX_TEVPREV));
+  EXPECT_NE(build_uniform_layout(config, info).tevRegs[GX_TEVPREV], 0u);
+}
+
+TEST(ShaderInfoTest, TevSplitDestinationsPreserveUnwrittenComponents) {
+  ShaderConfig config{};
+  config.tevStageCount = 2;
+  config.tevStages[0].colorOp.outReg = GX_TEVREG0;
+  config.tevStages[0].alphaOp.outReg = GX_TEVREG1;
+  auto& next = config.tevStages[1];
+  next.colorPass.a = GX_CC_A0;
+  next.colorPass.b = GX_CC_C1;
+  const auto info = build_shader_info(config);
+  EXPECT_EQ(info.loadsTevReg.to_ulong(), (1u << GX_TEVREG0) | (1u << GX_TEVREG1));
+  EXPECT_EQ(info.writesTevReg.to_ulong(), (1u << GX_TEVREG0) | (1u << GX_TEVREG1) | (1u << GX_TEVPREV));
+
+  next.colorPass.a = GX_CC_C0;
+  next.colorPass.b = GX_CC_A1;
+  next.alphaPass.d = GX_CA_A1;
+  EXPECT_TRUE(build_shader_info(config).loadsTevReg.none());
+  next.alphaPass.d = GX_CA_A0;
+  EXPECT_EQ(build_shader_info(config).loadsTevReg.to_ulong(), 1u << GX_TEVREG0);
+}
+
 TEST(ShaderInfoTest, TexgenUsesColorEvenWithoutRasterInput) {
   ShaderConfig config{};
   config.tevStageCount = 1;
@@ -164,6 +194,23 @@ TEST(PipelineConfigTest, OnlyOddDepthNeedsTheShader) {
   const auto plain = config();
   EXPECT_FALSE(plain.shaderConfig.remapsDepth);
   EXPECT_EQ(plain.shaderConfig.logicSource, 0u);
+
+  state.clipDisabled = true;
+  state.depthCompare = false;
+  const auto unclipped = config();
+  EXPECT_TRUE(unclipped.shaderConfig.clipDisabled);
+  EXPECT_FALSE(unclipped.shaderConfig.remapsDepth);
+  EXPECT_FALSE(unclipped.shaderConfig.writes_depth());
+  EXPECT_EQ(uber_pipeline_config(unclipped).flags & (UberZTexture | UberDepth), 0u);
+  state.fog.type = GX_FOG_ORTHO_LIN;
+  EXPECT_TRUE(config().shaderConfig.remapsDepth);
+  state.fog.type = GX_FOG_NONE;
+  state.depthCompare = true;
+  EXPECT_TRUE(config().shaderConfig.remapsDepth);
+  state.dirty = 0;
+  set_render_viewport({0.f, 0.f, 640.f, 480.f, 0.25f, 0.75f});
+  EXPECT_EQ(state.dirty, DirtyUniform);
+  state.clipDisabled = false;
 
   // rounding of a register is no odd range
   state.renderViewport.znear = -1.f / 16777215.f;

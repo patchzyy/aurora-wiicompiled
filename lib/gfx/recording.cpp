@@ -1009,6 +1009,19 @@ void set_scissor(const ClipRect& cmd) noexcept {
 
 template <>
 void push_draw_command(clear::DrawData data) {
+  if (data.instances.size != 0) {
+    auto& commands = current_render_passes()[g_recorder.currentRenderPass].commands;
+    if (!commands.empty() && commands.back().type == CommandType::Draw &&
+        commands.back().data.draw.encoder == encode_draw<clear::render, clear::DrawData>) {
+      auto& last = inline_payload<clear::DrawData>(commands.back().data.draw.payload.data());
+      if (last.pipeline == data.pipeline && last.instances.size != 0 &&
+          last.instances.offset + last.instances.size == data.instances.offset) {
+        last.instances.size += data.instances.size;
+        note_efb_draw(data.rect);
+        return;
+      }
+    }
+  }
   // it sets a scissor of its own
   push_command(CommandType::Draw, Command::Data{.draw = make_draw_command<clear::render>(data)});
   note_efb_draw(data.rect);
@@ -1039,12 +1052,14 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
   const auto srcH = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
   const auto& filter = options.copyFilter;
-  const bool filtered = filter[0] != 0 || filter[1] != 64 || filter[2] != 0;
+  const bool filtered = options.filtered();
   prevPass.resolveCopyFilterActive = filtered;
+  prevPass.resolveColorConversion = options.convertsColor();
   // The copy clamp pins every filter tap to the first or last source row; without it a filtered
   // copy at internal resolution samples an unrelated EFB row as a visible border.
   const float clampTopPixels = options.clampTop ? static_cast<float>(rect.y) : 0.f;
   const float clampBottomPixels = options.clampBottom ? static_cast<float>(rect.y + rect.height) : srcH;
+  static constexpr std::array gammaExponents{1.f, 1.f / 1.7f, 1.f / 2.2f, 1.f / 2.2f};
   const tex_copy_conv::Uniforms uniforms{
       .offset = {static_cast<float>(rect.x) / srcW, static_cast<float>(rect.y) / srcH},
       .scale = {static_cast<float>(rect.width) / srcW, static_cast<float>(rect.height) / srcH},
@@ -1052,6 +1067,10 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                      prevPass.resolveCopyFilterActive ? 1.f : 0.f},
       .flags = {gx::efb_has_alpha(sourceFormat) ? 0.f : 1.f, std::max(options.copyFilterRowStride, 1.f),
                 (clampTopPixels + 0.5f) / srcH, (clampBottomPixels - 0.5f) / srcH},
+      .gammaExponent = gammaExponents[options.gamma & 3u],
+      .convertToYuv = options.convertToYuv,
+      .quantizeRgba6 = options.quantizeBeforeCopy(sourceFormat),
+      .filterMask = options.captureDepthSnapshot ? 0xffffffffu : 0x1ffu,
   };
   prevPass.resolveUniformRange = push_uniform(uniforms);
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
@@ -1401,13 +1420,13 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
 	return push_encoder_task_from_fifo(type, payload, payloadSize);
 }
 
-bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t)) {
+bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t), bool immediate) {
 	if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen) {
 		return false;
 	}
 
 	const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
-	const bool queued = color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback);
+	const bool queued = color_peek::queue(pass.copySourceTexture, pass.copySourceDepthView, pass.msaaSamples, token, callback, immediate);
 	if (queued) current_frame_packet().needsNativePose = true;
 	return queued;
 }

@@ -17,6 +17,7 @@ struct Readback {
 	uint64_t depthOffset = 0;
 	uint64_t byteSize = 0;
 	bool hasDepth = false;
+	bool immediate = false;
 	wgpu::Buffer buffer;
 	std::vector<uint8_t> pixels;
 	uint32_t width = 0;
@@ -158,7 +159,7 @@ bool is_idle() {
 }
 
 bool queue(const wgpu::Texture& texture, const wgpu::TextureView& depthView, uint32_t msaaSamples,
-	uint16_t token, void (*callback)(uint16_t)) {
+	uint16_t token, void (*callback)(uint16_t), bool immediate) {
 	if (!texture || sTask == InvalidEncoderTask) {
 		return false;
 	}
@@ -178,6 +179,7 @@ bool queue(const wgpu::Texture& texture, const wgpu::TextureView& depthView, uin
 	item->byteSize = item->depthOffset + static_cast<uint64_t>(item->logicalWidth) * item->logicalHeight * sizeof(uint32_t);
 	item->alpha = gx::g_gxState.pixelFmt == GX_PF_RGBA6_Z24;
 	item->token = token;
+	item->immediate = immediate;
 	item->callback = callback;
 	const auto format = texture.GetFormat();
 	item->bgra = format == wgpu::TextureFormat::BGRA8Unorm || format == wgpu::TextureFormat::BGRA8UnormSrgb;
@@ -203,6 +205,16 @@ bool queue(const wgpu::Texture& texture, const wgpu::TextureView& depthView, uin
 void request_snapshot() {
 	std::lock_guard lock{sMutex};
 	sRequest.requested = true;
+}
+
+uint32_t publish_immediate() {
+	std::lock_guard lock{sMutex};
+	if (!sLatest || !sLatest->immediate) return 0;
+	sLatest->immediate = false;
+	if (!sLatest->hasDepth) return AURORA_PEEK_COLOR;
+	depth_peek::publish_immediate(sLatest->logicalWidth, sLatest->logicalHeight,
+		sLatest->pixels.data() + sLatest->depthOffset);
+	return AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH;
 }
 
 bool claim_snapshot() {

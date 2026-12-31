@@ -1,4 +1,5 @@
 #include "depth_peek.hpp"
+#include "efb_wgsl.hpp"
 
 #include "../dolphin/vi/vi_internal.hpp"
 #include "../gx/gx.hpp"
@@ -10,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -45,6 +47,7 @@ struct Params {
 static_assert(sizeof(Params) == 32);
 
 struct LatestSnapshot {
+  uint64_t sequence = 0;
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint32_t> data;
@@ -57,6 +60,7 @@ enum class SlotState : uint8_t {
 };
 
 struct Slot {
+  uint64_t sequence = 0;
   wgpu::Buffer storageBuffer;
   wgpu::Buffer readbackBuffer;
   wgpu::Buffer paramsBuffer;
@@ -79,6 +83,7 @@ wgpu::BindGroupLayout g_bindGroupLayout;
 wgpu::ComputePipeline g_pipeline;
 SnapshotRequest g_request;
 LatestSnapshot g_latest;
+uint64_t g_sequence = 0;
 std::mutex g_mutex;
 
 constexpr std::string_view ShaderPreamble = R"(
@@ -91,18 +96,6 @@ struct Params {
 
 @group(0) @binding(1) var<storage, read_write> out_z: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
-)"sv;
-
-constexpr std::string_view ReversedZBody = R"(
-fn gx_z24(depth: f32) -> u32 {
-    return min(u32(clamp(1.0 - depth, 0.0, 1.0) * 16777215.0 + 0.5), 0x00ffffffu);
-}
-)"sv;
-
-constexpr std::string_view ForwardZBody = R"(
-fn gx_z24(depth: f32) -> u32 {
-    return min(u32(clamp(depth, 0.0, 1.0) * 16777215.0 + 0.5), 0x00ffffffu);
-}
 )"sv;
 
 constexpr std::string_view ShaderMain = R"(
@@ -122,15 +115,15 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     let srcPixel = clamp(vec2i(floor(params.offset + dstCenter * params.scale)), vec2i(0, 0),
                          vec2i(params.srcSize) - vec2i(1, 1));
     let depth = load_depth(srcPixel);
-    out_z[id.y * params.dstSize.x + id.x] = gx_z24(depth);
+    out_z[id.y * params.dstSize.x + id.x] = gx_z24_from_depth(depth);
 }
 )"sv;
 
 std::string build_shader_source() {
   std::string source;
-  source.reserve(ShaderPreamble.size() + ReversedZBody.size() + ShaderMain.size());
+  source.reserve(ShaderPreamble.size() + efb_wgsl::z24().size() + ShaderMain.size());
   source += ShaderPreamble;
-  source += gx::UseReversedZ ? ReversedZBody : ForwardZBody;
+  source += efb_wgsl::z24();
   source += ShaderMain;
   return source;
 }
@@ -336,7 +329,8 @@ void complete_slot(size_t slotIdx, wgpu::MapAsyncStatus status, wgpu::StringView
     const auto valueCount = static_cast<size_t>(slot.width) * static_cast<size_t>(slot.height);
     const auto* mapped =
         static_cast<const uint32_t*>(slot.readbackBuffer.GetConstMappedRange(0, valueCount * sizeof(uint32_t)));
-    if (mapped != nullptr) {
+    if (mapped != nullptr && slot.sequence > g_latest.sequence) {
+      g_latest.sequence = slot.sequence;
       g_latest.width = slot.width;
       g_latest.height = slot.height;
       g_latest.data.assign(mapped, mapped + valueCount);
@@ -373,6 +367,16 @@ void request_snapshot() noexcept {
   }
   std::lock_guard lock{g_mutex};
   g_request.requested = true;
+}
+
+void publish_immediate(uint32_t width, uint32_t height, const uint8_t* pixels) {
+  std::lock_guard lock{g_mutex};
+  // older asynchronous frame captures may still be mapping.
+  g_latest.sequence = ++g_sequence;
+  g_latest.width = width;
+  g_latest.height = height;
+  g_latest.data.resize(static_cast<size_t>(width) * height);
+  std::memcpy(g_latest.data.data(), pixels, g_latest.data.size() * sizeof(uint32_t));
 }
 
 bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept {
@@ -422,6 +426,7 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
       return;
     }
     slot->state = SlotState::CopySubmitted;
+    slot->sequence = ++g_sequence;
     storageBuffer = slot->storageBuffer;
     readbackBuffer = slot->readbackBuffer;
     paramsBuffer = slot->paramsBuffer;

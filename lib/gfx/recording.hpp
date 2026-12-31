@@ -87,7 +87,7 @@ struct ColorPassDescriptor {
 };
 
 bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t payloadSize);
-bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t));
+bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t), bool immediate = false);
 
 void finish();
 void begin_color_pass(const ColorPassDescriptor& desc);
@@ -156,6 +156,14 @@ struct ResolveOptions {
   bool clampTop = false;
   bool clampBottom = false;
   bool captureDepthSnapshot = false; // display copies only
+  u32 gamma = GX_GM_1_0;
+  bool convertToYuv = false;
+
+  bool filtered() const { return copyFilter != std::array<u32, 3>{0, 64, 0}; }
+  bool convertsColor() const { return gamma != GX_GM_1_0 || convertToYuv; }
+  bool quantizeBeforeCopy(GXPixelFmt format) const {
+    return format == GX_PF_RGBA6_Z24 && !captureDepthSnapshot && (filtered() || convertsColor());
+  }
 };
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,

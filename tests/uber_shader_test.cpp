@@ -3056,6 +3056,126 @@ void draw_layers(std::span<const Layer> layers, const gfx::RenderTargetLayout& l
   with_mapped(readback, [&](const u8* data) { check(Images::at(data)); });
 }
 
+void expect_tev_pixel(const ShaderConfig& shader, std::array<u8, 4> expected,
+                      const std::function<void(GXState&)>& setup = {}) {
+  Uploads uploads;
+  const std::array layers{flat_layer(uploads, pipeline_config(shader), {0.f, 0.f, -0.5f}, {}, setup)};
+  uploads.submit();
+  for (const bool uber : {false, true}) {
+    SCOPED_TRACE(uber ? "uber" : "exact");
+    draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+      const auto* center = images.color + (PixelCount / 2 + TargetSize / 2) * 4;
+      for (u32 channel = 0; channel < 4; ++channel) {
+        EXPECT_EQ(center[channel], expected[channel]) << "channel " << channel;
+      }
+    });
+  }
+}
+
+// fixed examples of the combiner arithmetic in dolphin hwtests f28077b1, gxtest/tev.cpp
+TEST_F(UberShaderTest, HwtestsTevRoundsAfterScalingAndSubtractsWithOppositeTies) {
+  auto shader = solid_config();
+  auto& stage = shader.tevStages[0];
+  stage.colorPass = {GX_CC_C0, GX_CC_C1, GX_CC_C2, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_A0, GX_CA_A1, GX_CA_A2, GX_CA_ZERO};
+  stage.alphaOp.op = GX_TEV_SUB;
+  stage.alphaOp.bias = GX_TB_ADDHALF;
+  const auto inputs = [](GXState& state) {
+    state.colorRegs[1] = {-256.f / 255, 0.f, -1.f / 255, 0.f};
+    state.colorRegs[2] = {258.f / 255, 128.f / 255, 0.f, 2.f / 255};
+    state.colorRegs[3] = {320.f / 255, -128.f / 255, -1.f / 255, 64.f / 255};
+  };
+  // red and alpha both mix to 0.5. green uses the expanded weight of 129.
+  expect_tev_pixel(shader, {1, 65, 0, 128}, inputs);
+  stage.colorOp.scale = stage.alphaOp.scale = GX_CS_SCALE_2;
+  expect_tev_pixel(shader, {1, 129, 0, 255}, inputs);
+  stage.colorOp.scale = stage.alphaOp.scale = GX_CS_DIVIDE_2;
+  expect_tev_pixel(shader, {0, 32, 0, 64}, inputs);
+}
+
+TEST_F(UberShaderTest, TevPreservesSignedElevenBitResultsUntilOutput) {
+  auto shader = solid_config();
+  auto& first = shader.tevStages[0];
+  first.colorOp.scale = first.alphaOp.scale = GX_CS_SCALE_4;
+  const auto inputs = [](GXState& state) {
+    state.colorRegs[1] = {-300.f / 255, 300.f / 255, -1.f / 255, 127.f / 255};
+  };
+  expect_tev_pixel(shader, {0, 255, 0, 255}, inputs);
+  first.colorOp.clamp = first.alphaOp.clamp = false;
+  expect_tev_pixel(shader, {0, 255, 252, 252}, inputs);
+  for (int i = 0; i < 3; ++i) {
+    auto& shift = shader.tevStages[shader.tevStageCount++];
+    shift.colorPass.d = GX_CC_CPREV;
+    shift.alphaPass.d = GX_CA_APREV;
+    shift.colorOp.scale = shift.alphaOp.scale = GX_CS_DIVIDE_2;
+    shift.colorOp.clamp = shift.alphaOp.clamp = false;
+  }
+  expect_tev_pixel(shader, {128, 127, 255, 63}, inputs);
+}
+
+// r8 alpha comparison from dolphin hwtests f28077b1, gxtest/tev.cpp
+TEST_F(UberShaderTest, HwtestsTevR8AlphaCompareUsesColorInputs) {
+  auto shader = solid_config();
+  auto& stage = shader.tevStages[0];
+  stage.colorPass = {GX_CC_C2, GX_CC_C1, GX_CC_ZERO, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_A0, GX_CA_A1, GX_CA_A2, GX_CA_ZERO};
+  stage.alphaOp.op = GX_TEV_COMP_R8_GT;
+  const auto check = [&](u8 red, u8 alpha) {
+    expect_tev_pixel(shader, {red, 0, 0, alpha}, [red](GXState& state) {
+      state.colorRegs[1] = state.colorRegs[2] = {127.f / 255, 0.f, 0.f, 0.f};
+      state.colorRegs[3] = {red / 255.f, 0.f, 0.f, 1.f};
+    });
+  };
+  check(127, 0);
+  check(128, 255);
+}
+
+TEST_F(UberShaderTest, TevPackedAlphaCompareReadsColorBeforeTheWrite) {
+  auto shader = solid_config();
+  auto& stage = shader.tevStages[0];
+  stage.colorPass = {GX_CC_C0, GX_CC_C1, GX_CC_ONE, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_A0, GX_CA_A1, GX_CA_KONST, GX_CA_ZERO};
+  stage.colorOp.outReg = GX_TEVREG0;
+  stage.colorOp.op = GX_TEV_COMP_GR16_GT;
+  stage.alphaOp.op = GX_TEV_COMP_R8_GT;
+  const auto inputs = [](GXState& state) {
+    state.colorRegs[1] = {128.f / 255, 1.f / 255, 1.f / 255, 0.f};
+    state.colorRegs[2] = {127.f / 255, 2.f / 255, 0.f, 1.f};
+  };
+  expect_tev_pixel(shader, {0, 0, 0, 255}, inputs);
+  stage.colorOp.op = GX_TEV_COMP_BGR24_GT;
+  stage.alphaOp.op = GX_TEV_COMP_A8_GT;
+  expect_tev_pixel(shader, {255, 255, 255, 0}, inputs);
+  stage.colorOp.op = GX_TEV_COMP_RGB8_GT;
+  stage.alphaOp.op = GX_TEV_COMP_GR16_EQ;
+  expect_tev_pixel(shader, {255, 0, 255, 0}, inputs);
+}
+
+// half, fixed fractions and reserved selectors from dolphin hwtests f28077b1, gxtest/tev.cpp
+TEST_F(UberShaderTest, HwtestsTevKonstAndHalfAreByteValues) {
+  auto shader = solid_config();
+  auto& stage = shader.tevStages[0];
+  stage.colorPass.d = GX_CC_HALF;
+  stage.alphaPass.d = GX_CA_KONST;
+  stage.kaSel = GX_TEV_KASEL_4_8;
+  expect_tev_pixel(shader, {128, 128, 128, 128});
+  stage.colorPass.d = GX_CC_KONST;
+  stage.kcSel = GX_TEV_KCSEL_4_8;
+  stage.kaSel = GX_TEV_KASEL_7_8;
+  expect_tev_pixel(shader, {128, 128, 128, 223});
+  stage.kcSel = GX_TEV_KCSEL_3_8;
+  stage.kaSel = GX_TEV_KASEL_5_8;
+  expect_tev_pixel(shader, {96, 96, 96, 159});
+  stage.kcSel = GX_TEV_KCSEL_K2;
+  stage.kaSel = GX_TEV_KASEL_K2_B;
+  expect_tev_pixel(shader, {10, 20, 30, 30}, [](GXState& state) {
+    state.kcolors[2] = {10.f / 255, 20.f / 255, 30.f / 255, 40.f / 255};
+  });
+  stage.kcSel = static_cast<GXTevKColorSel>(8);
+  stage.kaSel = static_cast<GXTevKAlphaSel>(12);
+  expect_tev_pixel(shader, {0, 0, 0, 0});
+}
+
 // the largest distance between the depth buffer and what `expected` has for the clip space x and y of a pixel
 float worst_depth(const Images& images, const std::function<float(float, float)>& expected) {
   float worst = 0.f;
@@ -3113,6 +3233,117 @@ TEST_F(UberShaderTest, FrozenDepthLiesOnTheReferenceTriangle) {
         });
       }
     }
+  }
+}
+
+// dolphin hwtests f28077b1, gxtest/clipping.cpp cases 7-10. their projection negates the input depth.
+TEST_F(UberShaderTest, HwtestsBothClipModesRejectTrianglesBeyondEitherDepthPlane) {
+  auto config = pipeline_config(solid_config());
+  config.depthFunc = GX_ALWAYS;
+  constexpr Vec4<float> Red{1.f, 0.f, 0.f, 1.f};
+  constexpr Vec4<float> Green{0.f, 1.f, 0.f, 1.f};
+  for (const bool disabled : {false, true}) {
+    config.shaderConfig.clipDisabled = disabled;
+    config.shaderConfig.remapsDepth = disabled;
+    Uploads uploads;
+    const std::array layers{
+        flat_layer(uploads, config, {0.f, 0.f, -0.5f}, Green),
+        flat_layer(uploads, config, {0.f, 0.f, -1.1f}, Red),
+        flat_layer(uploads, config, {0.f, 0.f, 0.00001f}, Red),
+    };
+    uploads.submit();
+    for (const bool uber : {false, true}) {
+      SCOPED_TRACE(fmt::format("clip disabled {}, uber {}", disabled, uber));
+      draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+        const auto* center = images.color + (PixelCount / 2 + TargetSize / 2) * 4;
+        EXPECT_EQ(center[1], 255);
+      });
+    }
+  }
+}
+
+TEST_F(UberShaderTest, DisabledClippingKeepsCrossingsAndRejectsOutsideTriangles) {
+  auto base = pipeline_config(solid_config());
+  base.depthFunc = GX_ALWAYS;
+  auto unclipped = base;
+  unclipped.shaderConfig.clipDisabled = true;
+  unclipped.shaderConfig.remapsDepth = true;
+  constexpr Vec4<float> Red{1.f, 0.f, 0.f, 1.f};
+  constexpr Vec4<float> Green{0.f, 1.f, 0.f, 1.f};
+  for (const Point plane : {Point{-0.375f, 0.f, -0.875f}, Point{0.375f, 0.f, -0.125f}}) {
+    Uploads uploads;
+    const std::array layers{
+        flat_layer(uploads, base, {0.f, 0.f, -0.5f}, Red),
+        flat_layer(uploads, unclipped, plane, Green),
+        flat_layer(uploads, unclipped, {0.f, 0.f, -1.25f}, Red),
+        flat_layer(uploads, unclipped, {0.f, 0.f, 0.25f}, Red),
+    };
+    uploads.submit();
+    for (const bool uber : {false, true}) {
+      SCOPED_TRACE(fmt::format("slope {}, uber {}", plane[0], uber));
+      draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+        for (u32 pixel = 0; pixel < PixelCount; ++pixel) {
+          ASSERT_EQ(images.color[pixel * 4 + 1], 255) << pixel;
+        }
+        EXPECT_LE(worst_depth(images, [&](float x, float y) {
+                    return std::clamp(-flat_z(plane, x, y), 0.f, 1.f);
+                  }), 1e-5f);
+      });
+    }
+  }
+}
+
+TEST_F(UberShaderTest, DisabledClippingRejectsOutsideTrianglesWithoutWritingDepth) {
+  auto base = pipeline_config(solid_config());
+  base.depthFunc = GX_ALWAYS;
+  auto color = base;
+  color.depthCompare = color.depthUpdate = false;
+  color.shaderConfig.clipDisabled = true;
+  constexpr Vec4<float> Red{1.f, 0.f, 0.f, 1.f};
+  constexpr Vec4<float> Green{0.f, 1.f, 0.f, 1.f};
+  Uploads uploads;
+  const std::array layers{
+      flat_layer(uploads, base, {0.f, 0.f, -0.25f}, Red),
+      flat_layer(uploads, color, {-0.375f, 0.f, -0.875f}, Green),
+      flat_layer(uploads, color, {0.f, 0.f, -1.25f}, Red),
+      flat_layer(uploads, color, {0.f, 0.f, 0.25f}, Red),
+  };
+  uploads.submit();
+  for (const bool uber : {false, true}) {
+    for (const bool msaa : {false, true}) {
+      SCOPED_TRACE(fmt::format("uber {}, msaa {}", uber, msaa));
+      draw_layers(layers, msaa ? multisampled_layout() : target_layout(false), uber, [&](const Images& images) {
+        for (u32 pixel = 0; pixel < PixelCount; ++pixel) {
+          ASSERT_EQ(images.color[pixel * 4 + 1], 255) << pixel;
+        }
+        if (!msaa) {
+          EXPECT_EQ(worst_depth(images, [](float, float) { return 0.25f; }), 0.f);
+        }
+      });
+    }
+  }
+}
+
+TEST_F(UberShaderTest, DisabledClippingProjectsDepthAcrossTheEyePlane) {
+  auto config = pipeline_config(solid_config());
+  config.depthFunc = GX_ALWAYS;
+  config.shaderConfig.clipDisabled = true;
+  config.shaderConfig.remapsDepth = true;
+  Uploads uploads;
+  // w = (1 + x) / 2 is zero at both left vertices. after projection, 1/w = 2 - ndc_x.
+  const std::array layers{flat_layer(uploads, config, {-0.5f, 0.f, -0.5f}, {1.f, 1.f, 1.f, 1.f}, [](GXState& state) {
+    state.projType = GX_PERSPECTIVE;
+    state.proj.m2 = {0.f, 0.f, -1.f, -1.f};
+    state.proj.m3 = {0.f, 0.f, -1.f, 0.f};
+    state.renderViewport.znear = 0.25f;
+    state.renderViewport.zfar = 0.75f;
+  })};
+  uploads.submit();
+  for (const bool uber : {false, true}) {
+    SCOPED_TRACE(uber);
+    draw_layers(layers, target_layout(false), uber, [&](const Images& images) {
+      EXPECT_LE(worst_depth(images, [](float x, float) { return std::min(1.f, 0.75f - 0.5f * x); }), 1e-5f);
+    });
   }
 }
 

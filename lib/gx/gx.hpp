@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <type_traits>
 #include <cstring>
+#include <bit>
 #include <bitset>
 #include <memory>
 #include <array>
@@ -348,7 +349,7 @@ struct GXState {
     CopyTextureKey key;
     u32 width = 0;
     u32 height = 0;
-    GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
+    bool quantizeRgba6 = false;
     uint64_t producedFrame = 0;
     uint32_t consecutiveFrames = 0;
     bool variableBounds = false;
@@ -389,6 +390,7 @@ struct GXState {
   u32 currentPnMtx;
   Mat4x4<float> proj;
   GXProjectionType projType; // for GXGetProjectionv
+  bool clipDisabled = false;
   FogState fog;
   u32 zTextureBias = 0;
   u8 zTextureOp = GX_ZT_DISABLE;
@@ -463,6 +465,8 @@ struct GXState {
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
+  bool renderViewportOverride = false;
+  bool multisample = false;
   gfx::ClipRect logicalScissor{0, 0, 640, 480};
   // GXSetScissorBoxOffset, in logical EFB pixels.
   s32 scissorOffsetX = 0;
@@ -541,10 +545,15 @@ bool take_black() noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
 void resolve_sampled_textures(const ShaderInfo& info) noexcept;
 
-inline float clear_depth_value() {
-  const float normalizedDepth = static_cast<float>(g_gxState.clearDepth) / 16777215.f;
-  return UseReversedZ ? (1.f - normalizedDepth) : normalizedDepth;
+// invert the integer first. subtracting a rounded float from one loses odd Z24 values.
+inline float depth_from_z24(u32 z) {
+  z &= 0xffffffu;
+  if constexpr (UseReversedZ) z = 0xffffffu - z;
+  // match z_texture_depth even with fast-math reciprocal folding.
+  return z == 0 ? 0.f : std::bit_cast<float>(std::bit_cast<u32>(static_cast<float>(z) * 0x1p-24f) + 1u);
 }
+
+inline float clear_depth_value() { return depth_from_z24(g_gxState.clearDepth); }
 
 static inline bool requires_load_conversion(const GXTexObj_& obj) {
   switch (obj.format()) {
@@ -587,7 +596,8 @@ struct ShaderConfig {
   u8 fogRangeEnabled : 1 = false;
   u8 remapsDepth : 1 = false; // the depth comes from UniformLayout::depthPlane
   u8 logicSource : 2 = 0;     // LogicSource
-  u8 pad1 : 2 = 0;
+  u8 clipDisabled : 1 = false;
+  u8 pad1 : 1 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -669,7 +679,32 @@ struct BlendFunc {
 };
 // clears what the mode ignores and turns logic ops into plain blends, all but the kinds of GX_LO_OR.
 BlendFunc resolve_blend(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op) noexcept;
-LogicSource logic_source(GXBlendMode mode, GXLogicOp op) noexcept;
+constexpr GXBlendFactor efb_blend_factor(GXBlendFactor factor, bool hasAlpha) noexcept {
+  if (!hasAlpha && factor == GX_BL_DSTALPHA) return GX_BL_ONE;
+  if (!hasAlpha && factor == GX_BL_INVDSTALPHA) return GX_BL_ZERO;
+  return factor;
+}
+wgpu::CompareFunction to_compare_function(GXCompare func);
+wgpu::BlendState to_blend_state(GXBlendMode mode, GXBlendFactor src, GXBlendFactor dst, GXLogicOp op,
+                                u32 dstAlpha, bool dualSource);
+constexpr LogicSource logic_source(GXBlendMode mode, GXLogicOp op) noexcept {
+  if (mode != GX_BM_LOGIC) {
+    return LogicSource::Color;
+  }
+  switch (op) {
+  case GX_LO_NOR:
+  case GX_LO_EQUIV:
+  case GX_LO_INVCOPY:
+  case GX_LO_INVOR:
+  case GX_LO_NAND:
+    return LogicSource::Inverse;
+  case GX_LO_INV:
+  case GX_LO_SET:
+    return LogicSource::Ones;
+  default:
+    return LogicSource::Color;
+  }
+}
 // whether the op takes a draw of its own to invert what is there
 constexpr bool inverts_destination(GXBlendMode mode, GXLogicOp op) noexcept {
   return mode == GX_BM_LOGIC && (op == GX_LO_REVOR || op == GX_LO_NAND);

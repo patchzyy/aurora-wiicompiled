@@ -54,12 +54,6 @@ GXAttr vertex_color_attr(const ShaderConfig& config, u32 channel) noexcept;
 bool has_binormals(const ShaderConfig& config) noexcept;
 bool uses_texture_sample(const TevStage& stage) noexcept;
 
-// which TEV registers hold a clamped value. The others wrap to 8 bits when read as a, b or c.
-struct TevNormalized {
-  std::array<bool, MaxTevRegs> color{};
-  std::array<bool, MaxTevRegs> alpha{};
-
-  bool test(GXTevColorArg arg) const noexcept;
-  bool test(GXTevAlphaArg arg) const noexcept;
-};
+inline constexpr std::array<u32, 8> TevKonstValues{255, 223, 191, 159, 128, 96, 64, 32};
+u32 pack_tev_op(const TevOp& op) noexcept;
 }; // namespace aurora::gx

@@ -393,8 +393,27 @@ TEST_F(GXFifoTest, PokesWriteOnePixel) {
   decode_fifo(capture_fifo());
   ASSERT_EQ(draws.size(), 2u);
   EXPECT_EQ(draws[0].pipeline, Color | Alpha);
-  EXPECT_DOUBLE_EQ(draws[0].color.a, 0.2);
+  EXPECT_DOUBLE_EQ(draws[0].color.a, 0x30 / 255.0); // rgba6 drops the low two bits
   EXPECT_FLOAT_EQ(draws[1].depth, 0.f);
+}
+
+TEST_F(GXFifoTest, AlphaOnlyPokesRequireAnAlphaChannel) {
+  auto& draws = aurora::gfx::testing::clearDraws;
+  draws.clear();
+  GXPokeColorUpdate(GX_FALSE);
+  GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+  GXPokeARGB(1, 0, 0x12345678);
+  GXSetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+  GXPokeARGB(2, 0, 0x12345678);
+  GXPokeColorUpdate(GX_TRUE);
+  GXPokeARGB(3, 0, 0x12345678);
+  decode_fifo(capture_fifo());
+
+  ASSERT_EQ(draws.size(), 2u);
+  EXPECT_EQ(draws[0].rect.x, 2);
+  EXPECT_EQ(draws[0].pipeline, 2u); // alpha
+  EXPECT_EQ(draws[1].rect.x, 3);
+  EXPECT_EQ(draws[1].pipeline, 3u); // color and alpha
 }
 
 TEST_F(GXFifoTest, AutoSizedDrawPublishesAfterLengthPatch) {
@@ -1322,6 +1341,22 @@ TEST_F(GXFifoTest, TevAlphaOp_CompareA8EQ) {
 }
 
 // --- GXSetTevColorS10 ---
+
+TEST_F(GXFifoTest, TevRawBpSignedRangeAndKonstStayIndependent) {
+  using aurora::gx::fifo::handle_bp;
+  handle_bp(0xE283C00A); // k1: red 10, alpha 60
+  handle_bp(0xE33FF400); // reg0: blue -1024, green 1023
+  for (int red = -1024; red <= 1023; ++red) {
+    handle_bp(0xE27FF000u | (static_cast<u32>(red) & 0x7FFu));
+    ASSERT_FLOAT_EQ(g_gxState.colorRegs[GX_TEVREG0][0], static_cast<float>(red) / 255.f) << red;
+  }
+  const auto& color = g_gxState.colorRegs[GX_TEVREG0];
+  EXPECT_FLOAT_EQ(color[1], 1023.f / 255.f);
+  EXPECT_FLOAT_EQ(color[2], -1024.f / 255.f);
+  EXPECT_FLOAT_EQ(color[3], -1.f / 255.f);
+  EXPECT_FLOAT_EQ(g_gxState.kcolors[GX_KCOLOR1][0], 10.f / 255.f);
+  EXPECT_FLOAT_EQ(g_gxState.kcolors[GX_KCOLOR1][3], 60.f / 255.f);
+}
 
 TEST_F(GXFifoTest, TevColorS10_Positive) {
   GXColorS10 col = {511, 256, 100, 0};
@@ -3650,6 +3685,25 @@ TEST_F(GXFifoTest, LoadTexMtx2x4_Isolation) {
   // Slot 1 should remain zeroed
   EXPECT_FLOAT_EQ(g_gxState.texMtxs[1].m0[0], 0.0f);
   EXPECT_FLOAT_EQ(g_gxState.texMtxs[1].m1[1], 0.0f);
+}
+
+TEST_F(GXFifoTest, ClipModeChangesInvalidateThePipeline) {
+  EXPECT_FALSE(g_gxState.clipDisabled);
+  GXSetClipMode(GX_CLIP_DISABLE);
+  const auto disabled = capture_fifo();
+  g_gxState.dirty = 0;
+  decode_fifo(disabled);
+  EXPECT_TRUE(g_gxState.clipDisabled);
+  EXPECT_EQ(g_gxState.dirty, aurora::gx::DirtyPipeline | aurora::gx::DirtyUniform);
+
+  g_gxState.dirty = 0;
+  decode_fifo(disabled);
+  EXPECT_EQ(g_gxState.dirty, 0u);
+
+  GXSetClipMode(GX_CLIP_ENABLE);
+  decode_fifo(capture_fifo());
+  EXPECT_FALSE(g_gxState.clipDisabled);
+  EXPECT_EQ(g_gxState.dirty, aurora::gx::DirtyPipeline | aurora::gx::DirtyUniform);
 }
 
 // --- GXSetProjection (XF 0x1020-0x1026) ---

@@ -20,8 +20,12 @@ struct alignas(16) Uniforms {
   Vec4<float> copyFilter{0.f, 64.f, 0.f, 0.f};
   // Opaque alpha, filter row stride in texels, clamp UV top and bottom.
   Vec4<float> flags{0.f, 1.f, 0.f, 1.f};
+  float gammaExponent = 1.f;
+  uint32_t convertToYuv = 0;
+  uint32_t quantizeRgba6 = 0;
+  uint32_t filterMask = 0x1ffu;
 };
-static_assert(sizeof(Uniforms) == 48);
+static_assert(sizeof(Uniforms) == 64);
 
 struct ConvRequest {
   GXTexFmt fmt;

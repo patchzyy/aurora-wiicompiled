@@ -120,10 +120,18 @@ extern "C" {
 #define GX_AURORA_MTX_ARRAY_OBJECT 0x0046
 
 /**
- * Writes one EFB pixel. Must be followed by a u16 x, a u16 y, a u32 value (ARGB or a 24-bit depth) and a u8 that is 1
- * for a depth. See GXPokeARGB and GXPokeZ.
+ * Writes one EFB pixel. Followed by u16 x, u16 y, u32 value (ARGB or 24-bit depth) and u8 flags.
+ * color pokes optionally carry a u16 blend descriptor and u8 destination alpha.
+ * depth pokes optionally carry a u8 comparison. zero flags write all color channels.
  */
 #define GX_AURORA_POKE_EFB 0x0047
+#define GX_AURORA_POKE_DEPTH 0x01
+#define GX_AURORA_POKE_SKIP_RGB 0x02
+#define GX_AURORA_POKE_SKIP_ALPHA 0x04
+#define GX_AURORA_POKE_DITHER 0x08
+#define GX_AURORA_POKE_BLEND 0x10
+#define GX_AURORA_POKE_DST_ALPHA 0x20
+#define GX_AURORA_POKE_Z_COMPARE 0x40
 
 /**
  * Asynchronous readback of EFB points.
@@ -215,6 +223,7 @@ void GXApplyBPReg(u8 reg, u32 value);
  * the display copies into it. BP 0x4B has their destinations. Without this it shows the newest copy.
  */
 void AuroraShowDisplayCopies(u32 address, u32 lines);
+void AuroraCopyTexWithControl(void* dest, u32 control);
 
 /**
  * Shows nothing but black for the current frame, as VI does when it is blanked.
@@ -395,6 +404,9 @@ GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraRead
 
 // submits without presenting and waits for the copy an earlier GXCopyTex made, in the layout the hardware writes.
 GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size);
+// returns the channels captured at this fifo position.
+enum { AURORA_PEEK_COLOR = 1, AURORA_PEEK_DEPTH = 2 };
+u32 AuroraRefreshPokes(void);
 // fetch the display copy at a physical XFB address as packed Y0 Cb Y1 Cr rows
 GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size);
 
