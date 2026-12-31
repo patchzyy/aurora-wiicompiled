@@ -7,6 +7,7 @@
 #include "gfx/resources.hpp"
 #include "gx/blended_fields.hpp"
 #include "gx/shader_info.hpp"
+#include "webgpu/gpu.hpp"
 
 #include <array>
 #include <cmath>
@@ -204,6 +205,7 @@ protected:
     gfx::detail::resources().limits.minUniformBufferOffsetAlignment = 256;
     gfx::detail::resources().limits.minStorageBufferOffsetAlignment = 256;
     gfx::detail::testing::suppress_render_worker(true);
+    webgpu::g_frameBuffer.format = wgpu::TextureFormat::RGBA8Unorm;
     m_frame.uniforms.chunks = {{.data = m_memory.data(), .size = m_memory.size()}};
     gfx::detail::begin_recording(m_frame, 0);
     // Every number is one of its own.
