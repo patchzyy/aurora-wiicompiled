@@ -203,6 +203,18 @@ elseif (_aurora_dawn_provider STREQUAL "package")
       if (_dawn_system STREQUAL "windows" AND _dawn_arch STREQUAL "amd64")
         set(AURORA_DAWN_PACKAGE_URL_HASH
           "SHA256=42a7a295c87b2e8a36312e2f84a5823aac63325e8e1d271bc7ced6f83bfb075f")
+      elseif (_dawn_system STREQUAL "linux" AND _dawn_arch STREQUAL "x86_64")
+        set(AURORA_DAWN_PACKAGE_URL_HASH
+          "SHA256=2a4523426ab9b3a8970b4e151c3b005304ad37c2c01bcff80c78fffe486fc768")
+      elseif (_dawn_system STREQUAL "linux" AND _dawn_arch STREQUAL "aarch64")
+        set(AURORA_DAWN_PACKAGE_URL_HASH
+          "SHA256=581794bf00ae8dcd437ca092df126b1663617b546899cb4945ca7efdbf7a6e1e")
+      elseif (_dawn_system STREQUAL "darwin" AND _dawn_arch STREQUAL "arm64")
+        set(AURORA_DAWN_PACKAGE_URL_HASH
+          "SHA256=c36e2ef9c7b9d395462973dbb62076c246b9e550ec7bcfc224171e8d42b02b83")
+      elseif (_dawn_system STREQUAL "darwin" AND _dawn_arch STREQUAL "x86_64")
+        set(AURORA_DAWN_PACKAGE_URL_HASH
+          "SHA256=50372516823ae5d701249bd0c21f0b1a0f18c1d568b21c068fdc202deea00dc4")
       endif ()
     endif ()
   endif ()
