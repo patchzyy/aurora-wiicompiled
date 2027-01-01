@@ -16,6 +16,7 @@
 #include <aurora/gfx.h>
 #include <aurora/render_size_limits.hpp>
 #include <magic_enum.hpp>
+#include <SDL3/SDL_video.h>
 #include <webgpu/webgpu_cpp.h>
 
 #include "../gx/gx.hpp"
@@ -828,6 +829,14 @@ static bool create_surface() {
   return true;
 }
 
+bool is_surfaceless() noexcept {
+  if (!window::is_headless()) {
+    return false;
+  }
+  const char* driver = SDL_GetCurrentVideoDriver();
+  return driver != nullptr && (SDL_strcmp(driver, "offscreen") == 0 || SDL_strcmp(driver, "dummy") == 0);
+}
+
 bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (!g_instance) {
     Log.info("Creating WebGPU instance");
@@ -880,7 +889,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   g_dawnInstance->EnableBackendValidation(backend != WGPUBackendType::D3D12);
 #endif
 
-  if (!create_surface()) {
+  const bool surfaceless = is_surfaceless();
+  if (!surfaceless && !create_surface()) {
     return false;
   }
   {
@@ -888,7 +898,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         .featureLevel = wgpu::FeatureLevel::Compatibility,
         .powerPreference = wgpu::PowerPreference::HighPerformance,
         .backendType = backend,
-        .compatibleSurface = g_surface,
+        .compatibleSurface = surfaceless ? nullptr : g_surface,
     };
     Log.info("Requesting adapter\n  Feature level: {}\n  Power preference: {}\n  Backend: {}\n  Compatible surface: {}",
              magic_enum::enum_name(options.featureLevel), magic_enum::enum_name(options.powerPreference),
@@ -1140,22 +1150,26 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   }
   g_queue = g_device.GetQueue();
 
-  const wgpu::Status status = g_surface.GetCapabilities(g_adapter, &g_surfaceCapabilities);
-  if (status != wgpu::Status::Success) {
-    Log.error("Failed to get surface capabilities: {}", magic_enum::enum_name(status));
-    return false;
-  }
-  if (g_surfaceCapabilities.formatCount == 0) {
-    Log.error("Surface has no formats");
-    return false;
-  }
-  if (g_surfaceCapabilities.presentModeCount == 0) {
-    Log.error("Surface has no present modes");
-    return false;
-  }
-  auto surfaceFormat = best_surface_format();
+  auto surfaceFormat = wgpu::TextureFormat::BGRA8Unorm;
+  auto presentMode = wgpu::PresentMode::Immediate;
   g_vsyncEnabled.store(g_config.vsync, std::memory_order_release);
-  auto presentMode = select_present_mode(g_surfaceCapabilities);
+  if (!surfaceless) {
+    const wgpu::Status status = g_surface.GetCapabilities(g_adapter, &g_surfaceCapabilities);
+    if (status != wgpu::Status::Success) {
+      Log.error("Failed to get surface capabilities: {}", magic_enum::enum_name(status));
+      return false;
+    }
+    if (g_surfaceCapabilities.formatCount == 0) {
+      Log.error("Surface has no formats");
+      return false;
+    }
+    if (g_surfaceCapabilities.presentModeCount == 0) {
+      Log.error("Surface has no present modes");
+      return false;
+    }
+    surfaceFormat = best_surface_format();
+    presentMode = select_present_mode(g_surfaceCapabilities);
+  }
   Log.info("Using surface format {}, present mode {}", magic_enum::enum_name(surfaceFormat),
            magic_enum::enum_name(presentMode));
   const auto size = window::get_window_size();
@@ -1253,7 +1267,8 @@ void drop_surface() noexcept {
 
 static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight,
                                       bool force) {
-  if (!g_surface || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
+  if ((!g_surface && !is_surfaceless()) || !g_device || width == 0 || height == 0 || nativeHeight == 0 ||
+      nativeWidth == 0) {
     return;
   }
   const auto budgeted = render_size_limits::fit_framebuffer_to_budget(width, height, g_maxTextureDimension2D);
@@ -1271,16 +1286,18 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   }
   g_graphicsConfig.surfaceConfiguration.width = nativeWidth;
   g_graphicsConfig.surfaceConfiguration.height = nativeHeight;
-  if (const auto presentMode = select_present_mode(g_surfaceCapabilities);
-      presentMode != g_graphicsConfig.surfaceConfiguration.presentMode) {
-    Log.info("Using present mode {}", magic_enum::enum_name(presentMode));
-    g_graphicsConfig.surfaceConfiguration.presentMode = presentMode;
-  }
-  auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
-  surfaceConfiguration.device = g_device;
-  {
-    window::SurfaceLock surfaceLock;
-    g_surface.Configure(&surfaceConfiguration);
+  if (g_surface) {
+    if (const auto presentMode = select_present_mode(g_surfaceCapabilities);
+        presentMode != g_graphicsConfig.surfaceConfiguration.presentMode) {
+      Log.info("Using present mode {}", magic_enum::enum_name(presentMode));
+      g_graphicsConfig.surfaceConfiguration.presentMode = presentMode;
+    }
+    auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
+    surfaceConfiguration.device = g_device;
+    {
+      window::SurfaceLock surfaceLock;
+      g_surface.Configure(&surfaceConfiguration);
+    }
   }
   gfx::presentation::reset_vblank_pacing();
   g_frameBuffer = create_render_texture(width, height, true);
@@ -1308,7 +1325,7 @@ bool refresh_surface(bool recreate) {
     }
     return false;
   }
-  if ((!g_surface || recreate) && !create_surface()) {
+  if (!is_surfaceless() && (!g_surface || recreate) && !create_surface()) {
     return false;
   }
   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;

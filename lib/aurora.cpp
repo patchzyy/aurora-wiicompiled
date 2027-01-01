@@ -472,7 +472,7 @@ bool begin_frame_window() noexcept {
       return false;
     }
 
-    if (!g_surface) {
+    if (!webgpu::is_surfaceless() && !g_surface) {
       webgpu::refresh_surface(true);
 
       if (!g_surface) {
