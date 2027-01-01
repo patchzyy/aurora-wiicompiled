@@ -96,9 +96,12 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     ref.key = key;
   }
   auto& current = g_gxState.copyTextures[key.dest];
-  ref.record_copy(s_copyHistory, s_copyFrame, current);
+  ref.record_copy(s_copyHistory, s_copyFrame);
   current = ref;
   return ref;
+}
+void forget_patch_history(const void* dest, GXTexFmt format, u32 stridePixels) noexcept {
+  s_copyHistory.erase(std::tuple{dest, format, stridePixels});
 }
 void end_frame() noexcept { ++s_copyFrame; }
 void shutdown() noexcept {
@@ -165,8 +168,10 @@ void require_native_pose() noexcept {}
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }
 std::vector<bool> g_testKeptCopies;
-void note_interpolation_copy(bool kept, bool, bool, HashType, const GXState::CopyTextureRef*) noexcept {
+uint32_t g_testReplacedPatch = 0;
+uint32_t note_interpolation_copy(bool kept, bool, bool, HashType, const GXState::CopyTextureRef* copy) noexcept {
   g_testKeptCopies.push_back(kept);
+  return copy && !copy->key.stridePixels ? g_testReplacedPatch : 0;
 }
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());

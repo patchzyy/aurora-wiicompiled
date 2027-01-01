@@ -223,7 +223,8 @@ protected:
                                m_vertices.append(command.bytes));
       }
       if (draw.copied) {
-        note_interpolation_copy(*draw.copied, draw.depth, draw.picture != 0, draw.picture, draw.copy);
+        m_replacedPatch |=
+            note_interpolation_copy(*draw.copied, draw.depth, draw.picture != 0, draw.picture, draw.copy);
       }
     }
     m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
@@ -274,6 +275,7 @@ protected:
   std::vector<uint32_t> m_own;
   std::vector<uint32_t> m_copies;
   bool m_moves = false;
+  uint32_t m_replacedPatch = 0;
   PlainBytes m_vertices;
   std::vector<uint32_t> m_ownVertices;
   std::vector<uint32_t> m_vertexCopies;
@@ -592,18 +594,20 @@ TEST_F(FrameInterpolationTest, OnlyACompleteOverwriteReleasesThePatchDraws) {
   GXState::CopyTextureRef image{
       .key = {.dest = &dest, .width = 3755, .height = 1920, .format = GX_TF_RGBA8}, .width = 640, .height = 480};
   const Draw full{.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}, .copied = false, .copy = &image};
-  const auto check = [&](std::vector<Draw> draws, float expected) {
+  const auto check = [&](std::vector<Draw> draws, float expected, bool replaced = false) {
     draws.insert(draws.begin(), Draw{.slots = {translation(0.f, 0.f, -500.f)}, .copied = true, .copy = &patch});
     run_frame(draws);
     draws.front().slots.front() = translation(10.f, 0.f, -500.f);
+    m_replacedPatch = 0;
     run_frame(draws);
     EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), expected, 1e-3f);
+    EXPECT_EQ(m_replacedPatch, replaced ? 328u : 0u);
   };
   check({}, 10.f);
-  check({full}, 5.f);
+  check({full}, 5.f, true);
   // another retained picture still needs the original scene, whichever copy came first
   const Draw retained{.geometry = 3, .slots = {translation(0.f, 0.f, -500.f)}, .copied = true};
-  check({full, retained}, 10.f);
+  check({full, retained}, 10.f, true);
   check({retained, full}, 10.f);
   check({{.geometry = 3, .slots = retained.slots, .copied = false, .picture = 1}, full}, 10.f);
   check({{.geometry = 3, .slots = retained.slots, .copied = false, .depth = true}, full}, 10.f);

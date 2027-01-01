@@ -26,6 +26,7 @@ absl::flat_hash_map<const aurora::gfx::TextureRef*, uint64_t> s_uploadedContent;
 uint64_t s_paletteConversions = 0;
 uint64_t s_copyAllocations = 0;
 std::vector<aurora::gfx::ClipRect> s_textureBlits;
+std::vector<bool> s_linearBlits;
 aurora::gfx::ClipRect s_scaledArea{};
 uint64_t s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
 aurora::gfx::TextureHandle s_replacement;
@@ -77,6 +78,7 @@ void reset_texture_stubs() {
   s_paletteConversions = 0;
   s_copyAllocations = 0;
   s_textureBlits.clear();
+  s_linearBlits.clear();
   s_scaledArea = {};
   s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
   s_replacement.reset();
@@ -97,6 +99,7 @@ uint64_t palette_conversions() { return s_paletteConversions; }
 uint64_t copy_allocations() { return s_copyAllocations; }
 uint64_t texture_blits() { return s_textureBlits.size(); }
 const std::vector<gfx::ClipRect>& blit_rects() { return s_textureBlits; }
+const std::vector<bool>& linear_blits() { return s_linearBlits; }
 void set_scaled_area(gfx::ClipRect area) { s_scaledArea = area; }
 void set_guest_write_generation(uint64_t generation) { s_guestWriteGeneration = generation; }
 void set_replacement(gfx::TextureHandle handle, uint64_t id) {
@@ -169,8 +172,9 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
 GXTexFmt tlut_texture_format(GXTlutFmt format) noexcept { return GX_TF_RGBA8_PC; }
 
 void queue_palette_conv(tex_palette_conv::ConvRequest req) { ++s_paletteConversions; }
-void queue_texture_blit(const TextureHandle&, const TextureHandle&, ClipRect rect, bool) {
+void queue_texture_blit(const TextureHandle&, const TextureHandle&, ClipRect rect, bool linear) {
   s_textureBlits.push_back(rect);
+  s_linearBlits.push_back(linear);
 }
 void note_texture_read(const TextureHandle&) noexcept {}
 } // namespace aurora::gfx

@@ -65,6 +65,8 @@ void end_frame() noexcept;
 void shutdown() noexcept;
 
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept;
+// a patch that a whole copy replaced in the same frame says nothing about a later, persistent one
+void forget_patch_history(const void* dest, GXTexFmt format, u32 stridePixels) noexcept;
 void set_copy_cache_budget(uint64_t bytes) noexcept;
 uint64_t copy_cache_budget() noexcept;
 

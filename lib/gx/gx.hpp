@@ -380,12 +380,7 @@ struct GXState {
     bool quantizeRgba6 = false;
     uint32_t consecutiveFrames = 0;
 
-    void record_copy(CopyHistoryMap& history, uint64_t frame, const CopyTextureRef& previous) noexcept {
-      // a patch replaced before the frame ends says nothing about a later, persistent texture
-      if (!key.stridePixels && previous.key.stridePixels) {
-        const auto old = history.find(std::tuple{key.dest, previous.key.format, previous.key.stridePixels});
-        if (old != history.end() && old->second.producedFrame == frame) history.erase(old);
-      }
+    void record_copy(CopyHistoryMap& history, uint64_t frame) noexcept {
       consecutiveFrames = history[std::tuple{key.dest, key.format, key.stridePixels}].record(key, frame);
       ++revision;
     }

@@ -296,8 +296,10 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const bool depth = is_depth_format(texCopyFmt);
   const bool cleared = clears_efb(src, clearColor, clearAlpha, clearDepth);
   const std::array<u32, 3> kind{width, height, static_cast<u32>(texCopyFmt)};
-  note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth, cleared,
-                          cleared && frame_interpolation_active() ? xxh3_hash(kind) : 0, &current);
+  const auto replaced =
+      note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth, cleared,
+                              cleared && frame_interpolation_active() ? xxh3_hash(kind) : 0, &current);
+  if (replaced != 0) texture::forget_patch_history(dest, texCopyFmt, replaced);
 }
 } // namespace aurora::gx
 

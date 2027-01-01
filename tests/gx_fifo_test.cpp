@@ -27,6 +27,7 @@ using aurora::gx::g_gxState;
 
 namespace aurora::gx {
 extern std::vector<bool> g_testKeptCopies;
+extern uint32_t g_testReplacedPatch;
 } // namespace aurora::gx
 
 namespace aurora::gfx {
@@ -559,9 +560,13 @@ TEST_F(GXFifoTest, SmallPicturesThatAreMadeOnceAreKept) {
 
 TEST_F(GXFifoTest, ResizingPatchInSharedBufferPreservesRecurringCopies) {
   using aurora::gx::g_testKeptCopies;
-  auto* dest = reinterpret_cast<void*>(0x8000);
   aurora::gx::fifo::init();
-  for (u16 frame = 0; frame < 6; ++frame) {
+  // a patch whose draws stay in the picture has to become a recurring copy as well
+  for (const u16 step : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
+    const bool replaced = step < 6;
+    const u16 frame = step % 6;
+    auto* dest = reinterpret_cast<void*>(replaced ? 0x8000 : 0xA000);
+    aurora::gx::g_testReplacedPatch = replaced ? 328 : 0;
     g_testKeptCopies.clear();
     aurora::gx::fifo::begin_frame();
     const u16 width = frame % 2 ? 326 : 324;
@@ -570,7 +575,7 @@ TEST_F(GXFifoTest, ResizingPatchInSharedBufferPreservesRecurringCopies) {
     GXSetTexCopyDst(328, height, GX_TF_RGBA8, GX_FALSE);
     GXCopyTex(dest, GX_FALSE);
     GXSetTexCopyDst(width, height, GX_CTF_R8, GX_FALSE);
-    GXCopyTex(reinterpret_cast<void*>(0x9000), GX_FALSE);
+    GXCopyTex(reinterpret_cast<void*>(replaced ? 0x9000 : 0xB000), GX_FALSE);
     GXSetTexCopySrc(0, 0, 640, 480);
     GXSetTexCopyDst(640, 480, GX_TF_RGBA8, GX_FALSE);
     GXCopyTex(dest, GX_FALSE);
@@ -578,8 +583,9 @@ TEST_F(GXFifoTest, ResizingPatchInSharedBufferPreservesRecurringCopies) {
     aurora::gx::fifo::drain();
     aurora::gx::fifo::end_frame();
     aurora::gx::texture::end_frame();
-    EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, frame < 2, frame < 2, frame < 2})) << frame;
+    EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{replaced || frame < 2, frame < 2, frame < 2, frame < 2})) << step;
   }
+  aurora::gx::g_testReplacedPatch = 0;
 }
 
 TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {

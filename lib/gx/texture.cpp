@@ -180,6 +180,7 @@ struct PartialCopy {
 struct PatchedTexture {
   std::weak_ptr<gfx::TextureRef> base;
   u32 baseVersion = 0;
+  bool linear = false;
   gfx::TextureHandle handle;
   uint64_t serial = 0;
 };
@@ -874,6 +875,8 @@ gfx::TextureHandle apply_partial_copies(const GXTexObj_& obj, const gfx::Texture
   const auto address = reinterpret_cast<uintptr_t>(obj.data);
   const auto columns = gfx::readback::tiles_x(*layout, obj.width());
   const auto rows = gfx::readback::tiles_y(*layout, obj.height());
+  // both are scaled here, so the sampler no longer smooths them
+  const bool linear = obj.mag_filter() == GX_LINEAR;
   PatchedTexture* result = nullptr;
   for (const auto& patch : s_partialCopies) {
     const auto it = g_gxState.copyTextures.find(patch.dest);
@@ -900,7 +903,8 @@ gfx::TextureHandle apply_partial_copies(const GXTexObj_& obj, const gfx::Texture
       const auto height = std::max(obj.height(), static_cast<u32>(scaled.height));
       // the content cache can share the original pixels across unrelated addresses
       result = &s_patchedTextures[streaming_key(obj)];
-      const bool changed = result->base.lock() != base || result->baseVersion != base->contentVersion;
+      const bool changed = result->base.lock() != base || result->baseVersion != base->contentVersion ||
+                           result->linear != linear;
       // blits precede all draws in a pass. an earlier draw must keep its own version.
       if (!result->handle || result->handle->size.width != width || result->handle->size.height != height ||
           (changed && result->handle->lastSampledFrame == s_frameCount)) {
@@ -909,9 +913,10 @@ gfx::TextureHandle apply_partial_copies(const GXTexObj_& obj, const gfx::Texture
       if (changed || !result->serial) {
         result->base = base;
         result->baseVersion = base->contentVersion;
+        result->linear = linear;
         result->serial = 0;
         base->lastSampledFrame = s_frameCount;
-        gfx::queue_texture_blit(base, result->handle);
+        gfx::queue_texture_blit(base, result->handle, {}, linear);
       }
     }
     if (patch.serial > result->serial) {
@@ -924,7 +929,7 @@ gfx::TextureHandle apply_partial_copies(const GXTexObj_& obj, const gfx::Texture
       const int top = edge(y, size.height, obj.height());
       const int right = edge(x + copy.width, size.width, obj.width());
       const int bottom = edge(y + copy.height, size.height, obj.height());
-      gfx::queue_texture_blit(copy.handle, result->handle, {left, top, right - left, bottom - top});
+      gfx::queue_texture_blit(copy.handle, result->handle, {left, top, right - left, bottom - top}, linear);
       result->serial = patch.serial;
     }
   }
@@ -961,7 +966,7 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     copy = &s_copyCache.insert_pinned(key, {.handle = std::move(handle), .key = key}, bytes);
     ++s_stats.copyCacheMisses;
   }
-  copy->record_copy(s_copyHistory, s_frameCount, current);
+  copy->record_copy(s_copyHistory, s_frameCount);
   // the spare's revision invalidates derived textures but says nothing about this destination
   copy->revision += spareRevision;
   current = *copy;
@@ -973,6 +978,10 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
   update_cache_stats();
   invalidate_bindings();
   return current;
+}
+
+void forget_patch_history(const void* dest, GXTexFmt format, u32 stridePixels) noexcept {
+  s_copyHistory.erase(std::tuple{dest, format, stridePixels});
 }
 
 size_t texture_source_size(u32 format, u32 width, u32 height, u32 mipCount) noexcept {

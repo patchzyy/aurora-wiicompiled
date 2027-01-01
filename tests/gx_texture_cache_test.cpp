@@ -26,6 +26,7 @@ uint64_t palette_conversions();
 uint64_t copy_allocations();
 uint64_t texture_blits();
 const std::vector<gfx::ClipRect>& blit_rects();
+const std::vector<bool>& linear_blits();
 void set_scaled_area(gfx::ClipRect area);
 void set_guest_write_generation(uint64_t generation);
 gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 format = GX_TF_RGBA8_PC);
@@ -115,6 +116,7 @@ TEST_F(GxTextureCacheTest, TemporaryPatchesDoNotAgeAFuturePersistentCopy) {
     EXPECT_EQ(copy.consecutiveFrames, 0u);
     EXPECT_EQ(copy_texture(&dest, 640, 480).consecutiveFrames, frame);
     EXPECT_EQ(copy_texture(&dest, 640, 480).consecutiveFrames, frame);
+    texture::forget_patch_history(&dest, GX_TF_RGBA8, 328);
     if (frame == 4) evict_copy_texture(&dest);
     texture::end_frame();
   }
@@ -459,6 +461,15 @@ TEST_F(GxTextureCacheTest, PaddedCopiesPreserveScaledPixelsAndUntouchedColumns) 
   EXPECT_NE(small, first);
   EXPECT_EQ(small->size.width, 328u);
   EXPECT_EQ(blits.back(), (gfx::ClipRect{0, 0, 324, 100}));
+
+  // scaling follows the filter that the game draws the picture with
+  EXPECT_EQ(std::ranges::count(testing::linear_blits(), true), 0);
+  const auto count = blits.size();
+  g_gxState.loadedTextures[0].mode0 |= 1u << 4;
+  texture::invalidate_bindings();
+  resolve_sampled_textures(info);
+  EXPECT_EQ(testing::linear_blits().size(), count + 2);
+  EXPECT_EQ(std::ranges::count(testing::linear_blits(), true), 2);
 }
 
 TEST_F(GxTextureCacheTest, AdjacentPatchesUseNativeTileOffsetsAndShareScaledEdges) {

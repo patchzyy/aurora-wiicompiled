@@ -4832,13 +4832,15 @@ void enable_pane_handover(bool enabled) noexcept {
   s_paneHandover.store(enabled, std::memory_order_relaxed);
 }
 
-void note_interpolation_copy(bool kept, bool depth, bool cleared, HashType picture,
-                             const GXState::CopyTextureRef* copy) noexcept {
+uint32_t note_interpolation_copy(bool kept, bool depth, bool cleared, HashType picture,
+                                 const GXState::CopyTextureRef* copy) noexcept {
+  uint32_t replaced = 0;
   s_needsNativePose |= depth;
   // a patch overwritten by a full copy in the same frame was temporary, even on its first appearance
   if (s_pendingPatch.dest && !depth && copy && !copy->key.stridePixels && copy->key.dest == s_pendingPatch.dest &&
       copy->key.format == s_pendingPatch.format && copy->width >= s_pendingPatch.stride &&
       copy->height >= s_pendingPatch.height) {
+    replaced = s_pendingPatch.stride;
     s_pendingPatch = {};
   } else if (kept || cleared || depth) {
     keep_pending_patch();
@@ -4850,7 +4852,7 @@ void note_interpolation_copy(bool kept, bool depth, bool cleared, HashType pictu
       keep_draws(s_currentDraws.size());
     }
   }
-  if (!cleared) return;
+  if (!cleared) return replaced;
   s_firstSinceCopy = s_currentDraws.size();
   if (picture != 0) {
     // Another picture has another camera, and what is drawn into both looks alike.
@@ -4871,5 +4873,6 @@ void note_interpolation_copy(bool kept, bool depth, bool cleared, HashType pictu
     }
   }
   s_firstOfPicture = s_currentFrameTransforms.size();
+  return replaced;
 }
 } // namespace aurora::gx
