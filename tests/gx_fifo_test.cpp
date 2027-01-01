@@ -378,6 +378,20 @@ TEST_F(GXCoPlanarTest, OpsThatInvertTheTargetFirstDoNotMerge) {
   aurora::gfx::testing::mergeDraws = false;
 }
 
+TEST_F(GXCoPlanarTest, MergingSeparatesFilterQuadsFromOrdinaryBatches) {
+  GXSetNumTevStages(1);
+  GXSetNumIndStages(0);
+  GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+  Corners two = Quad;
+  two.insert(two.end(), Quad.begin(), Quad.end());
+  aurora::gfx::testing::mergeDraws = true;
+  aurora::gfx::g_testDrawCount = 0;
+  for (const auto& vertices : {Quad, two, two, Quad}) draw(GX_QUADS, vertices, First);
+  decode_fifo(capture_fifo());
+  aurora::gfx::testing::mergeDraws = false;
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, 3u);
+}
+
 TEST_F(GXCoPlanarTest, HasTheDepthRangeOfItsTriangle) {
   start();
   GXSetViewport(0, 0, 640, 480, 0.75f, 0.25f);
@@ -541,6 +555,31 @@ TEST_F(GXFifoTest, SmallPicturesThatAreMadeOnceAreKept) {
   copy_in_a_frame(0x4000, 640, 456, GX_TF_RGB565);
   copy_in_a_frame(0x5000, 64, 64, GX_TF_Z24X8);
   EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, false}));
+}
+
+TEST_F(GXFifoTest, ResizingPatchInSharedBufferPreservesRecurringCopies) {
+  using aurora::gx::g_testKeptCopies;
+  auto* dest = reinterpret_cast<void*>(0x8000);
+  aurora::gx::fifo::init();
+  for (u16 frame = 0; frame < 6; ++frame) {
+    g_testKeptCopies.clear();
+    aurora::gx::fifo::begin_frame();
+    const u16 width = frame % 2 ? 326 : 324;
+    const u16 height = 76 + 4 * frame;
+    GXSetTexCopySrc(640 - width, 194, width, height);
+    GXSetTexCopyDst(328, height, GX_TF_RGBA8, GX_FALSE);
+    GXCopyTex(dest, GX_FALSE);
+    GXSetTexCopyDst(width, height, GX_CTF_R8, GX_FALSE);
+    GXCopyTex(reinterpret_cast<void*>(0x9000), GX_FALSE);
+    GXSetTexCopySrc(0, 0, 640, 480);
+    GXSetTexCopyDst(640, 480, GX_TF_RGBA8, GX_FALSE);
+    GXCopyTex(dest, GX_FALSE);
+    GXCopyTex(dest, GX_FALSE);
+    aurora::gx::fifo::drain();
+    aurora::gx::fifo::end_frame();
+    aurora::gx::texture::end_frame();
+    EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, frame < 2, frame < 2, frame < 2})) << frame;
+  }
 }
 
 TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {

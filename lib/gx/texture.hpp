@@ -48,6 +48,18 @@ void invalidate_bindings() noexcept;
 // GXInvalidateTexAll: cached sources are checked against guest memory before their next reuse.
 void invalidate_sources() noexcept;
 uint64_t current_bind_generation() noexcept;
+// some filters spread their taps across separate draws instead of tev stages
+inline CopyPass copy_pass(GXPrimitive prim, u16 count) noexcept {
+  const auto& state = g_gxState;
+  if (state.projType != GX_ORTHOGRAPHIC || count != 4 || (prim != GX_QUADS && prim != GX_TRIANGLESTRIP) ||
+      state.numTevStages != 1 || state.numIndStages || state.blendMode != GX_BM_BLEND) {
+    return CopyPass::Normal;
+  }
+  if (state.blendFacSrc == GX_BL_SRCALPHA && state.blendFacDst == GX_BL_INVSRCALPHA) return CopyPass::Feedback;
+  if ((state.blendFacSrc == GX_BL_ONE || state.blendFacSrc == GX_BL_SRCALPHA) && state.blendFacDst == GX_BL_ONE)
+    return CopyPass::Additive;
+  return CopyPass::Normal;
+}
 void invalidate_replacement(uint64_t replacementId) noexcept;
 void end_frame() noexcept;
 void shutdown() noexcept;

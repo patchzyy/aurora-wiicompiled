@@ -94,6 +94,7 @@ struct Draw {
   bool depth = false;
   // The picture that is complete with it, if the framebuffer is empty after that copy.
   HashType picture = 0;
+  const GXState::CopyTextureRef* copy = nullptr;
   AttrConfig directPosition{.attrType = GX_DIRECT, .cnt = 3, .compType = GX_F32, .le = false};
   std::vector<DirectCommand> direct;
   uint32_t vertices = 3;
@@ -222,7 +223,7 @@ protected:
                                m_vertices.append(command.bytes));
       }
       if (draw.copied) {
-        note_interpolation_copy(*draw.copied, draw.depth, draw.picture != 0, draw.picture);
+        note_interpolation_copy(*draw.copied, draw.depth, draw.picture != 0, draw.picture, draw.copy);
       }
     }
     m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
@@ -582,6 +583,41 @@ TEST_F(FrameInterpolationTest, RetainedCopyIncludesEarlierUnclearedDraws) {
   run_frame({draw(0.f), last});
   run_frame({draw(10.f), last}, {0.3f, 0.7f});
   EXPECT_EQ(staged_position(block(0, 1, 2)).m0.w(), 10.f);
+}
+
+TEST_F(FrameInterpolationTest, OnlyACompleteOverwriteReleasesThePatchDraws) {
+  int dest = 0, other = 0;
+  const GXState::CopyTextureRef patch{
+      .key = {.dest = &dest, .format = GX_TF_RGBA8, .stridePixels = 328}, .width = 324, .height = 76};
+  GXState::CopyTextureRef image{
+      .key = {.dest = &dest, .width = 3755, .height = 1920, .format = GX_TF_RGBA8}, .width = 640, .height = 480};
+  const Draw full{.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}, .copied = false, .copy = &image};
+  const auto check = [&](std::vector<Draw> draws, float expected) {
+    draws.insert(draws.begin(), Draw{.slots = {translation(0.f, 0.f, -500.f)}, .copied = true, .copy = &patch});
+    run_frame(draws);
+    draws.front().slots.front() = translation(10.f, 0.f, -500.f);
+    run_frame(draws);
+    EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), expected, 1e-3f);
+  };
+  check({}, 10.f);
+  check({full}, 5.f);
+  // another retained picture still needs the original scene, whichever copy came first
+  const Draw retained{.geometry = 3, .slots = {translation(0.f, 0.f, -500.f)}, .copied = true};
+  check({full, retained}, 10.f);
+  check({retained, full}, 10.f);
+  check({{.geometry = 3, .slots = retained.slots, .copied = false, .picture = 1}, full}, 10.f);
+  check({{.geometry = 3, .slots = retained.slots, .copied = false, .depth = true}, full}, 10.f);
+  image.width = 324;
+  check({full}, 10.f);
+  image.width = 640;
+  image.height = 72;
+  check({full}, 10.f);
+  image.height = 480;
+  image.key.dest = &other;
+  check({full}, 10.f);
+  image.key.dest = &dest;
+  image.key.format = GX_TF_RGB565;
+  check({full}, 10.f);
 }
 
 TEST_F(FrameInterpolationTest, WhatDoesNotMoveNeedsNoCopy) {

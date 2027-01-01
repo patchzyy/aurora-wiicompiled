@@ -379,6 +379,14 @@ std::vector<DrawSummary> s_previousDraws;
 std::vector<DrawSummary> s_currentDraws;
 // first unprotected draw still in the framebuffer.
 size_t s_firstSinceCopy = 0;
+struct PendingPatch {
+  const void* dest = nullptr;
+  GXTexFmt format = GX_TF_I4;
+  u32 stride = 0;
+  u32 height = 0;
+  size_t end = 0;
+};
+PendingPatch s_pendingPatch;
 // The first draw since the framebuffer was cleared, and the pictures that the frame put away until then.
 size_t s_firstOfPicture = 0;
 std::vector<HashType> s_pictures;
@@ -1379,6 +1387,7 @@ void begin_frame_interpolation(bool recording) noexcept {
   s_blocks.clear();
   s_knownMotionOf.clear();
   s_firstSinceCopy = 0;
+  s_pendingPatch = {};
   s_firstOfPicture = 0;
   s_skinLooks = s_pictures.empty() ? &s_previousLooks : nullptr;
   s_pictures.clear();
@@ -3674,12 +3683,26 @@ bool write_handed_panes(std::span<const float> weights, size_t extraPictures, bo
   }
   return true;
 }
+
+void keep_draws(size_t end) noexcept {
+  for (; s_firstSinceCopy < end; ++s_firstSinceCopy) {
+    s_currentFrameTransforms[s_firstSinceCopy].kept = true;
+    s_currentDraws[s_firstSinceCopy].kept = true;
+  }
+}
+
+void keep_pending_patch() noexcept {
+  if (!s_pendingPatch.dest) return;
+  keep_draws(s_pendingPatch.end);
+  s_pendingPatch = {};
+}
 } // namespace
 
 bool finalize_frame_interpolation(std::span<const float> weights, gfx::StagedBytes& uniforms, size_t alignment,
                                   std::vector<uint32_t>& blockCopies, gfx::StagedBytes& vertices,
                                   std::vector<uint32_t>& vertexCopies, std::vector<WGPUBindGroup>& textures,
                                   SkinStorage skin) noexcept {
+  keep_pending_patch();
   s_handedPanes.clear();
   blockCopies.clear();
   vertexCopies.clear();
@@ -4809,14 +4832,26 @@ void enable_pane_handover(bool enabled) noexcept {
   s_paneHandover.store(enabled, std::memory_order_relaxed);
 }
 
-void note_interpolation_copy(bool kept, bool depth, bool cleared, HashType picture) noexcept {
+void note_interpolation_copy(bool kept, bool depth, bool cleared, HashType picture,
+                             const GXState::CopyTextureRef* copy) noexcept {
   s_needsNativePose |= depth;
-  for (size_t i = s_firstSinceCopy; kept && i < s_currentFrameTransforms.size(); ++i) {
-    s_currentFrameTransforms[i].kept = true;
-    s_currentDraws[i].kept = true;
+  // a patch overwritten by a full copy in the same frame was temporary, even on its first appearance
+  if (s_pendingPatch.dest && !depth && copy && !copy->key.stridePixels && copy->key.dest == s_pendingPatch.dest &&
+      copy->key.format == s_pendingPatch.format && copy->width >= s_pendingPatch.stride &&
+      copy->height >= s_pendingPatch.height) {
+    s_pendingPatch = {};
+  } else if (kept || cleared || depth) {
+    keep_pending_patch();
   }
-  if (kept || cleared) s_firstSinceCopy = s_currentFrameTransforms.size();
+  if (kept) {
+    if (!cleared && copy && copy->key.dest && copy->key.stridePixels) {
+      s_pendingPatch = {copy->key.dest, copy->key.format, copy->key.stridePixels, copy->height, s_currentDraws.size()};
+    } else {
+      keep_draws(s_currentDraws.size());
+    }
+  }
   if (!cleared) return;
+  s_firstSinceCopy = s_currentDraws.size();
   if (picture != 0) {
     // Another picture has another camera, and what is drawn into both looks alike.
     s_pictures.push_back(picture);

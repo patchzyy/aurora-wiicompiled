@@ -154,7 +154,8 @@ void record_direct_vertices(GXPrimitive primitive, const AttrConfig& position, u
 
 // retained copies need the original pose of every draw still in the framebuffer. `picture` tells pictures apart that a
 // frame puts away in textures before it goes on with an empty framebuffer, as it does with what a lake reflects.
-void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false, HashType picture = 0) noexcept;
+void note_interpolation_copy(bool kept, bool depth = false, bool cleared = false, HashType picture = 0,
+                             const GXState::CopyTextureRef* copy = nullptr) noexcept;
 void enable_pane_handover(bool enabled) noexcept;
 void require_native_pose() noexcept;
 

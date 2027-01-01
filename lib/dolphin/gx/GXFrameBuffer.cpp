@@ -263,7 +263,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                        static_cast<u32>(src.height) <= g_gxState.texCopyDstHeight;
   const auto width = partial ? static_cast<u32>(src.width) : g_gxState.texCopyDstWidth;
   const auto height = partial ? static_cast<u32>(src.height) : g_gxState.texCopyDstHeight;
-  const auto [dstWidth, dstHeight] = partial ? Vec2<u32>{width, height} : scale_copy_dst(width, height);
+  const auto [dstWidth, dstHeight] = scale_copy_dst(width, height);
   const auto copy = texture::resolve_copy_texture({
       .dest = dest,
       .width = dstWidth,
@@ -274,6 +274,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   auto& current = g_gxState.copyTextures[dest];
   current.width = width;
   current.height = height;
+  current.sourceRect = src;
   constexpr u32 intensityAndAuto = (1u << 15) | (1u << 16);
   const gfx::ResolveOptions options{
       .copyFilter = copy_filter_taps(),
@@ -296,7 +297,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const bool cleared = clears_efb(src, clearColor, clearAlpha, clearDepth);
   const std::array<u32, 3> kind{width, height, static_cast<u32>(texCopyFmt)};
   note_interpolation_copy(!depth && copy.consecutiveFrames < BakeFrames, depth, cleared,
-                          cleared && frame_interpolation_active() ? xxh3_hash(kind) : 0);
+                          cleared && frame_interpolation_active() ? xxh3_hash(kind) : 0, &current);
 }
 } // namespace aurora::gx
 

@@ -157,6 +157,8 @@ struct DrawCache {
   DrawPipeline* pipeline = nullptr;
   GXBindGroups bindGroups{};
   uint64_t bindGeneration = 0;
+  CopyPass copyPass = CopyPass::Normal;
+  gfx::ClipRect copyArea{};
   bool texturesResolved = false; // since the uniform block was built
   GXVtxFmt fmt = GX_MAX_VTXFMT;
   u8 lineMode = 0;
@@ -726,11 +728,15 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   auto& pipeline = *cache.pipeline;
   const auto& shaderInfo = pipeline.shaderInfo;
 
-  const bool bindGroupsValid =
-      (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
+  const auto copyPass = texture::copy_pass(prim, vtxCount);
+  const bool bindGroupsValid = (state.dirty & DirtyTextures) == 0 &&
+      cache.bindGeneration == texture::current_bind_generation() && cache.copyPass == copyPass &&
+      (copyPass == CopyPass::Normal || cache.copyArea == state.logicalScissor);
   if (!bindGroupsValid) {
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
-    resolve_sampled_textures(shaderInfo);
+    resolve_sampled_textures(shaderInfo, copyPass);
+    cache.copyPass = copyPass;
+    cache.copyArea = state.logicalScissor;
     cache.bindGroups = build_bind_groups(shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
     cache.texturesResolved = true;
@@ -1229,6 +1235,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool cleanState = g_gxState.dirty == 0 && sDrawCache.same_sources() &&
                           fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           owned == sDrawCache.owned && direct == sDrawCache.direct &&
+                          texture::copy_pass(prim, vtxCount) == sDrawCache.copyPass &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   // keep an inverting draw's disjoint batches within the geometry we checked
@@ -1297,6 +1304,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         const u16 count = next.read<u16>();
         const u32 bytes = count * vtxSize;
         if (!count || usable_vertex_count(prim, count) != count || bytes > next.remaining() ||
+            texture::copy_pass(prim, count) != sDrawCache.copyPass ||
             totalVtxBytes + bytes > batch.size() || u32(lastDraw->vtxCount) + vtxCount + count > UINT16_MAX) {
           break;
         }

@@ -80,6 +80,7 @@ const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.t
 namespace texture {
 namespace {
 absl::flat_hash_map<GXState::CopyTextureKey, GXState::CopyTextureRef> s_copyTextures;
+GXState::CopyHistoryMap s_copyHistory;
 uint64_t s_copyFrame = 0;
 } // namespace
 
@@ -95,13 +96,14 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     ref.key = key;
   }
   auto& current = g_gxState.copyTextures[key.dest];
-  ref.record_copy(current, s_copyFrame);
+  ref.record_copy(s_copyHistory, s_copyFrame, current);
   current = ref;
   return ref;
 }
 void end_frame() noexcept { ++s_copyFrame; }
 void shutdown() noexcept {
   s_copyTextures.clear();
+  s_copyHistory.clear();
   g_gxState.copyTextures.clear();
   s_copyFrame = 0;
 }
@@ -163,7 +165,9 @@ void require_native_pose() noexcept {}
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }
 std::vector<bool> g_testKeptCopies;
-void note_interpolation_copy(bool kept, bool, bool, HashType) noexcept { g_testKeptCopies.push_back(kept); }
+void note_interpolation_copy(bool kept, bool, bool, HashType, const GXState::CopyTextureRef*) noexcept {
+  g_testKeptCopies.push_back(kept);
+}
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
   gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
 }
@@ -199,7 +203,7 @@ gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig&, ByteBuffer
   scratch.append_zeroes(MaxUniformSize);
   return build_uniform(info);
 }
-void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
+void resolve_sampled_textures(const ShaderInfo& info, CopyPass) noexcept {}
 } // namespace aurora::gx
 
 // --- Buffer push stubs ---

@@ -25,6 +25,8 @@ std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle);
 uint64_t palette_conversions();
 uint64_t copy_allocations();
 uint64_t texture_blits();
+const std::vector<gfx::ClipRect>& blit_rects();
+void set_scaled_area(gfx::ClipRect area);
 void set_guest_write_generation(uint64_t generation);
 gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 format = GX_TF_RGBA8_PC);
 void set_replacement(gfx::TextureHandle handle, uint64_t id = 1);
@@ -100,6 +102,28 @@ TEST_F(GxTextureCacheTest, SharedDestinationsKeepFormatAndStrideHistory) {
     EXPECT_EQ(partial.consecutiveFrames, i);
     texture::end_frame();
   }
+}
+
+TEST_F(GxTextureCacheTest, TemporaryPatchesDoNotAgeAFuturePersistentCopy) {
+  int dest = 0;
+  const auto patch = [&](u32 width, u32 height, u32 stride) {
+    return texture::resolve_copy_texture(
+        {.dest = &dest, .width = width, .height = height, .format = GX_TF_RGBA8, .stridePixels = stride});
+  };
+  for (u32 frame = 0; frame < 8; ++frame) {
+    const auto copy = patch(frame % 2 ? 326 : 324, 76 + 4 * frame, 328);
+    EXPECT_EQ(copy.consecutiveFrames, 0u);
+    EXPECT_EQ(copy_texture(&dest, 640, 480).consecutiveFrames, frame);
+    EXPECT_EQ(copy_texture(&dest, 640, 480).consecutiveFrames, frame);
+    if (frame == 4) evict_copy_texture(&dest);
+    texture::end_frame();
+  }
+  EXPECT_EQ(patch(326, 100, 336).consecutiveFrames, 0u);
+  EXPECT_EQ(patch(326, 100, 328).consecutiveFrames, 0u);
+  texture::end_frame();
+  EXPECT_EQ(patch(324, 76, 328).consecutiveFrames, 1u);
+  clear_copy_texture_cache();
+  EXPECT_EQ(patch(326, 100, 328).consecutiveFrames, 0u);
 }
 
 TEST_F(GxTextureCacheTest, ARecurringCopyCanLeaveTheViewBriefly) {
@@ -395,6 +419,135 @@ TEST_F(GxTextureCacheTest, CopyRevisionRequeuesDynamicPaletteConversion) {
   resolve_sampled_textures(info);
 
   EXPECT_EQ(testing::palette_conversions(), 2);
+}
+
+TEST_F(GxTextureCacheTest, PaddedCopiesPreserveScaledPixelsAndUntouchedColumns) {
+  std::vector<u8> pixels(328 * 100 * 4);
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1, GX_TF_RGBA8, 328, 100);
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  const auto patch = [&](u32 width, u32 physical) {
+    texture::resolve_copy_texture({.dest = pixels.data(), .width = physical, .height = 400,
+                                   .format = GX_TF_RGBA8, .stridePixels = 328});
+    auto& current = g_gxState.copyTextures.at(pixels.data());
+    current.width = width;
+    current.height = 100;
+    resolve_sampled_textures(info);
+    return g_gxState.textures[0].ref;
+  };
+  testing::set_scaled_area({0, 0, 1924, 400});
+  const auto first = patch(326, 1913);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->size.width, 1924u);
+  EXPECT_EQ(first->size.height, 400u);
+  const auto& blits = testing::blit_rects();
+  ASSERT_EQ(blits.size(), 2u);
+  EXPECT_EQ(blits[0], gfx::ClipRect{});
+  EXPECT_EQ(blits[1], (gfx::ClipRect{0, 0, 1912, 400}));
+  texture::invalidate_bindings();
+  resolve_sampled_textures(info);
+  EXPECT_EQ(blits.size(), 2u);
+
+  texture::end_frame();
+  copy_texture(pixels.data(), 3755, 1920);
+  EXPECT_EQ(patch(324, 1901), first);
+  ASSERT_EQ(blits.size(), 4u);
+  EXPECT_EQ(blits[2], gfx::ClipRect{});
+  EXPECT_EQ(blits[3], (gfx::ClipRect{0, 0, 1901, 400}));
+  testing::set_scaled_area({});
+  const auto small = patch(324, 324);
+  EXPECT_NE(small, first);
+  EXPECT_EQ(small->size.width, 328u);
+  EXPECT_EQ(blits.back(), (gfx::ClipRect{0, 0, 324, 100}));
+}
+
+TEST_F(GxTextureCacheTest, AdjacentPatchesUseNativeTileOffsetsAndShareScaledEdges) {
+  std::array<u8, 12 * 8 * 4> pixels{};
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1, GX_TF_RGBA8, 12, 8);
+  testing::set_scaled_area({0, 0, 70, 32});
+  for (auto tile : {3, 4, 5}) {
+    auto* dest = pixels.data() + tile * 64;
+    texture::resolve_copy_texture({.dest = dest, .width = 23, .height = 16, .format = GX_TF_RGBA8, .stridePixels = 12});
+    auto& current = g_gxState.copyTextures.at(dest);
+    current.width = current.height = 4;
+  }
+  resolve_sampled_textures(info);
+  EXPECT_EQ(testing::blit_rects(), (std::vector<gfx::ClipRect>{{}, {0, 16, 23, 16}, {23, 16, 24, 16}, {47, 16, 23, 16}}));
+  const auto original = g_gxState.textures[0].ref;
+  evict_copy_texture(pixels.data() + 4 * 64);
+  resolve_sampled_textures(info);
+  EXPECT_NE(g_gxState.textures[0].ref, original);
+  EXPECT_EQ(testing::blit_rects().size(), 7u);
+}
+
+TEST_F(GxTextureCacheTest, SeparateBlurDrawsAndTheirAdditiveUpsampleUseLogicalTexels) {
+  std::array<u8, 4> destination{};
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  auto& state = g_gxState;
+  state.numTevStages = 1;
+  state.projType = GX_ORTHOGRAPHIC;
+  state.blendMode = GX_BM_BLEND;
+  auto& obj = state.loadedTextures[0];
+  obj = make_texture(destination.data(), 1, GX_TF_RGBA8, 80, 60);
+  const gfx::ClipRect area{160, 0, 80, 60};
+  const auto copy = [&] {
+    auto result = copy_texture(destination.data(), 469, 240);
+    auto& current = state.copyTextures.at(destination.data());
+    current.width = 80;
+    current.height = 60;
+    current.sourceRect = area;
+    return result.handle;
+  };
+  const auto draw = [&] {
+    resolve_sampled_textures(info, texture::copy_pass(GX_QUADS, 4));
+    return state.textures[0].ref;
+  };
+  const auto full = copy();
+  state.logicalScissor = {0, 0, 80, 60};
+  EXPECT_EQ(draw(), full);
+  state.logicalScissor = area;
+  state.projType = GX_PERSPECTIVE;
+  EXPECT_EQ(draw(), full);
+  state.projType = GX_ORTHOGRAPHIC;
+  const auto level = draw();
+  ASSERT_NE(level, full);
+  EXPECT_EQ(level->size.width, 80u);
+  EXPECT_EQ(level->size.height, 60u);
+  const auto steps = testing::texture_blits();
+  EXPECT_GT(steps, 0u);
+  EXPECT_EQ(draw(), level);
+  EXPECT_EQ(testing::texture_blits(), steps);
+  copy();
+  EXPECT_EQ(draw(), level);
+  EXPECT_EQ(testing::texture_blits(), 2 * steps);
+  copy();
+  copy();
+  state.logicalScissor = {0, 0, 160, 120};
+  obj.mode0 = (1u << 4) | (4u << 5);
+  state.blendFacSrc = GX_BL_ONE;
+  state.blendFacDst = GX_BL_ONE;
+  EXPECT_EQ(draw(), level);
+  EXPECT_EQ(testing::texture_blits(), 3 * steps);
+  EXPECT_EQ(state.textures[0].texObj.mag_filter(), GX_LINEAR);
+  obj.mode0 = 0;
+  state.logicalScissor = area;
+  state.blendFacSrc = GX_BL_SRCALPHA;
+  state.blendFacDst = GX_BL_INVSRCALPHA;
+  EXPECT_EQ(draw(), level);
+  EXPECT_EQ(state.textures[0].texObj.mag_filter(), GX_NEAR);
+  state.logicalScissor = {0, 0, 160, 120};
+  obj.mode0 = (1u << 4) | (4u << 5);
+  state.blendFacDst = GX_BL_ONE;
+  EXPECT_EQ(draw(), level);
+  EXPECT_EQ(state.textures[0].texObj.mag_filter(), GX_LINEAR);
+  state.blendMode = GX_BM_NONE;
+  EXPECT_EQ(draw(), full);
+  texture::end_frame();
+  state.blendMode = GX_BM_BLEND;
+  EXPECT_EQ(draw(), full);
 }
 
 TEST_F(GxTextureCacheTest, BlursReadACopyAtTheSizeTheGameAskedFor) {

@@ -16,6 +16,7 @@
 #include <memory>
 #include <array>
 #include <cfloat>
+#include <tuple>
 
 #define M_PIF 3.14159265358979323846f
 
@@ -343,29 +344,49 @@ struct GXState {
     }
   };
 
+  // a scratch buffer can alternate several formats and strides while each copy changes size
+  struct CopyHistory {
+    uint64_t producedFrame = UINT64_MAX;
+    u32 width = 0;
+    u32 height = 0;
+    u32 consecutiveFrames = 0;
+    bool variableBounds = false;
+
+    bool recent(uint64_t frame) const noexcept {
+      // a moving copy can briefly disappear at the edge of the view
+      const auto window = variableBounds ? std::clamp(consecutiveFrames, 3u, 30u) : 3u;
+      return producedFrame != UINT64_MAX && frame - producedFrame <= window;
+    }
+
+    u32 record(const CopyTextureKey& key, uint64_t frame) noexcept {
+      const bool recurring = recent(frame);
+      variableBounds = recurring && (variableBounds || width != key.width || height != key.height);
+      consecutiveFrames = recurring ? consecutiveFrames + (frame != producedFrame) : 0;
+      producedFrame = frame;
+      width = key.width;
+      height = key.height;
+      return consecutiveFrames;
+    }
+  };
+  using CopyHistoryMap = absl::flat_hash_map<std::tuple<const void*, GXTexFmt, u32>, CopyHistory>;
+
   struct CopyTextureRef {
     gfx::TextureHandle handle;
     u32 revision = 0;
     CopyTextureKey key;
     u32 width = 0;
     u32 height = 0;
+    gfx::ClipRect sourceRect{};
     bool quantizeRgba6 = false;
-    uint64_t producedFrame = 0;
     uint32_t consecutiveFrames = 0;
-    bool variableBounds = false;
 
-    void record_copy(const CopyTextureRef& destination, uint64_t frame) noexcept {
-      // different formats and strides can share the same scratch buffer
-      const auto& previous = destination.key.format == key.format && destination.key.stridePixels == key.stridePixels
-                                 ? destination
-                                 : *this;
-      // a moving copy can briefly disappear at the edge of the view
-      const auto window = previous.variableBounds ? std::clamp(previous.consecutiveFrames, 3u, 30u) : 3u;
-      const bool recurring = previous.revision != 0 && frame - previous.producedFrame <= window;
-      variableBounds = recurring && (previous.variableBounds || previous.key.width != key.width ||
-                                     previous.key.height != key.height);
-      consecutiveFrames = recurring ? previous.consecutiveFrames + (frame != previous.producedFrame) : 0;
-      producedFrame = frame;
+    void record_copy(CopyHistoryMap& history, uint64_t frame, const CopyTextureRef& previous) noexcept {
+      // a patch replaced before the frame ends says nothing about a later, persistent texture
+      if (!key.stridePixels && previous.key.stridePixels) {
+        const auto old = history.find(std::tuple{key.dest, previous.key.format, previous.key.stridePixels});
+        if (old != history.end() && old->second.producedFrame == frame) history.erase(old);
+      }
+      consecutiveFrames = history[std::tuple{key.dest, key.format, key.stridePixels}].record(key, frame);
       ++revision;
     }
 
@@ -544,7 +565,8 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept;
 gfx::TextureHandle take_display_copy() noexcept;
 bool take_black() noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
-void resolve_sampled_textures(const ShaderInfo& info) noexcept;
+enum class CopyPass : uint8_t { Normal, Feedback, Additive };
+void resolve_sampled_textures(const ShaderInfo& info, CopyPass pass = CopyPass::Normal) noexcept;
 
 // invert the integer first. subtracting a rounded float from one loses odd Z24 values.
 inline float depth_from_z24(u32 z) {
