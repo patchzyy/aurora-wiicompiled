@@ -3,6 +3,7 @@
 #include "resources.hpp"
 #include "frame_packet.hpp"
 
+#include <chrono>
 #include <optional>
 
 namespace aurora::gfx::detail {
@@ -46,6 +47,8 @@ void initialize();
 void shutdown();
 bool begin_frame();
 void end_frame(EndFrameCallback callback, bool present = true);
+// how long the cpu waits for a copy before it goes on without it
+inline std::chrono::milliseconds g_readbackTimeout{250};
 bool submit_readback(uint64_t stream);
 bool wait_readback(uint64_t stream);
 void submit_pending_readbacks();

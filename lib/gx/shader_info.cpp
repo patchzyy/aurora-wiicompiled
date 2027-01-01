@@ -472,7 +472,8 @@ u32 pack_tev_op(const TevOp& op) noexcept {
   if (op.bias >= GX_MAX_TEVBIAS || op.scale >= GX_MAX_TEVSCALE) {
     UNLIKELY FATAL("invalid tev bias {} or scale {}", underlying(op.bias), underlying(op.scale));
   }
-  return u32{op.op} | (u32{op.bias} << 4) | (u32{op.scale} << 6) | (u32{op.clamp} << 8) | (u32{op.outReg} << 9);
+  return static_cast<u32>(op.op) | (static_cast<u32>(op.bias) << 4) | (static_cast<u32>(op.scale) << 6) |
+         (u32{op.clamp} << 8) | (static_cast<u32>(op.outReg) << 9);
 }
 
 namespace {

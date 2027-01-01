@@ -297,6 +297,8 @@ protected:
     webgpu::g_graphicsConfig.surfaceConfiguration.format = ColorFormat;
     webgpu::g_graphicsConfig.depthFormat = DepthFormat;
     webgpu::g_graphicsConfig.msaaSamples = 1;
+    // software renderers compile a shader when it first runs, which can take longer than a game may wait
+    gfx::g_readbackTimeout = std::chrono::seconds{10};
     webgpu::g_frameBuffer = create_target(ColorFormat,
                                           wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
                                               wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
@@ -310,6 +312,8 @@ protected:
     gfx::initialize();
     gx::fifo::init();
     GXInit(nullptr, 0);
+    // the ubershader has its own tests, and software renderers can need over ten seconds to start it
+    aurora_set_shader_mode(AURORA_SHADER_MODE_EXACT);
     s_ready = true;
   }
 

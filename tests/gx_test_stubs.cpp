@@ -235,9 +235,15 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
   return {offset, static_cast<uint32_t>(length)};
 }
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
-  if (!testing::mergeDraws) return {0, static_cast<uint32_t>(length)};
-  ++testing::vertexUploads;
-  return push_test_data(testing::mergedVertices, data, length);
+  // uploads follow each other like in the real buffer, which merging relies on
+  static uint32_t end = 0;
+  const Range range{end, static_cast<uint32_t>(length)};
+  end += range.size;
+  if (testing::mergeDraws) {
+    ++testing::vertexUploads;
+    push_test_data(testing::mergedVertices, data, length);
+  }
+  return range;
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }

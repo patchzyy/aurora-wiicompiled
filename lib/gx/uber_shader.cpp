@@ -1255,10 +1255,12 @@ std::string build_uber_shader_source(const UberShaderKey& key) noexcept {
         "@group(2) @binding({2})\n"
         "var texmap{0}_samp: sampler;",
         i, i * 2, i * 2 + 1);
-    cases += fmt::format("    {} {{ value = textureSampleBias(texmap{}, texmap{}_samp, uv, bias); }}\n",
+    cases += fmt::format("    {} {{ value = textureSampleBias(texmap{}, texmap{}_samp, uv, lod_bias); }}\n",
                          i + 1 == MaxTextures ? std::string{"default"} : fmt::format("case {}u", i), i, i);
   }
-  source += "\n\nfn sample_texture(idx: u32, uv: vec2f, bias: f32) -> vec4f {\n  var value: vec4f;\n  switch (idx) {\n";
+  // a parameter named bias would hide the metal function that tint calls for it
+  source +=
+      "\n\nfn sample_texture(idx: u32, uv: vec2f, lod_bias: f32) -> vec4f {\n  var value: vec4f;\n  switch (idx) {\n";
   source += cases;
   source += "  }\n  return value;\n}\n";
 

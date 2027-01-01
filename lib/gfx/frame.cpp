@@ -1003,7 +1003,7 @@ bool submit_readback(uint64_t stream) {
 }
 
 bool wait_readback(uint64_t stream) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+  const auto deadline = std::chrono::steady_clock::now() + g_readbackTimeout;
   while (!readback::latest(stream)) {
     if (std::chrono::steady_clock::now() >= deadline) {
       Log.warn("timed out waiting for texture copy");
