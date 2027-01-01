@@ -47,6 +47,7 @@ protected:
   }
 
   void TearDown() override {
+    aurora::gamepad::set_session_gamepad(std::nullopt);
     for (const auto& [id, controller] : aurora::gamepad::g_GameControllers) {
       SDL_CloseGamepad(controller.m_controller);
     }
@@ -75,6 +76,11 @@ protected:
     desc.vendor_id = adapter ? 0x057e : 0x1234;
     desc.product_id = adapter ? 0x0337 : product;
     desc.name = "mapping test pad";
+    desc.userdata = &rumble;
+    desc.Rumble = [](void* data, Uint16 low, Uint16 high) {
+      *static_cast<Motors*>(data) = {low, high};
+      return true;
+    };
     const auto id = SDL_AttachVirtualJoystick(&desc);
     if (id == 0) {
       ADD_FAILURE() << SDL_GetError();
@@ -132,6 +138,8 @@ protected:
     EXPECT_EQ(mapping->nativeButton, static_cast<u32>(button));
   }
 
+  using Motors = std::array<Uint16, 2>;
+  Motors rumble{};
   decltype(aurora::gamepad::g_GameControllers) savedControllers;
   const char* savedPath = nullptr;
   bool initialized = false;
@@ -139,6 +147,37 @@ protected:
   std::string path;
   std::vector<SDL_JoystickID> devices;
 };
+
+TEST_F(PadMappingTest, SessionControllerIgnoresPlayerIndexChangesAndHotplug) {
+  const auto other = add(0);
+  const auto chosen = add(1);
+  aurora::gamepad::set_session_gamepad(chosen);
+  EXPECT_EQ(aurora::gamepad::get_instance_for_player(0), chosen);
+  EXPECT_EQ(aurora::gamepad::get_controller_for_player(0), &aurora::gamepad::g_GameControllers.at(chosen));
+  EXPECT_EQ(aurora::gamepad::get_controller_for_player(1), nullptr);
+  aurora::gamepad::set_player_index(chosen, -1);
+  EXPECT_EQ(aurora::gamepad::get_instance_for_player(0), chosen);
+  remove(chosen);
+  EXPECT_EQ(aurora::gamepad::get_controller_for_player(0), nullptr);
+  aurora::gamepad::set_session_gamepad(0);
+  EXPECT_EQ(aurora::gamepad::get_instance_for_player(0), 0);
+  aurora::gamepad::set_session_gamepad(std::nullopt);
+  EXPECT_EQ(aurora::gamepad::get_instance_for_player(0), other);
+}
+
+TEST_F(PadMappingTest, MappedRemoteRumbleUsesAdapterStopWithoutAGameCubePort) {
+  const auto id = add(-1, true);
+  ASSERT_NE(id, 0u);
+  aurora::gamepad::set_session_gamepad(0);
+  aurora::gamepad::g_GameControllers.at(id).m_gameCubeUseOrdinaryStop = true;
+  aurora::gamepad::controller_rumble(id, 0x8000, 0x8000, 250);
+  EXPECT_EQ(rumble, (Motors{0x8000, 0x8000}));
+  aurora::gamepad::controller_rumble(id, 0, 0, 0);
+  EXPECT_EQ(rumble, (Motors{0, 1}));
+  aurora::gamepad::g_GameControllers.at(id).m_gameCubeUseOrdinaryStop = false;
+  aurora::gamepad::controller_rumble(id, 0, 0, 0);
+  EXPECT_EQ(rumble, (Motors{0, 0}));
+}
 
 TEST_F(PadMappingTest, NeverAssignedPadDoesNotCreateAMappingFile) {
   const auto id = add(-1);

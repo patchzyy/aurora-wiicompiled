@@ -488,6 +488,7 @@ struct GXState {
     u32 width = 0;
     u32 lines = 0;
     gfx::TextureHandle texture;
+    gfx::TextureHandle guestTexture;
   };
   std::array<DisplayCopy, xfb::MaxCopies> displayCopies;
   u32 displayCopyCount = 0;

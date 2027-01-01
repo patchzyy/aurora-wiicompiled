@@ -66,9 +66,6 @@ uint32_t step_retraces() noexcept;
 // And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out,
 // and frames that were shown as they are.
 void report_preparation(uint64_t nanos) noexcept;
-// The frame producer has waited this long for a frame slot. The render worker keeps those until their pictures are
-// shown.
-void report_frame_slot_wait(uint64_t nanos) noexcept;
 void report_skipped_picture() noexcept;
 void report_plain_frame() noexcept;
 // After another rate was set, on any thread.

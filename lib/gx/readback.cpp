@@ -256,17 +256,18 @@ bool capture_display(AuroraReadbackStream stream, u32 address, u32 size) {
       size != copy->width * copy->lines * 2u || (copy->width & 1u)) {
     return false;
   }
+  const auto& texture = copy->guestTexture ? copy->guestTexture : copy->texture;
   const CopyPackParams params{
       .encoding = static_cast<uint32_t>(Encoding::YUYV),
       .width = copy->width,
       .height = copy->lines,
-      .srcWidth = copy->texture->size.width,
-      .srcHeight = copy->texture->size.height,
+      .srcWidth = texture->size.width,
+      .srcHeight = texture->size.height,
       .wordCount = size / 4,
   };
   auto job = create_job(stream, next_sequence(stream), JobKind::Copy, {{.payloadSize = size}}, size);
   job->copies.push_back({
-      .texture = copy->texture,
+      .texture = texture,
       .params = gfx::push_uniform(params),
       .wordCount = params.wordCount,
   });

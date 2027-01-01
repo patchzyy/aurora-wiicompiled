@@ -600,7 +600,7 @@ void collect_seen_images() noexcept {
 }
 
 PictureClock g_pictureClock;
-std::atomic_uint64_t g_slotWaitNanos = 0;
+std::atomic_uint64_t g_producerWaitNanos = 0;
 // How far ahead of the clock the pictures are, in steps.
 std::atomic<float> g_picturesAhead = 0.f;
 std::atomic<double> g_pictureDelay = 0.0;
@@ -711,7 +711,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
   pictures.clear();
   const auto schedule = present_schedule();
   const bool rhythm = schedule.baseNanos != 0 && schedule.intervalNanos != 0;
-  const uint64_t waited = g_slotWaitNanos.load(std::memory_order_relaxed);
+  const uint64_t waited = g_producerWaitNanos.load(std::memory_order_relaxed);
   if (rhythm) {
     g_stepNanos.store(static_cast<uint64_t>(g_stepPace.note(completeNanos - waited, schedule.intervalNanos)),
                       std::memory_order_relaxed);
@@ -762,8 +762,6 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
 }
 
 void report_preparation(uint64_t nanos) noexcept { g_preparation.note(nanos); }
-
-void report_frame_slot_wait(uint64_t nanos) noexcept { g_slotWaitNanos.fetch_add(nanos, std::memory_order_relaxed); }
 
 void report_skipped_picture() noexcept { note_picture(true); }
 
@@ -940,7 +938,18 @@ void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callbac
   aurora::gfx::render_worker::set_producer_wait_callback(callback);
 }
 
-void aurora_wait_for_frame_worker() { aurora::gfx::render_worker::synchronize(); }
+void aurora_wait_for_frame_worker() {
+  // an inline display copy waits for playback here instead of at slot acquisition.
+  // counting that wait as game work would ask for still more pictures next frame.
+  using namespace aurora::gfx;
+  const auto start = presentation::now_nanos();
+  render_worker::synchronize();
+  aurora_report_producer_wait(presentation::now_nanos() - start);
+}
+
+void aurora_report_producer_wait(uint64_t nanos) {
+  aurora::gfx::presentation::g_producerWaitNanos.fetch_add(nanos, std::memory_order_relaxed);
+}
 
 bool aurora_wait_for_frame_worker_for(uint32_t timeoutMicros) {
   return aurora::gfx::render_worker::synchronize_for(std::chrono::microseconds{timeoutMicros});

@@ -20,6 +20,7 @@ using namespace std::string_view_literals;
 
 namespace aurora::gamepad {
 absl::flat_hash_map<Uint32, GameController> g_GameControllers;
+static std::optional<SDL_JoystickID> g_sessionGamepad;
 static void (*g_wpadUpdate)() = nullptr;
 static void (*g_wpadShutdown)() = nullptr;
 
@@ -278,6 +279,7 @@ int32_t effective_player_index(const GameController& controller) {
 }
 
 void apply_port_preferences() noexcept {
+  if (g_sessionGamepad) return;
   ensure_port_preferences_loaded();
   if (!std::any_of(g_portPreferences.begin(), g_portPreferences.end(),
                    [](const auto& preference) { return preference.state != PortPreferenceState::Unset; })) {
@@ -450,7 +452,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     apply_port_preferences();
 #if defined(SDL_PLATFORM_MACOS)
     // First-use convenience only: never override a saved assignment or None.
-    if (g_portPreferences[0].state == PortPreferenceState::Unset) {
+    if (!g_sessionGamepad && g_portPreferences[0].state == PortPreferenceState::Unset) {
       bool hasOtherPortPreference = false;
       for (size_t port = 1; port < g_portPreferences.size(); ++port) {
         if (g_portPreferences[port].state == PortPreferenceState::Controller &&
@@ -509,8 +511,13 @@ bool is_gamecube(Uint32 instance) noexcept {
   return false;
 }
 
+void set_session_gamepad(std::optional<SDL_JoystickID> instance) noexcept {
+  g_sessionGamepad = instance;
+}
+
 int32_t player_index(Uint32 instance) noexcept {
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
+    if (g_sessionGamepad) return instance == *g_sessionGamepad ? 0 : -1;
     const int player = SDL_GetGamepadPlayerIndex(it->second.m_controller);
     return player >= 0 ? player : it->second.m_playerIndex;
   }
@@ -571,7 +578,7 @@ void set_device_rumble_intensity(const uint16_t low_freq_intensity, const uint16
 uint32_t controller_count() noexcept { return g_GameControllers.size(); }
 
 void persist_controller_for_player(uint32_t player, const GameController* controller) noexcept {
-  if (player >= PAD_MAX_CONTROLLERS) {
+  if (g_sessionGamepad || player >= PAD_MAX_CONTROLLERS) {
     return;
   }
 

@@ -40,6 +40,16 @@ static Module Log("aurora::gpu");
 wgpu::Device g_device;
 wgpu::Queue g_queue;
 wgpu::Surface g_surface;
+// the producer can start a frame while the presenter retires a lost surface.
+static std::atomic<bool> s_surfaceAvailable{false};
+
+static void set_surface(wgpu::Surface surface) {
+  g_surface = std::move(surface);
+  s_surfaceAvailable.store(static_cast<bool>(g_surface), std::memory_order_release);
+}
+
+bool has_surface() noexcept { return s_surfaceAvailable.load(std::memory_order_acquire); }
+
 wgpu::BackendType g_backendType;
 GraphicsConfig g_graphicsConfig;
 TextureWithSampler g_frameBuffer;
@@ -800,7 +810,7 @@ static bool release_surface_locked() noexcept {
     return false;
   }
   g_surface.Unconfigure();
-  g_surface = {};
+  set_surface({});
   gfx::presentation::reset_vblank_pacing();
   return true;
 }
@@ -835,7 +845,7 @@ static bool create_surface() {
     wait_surface_retired();
   }
   window::SurfaceLock surfaceLock;
-  g_surface = create_window_surface(g_instance, window, "Surface");
+  set_surface(create_window_surface(g_instance, window, "Surface"));
   if (!g_surface) {
     Log.error("Failed to create surface");
     return false;
@@ -1198,7 +1208,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     gpu_prof::shutdown();
     {
       window::SurfaceLock surfaceLock;
-      g_surface = {};
+      set_surface({});
     }
     g_frameBuffer = {};
     g_frameBufferResolved = {};
@@ -1238,7 +1248,7 @@ void shutdown() {
   g_normalBuffer = {};
   g_graphicsConfig.normalBuffer = false;
   g_queue = {};
-  g_surface = {};
+  set_surface({});
   g_device = {};
   g_adapter = {};
   g_instance = {};
@@ -1260,7 +1270,7 @@ void release_surface() noexcept {
 void drop_surface() noexcept {
   window::SurfaceLock surfaceLock;
   if (g_surface) {
-    g_surface = {};
+    set_surface({});
     gfx::presentation::reset_vblank_pacing();
   }
 }

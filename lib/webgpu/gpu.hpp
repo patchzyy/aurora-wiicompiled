@@ -66,6 +66,7 @@ extern bool g_dualSourceBlendingSupported;
 
 bool initialize(AuroraBackend backend, bool allowCpu);
 void shutdown();
+bool has_surface() noexcept;
 void release_surface() noexcept;
 // Forgets a surface that reported an error, without unconfiguring it, under the surface lock.
 void drop_surface() noexcept;

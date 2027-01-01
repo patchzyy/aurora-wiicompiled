@@ -184,4 +184,7 @@ struct ReadbackCapture {
 };
 ReadbackCapture readback_capture() noexcept;
 bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource);
+uint32_t cached_peeks() noexcept;
+void cache_peeks(uint32_t channels) noexcept;
+bool recording_readback(uint64_t stream) noexcept;
 } // namespace aurora::gfx

@@ -60,6 +60,7 @@ struct FrameRecorder {
   size_t frameSlot = 0;
   uint32_t currentRenderPass = UINT32_MAX;
   uint32_t drawCallCount = 0;
+  uint32_t peekChannels = 0;
   uint32_t mergedDrawCallCount = 0;
   bool hasDepthSnapshotPass = false;
   bool inOffscreen = false;
@@ -697,6 +698,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.frameSlot = frameSlot;
   g_passSnapshotPools[frameSlot].used = 0;
   g_recorder.drawCallCount = 0;
+  g_recorder.peekChannels = 0;
   g_recorder.mergedDrawCallCount = 0;
   g_recorder.hasDepthSnapshotPass = false;
   g_recorder.suspendedEfbPass.reset();
@@ -1386,6 +1388,22 @@ ReadbackCapture readback_capture() noexcept {
       .width = size.width,
       .height = size.height,
   };
+}
+
+// a series of pixel reads can share the snapshot until a draw or a new pass.
+uint32_t cached_peeks() noexcept {
+  return g_recorder.active() && g_recorder.currentRenderPass == 0 && g_recorder.drawCallCount == 0
+             ? g_recorder.peekChannels : 0;
+}
+
+void cache_peeks(uint32_t channels) noexcept { g_recorder.peekChannels = channels; }
+
+bool recording_readback(uint64_t stream) noexcept {
+  if (!g_recorder.active()) return false;
+  const auto& tasks = current_frame_packet().readbackTasks;
+  return std::any_of(tasks.begin(), tasks.end(), [stream](const auto& task) {
+    return task.job && task.job->packet->stream == stream;
+  });
 }
 
 bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource) {

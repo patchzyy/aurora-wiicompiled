@@ -353,34 +353,15 @@ static bool register_sdl_vfs() {
   return g_sdlVfsRegisterResult == SQLITE_OK;
 }
 
-#if defined(__cpp_lib_atomic_ref)
-static std::atomic_ref queuedPipelines{detail::resources().stats.queuedPipelines};
-static std::atomic_ref queuedUberPipelines{detail::resources().stats.queuedUberPipelines};
-static std::atomic_ref createdPipelines{detail::resources().stats.createdPipelines};
-#else
-struct AtomicStatRef {
-  uint32_t& ref;
+static std::atomic_uint32_t queuedPipelines{0};
+static std::atomic_uint32_t queuedUberPipelines{0};
+static std::atomic_uint32_t createdPipelines{0};
 
-  uint32_t operator++() { return __atomic_add_fetch(&ref, 1, __ATOMIC_RELAXED); }
-
-  uint32_t operator--() { return __atomic_sub_fetch(&ref, 1, __ATOMIC_RELAXED); }
-
-  uint32_t operator++(int) { return __atomic_fetch_add(&ref, 1, __ATOMIC_RELAXED); }
-
-  uint32_t operator--(int) { return __atomic_fetch_sub(&ref, 1, __ATOMIC_RELAXED); }
-
-  uint32_t operator+=(uint32_t val) { return __atomic_add_fetch(&ref, val, __ATOMIC_RELAXED); }
-
-  uint32_t operator=(uint32_t val) {
-    __atomic_store_n(&ref, val, __ATOMIC_RELAXED);
-    return val;
-  }
-};
-
-static AtomicStatRef queuedPipelines{detail::resources().stats.queuedPipelines};
-static AtomicStatRef queuedUberPipelines{detail::resources().stats.queuedUberPipelines};
-static AtomicStatRef createdPipelines{detail::resources().stats.createdPipelines};
-#endif
+void snapshot_pipeline_stats(AuroraStats& stats) noexcept {
+  stats.queuedPipelines = queuedPipelines.load(std::memory_order_relaxed);
+  stats.queuedUberPipelines = queuedUberPipelines.load(std::memory_order_relaxed);
+  stats.createdPipelines = createdPipelines.load(std::memory_order_relaxed);
+}
 
 template <typename PipelineConfig>
 static PipelineCacheWrite make_pipeline_cache_write(ShaderType type, PipelineRef hash, const PipelineConfig& config,

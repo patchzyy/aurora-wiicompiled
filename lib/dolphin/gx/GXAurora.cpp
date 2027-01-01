@@ -167,6 +167,12 @@ GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraRead
   return aurora::gx::readback::capture_copies(stream, srcs, count);
 }
 
+GXBool AuroraReadbackCaptureDisplay(AuroraReadbackStream stream, u32 address, u32 size) {
+  if (!aurora::gfx::readback::supported() || !aurora::gfx::readback::valid_stream(stream)) return GX_FALSE;
+  aurora::gx::fifo::drain();
+  return aurora::gx::readback::capture_display(stream, address, size) ? GX_TRUE : GX_FALSE;
+}
+
 GXBool AuroraReadbackGet(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {
   return aurora::gx::readback::get(stream, dests, count);
 }

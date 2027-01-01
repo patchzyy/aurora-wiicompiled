@@ -131,6 +131,8 @@ typedef struct {
 
   // Keeps the window hidden for the whole run without pausing rendering.
   bool startHidden;
+  // process published gx commands on the producer thread.
+  bool inlineFifo;
 } AuroraConfig;
 
 typedef enum {
@@ -174,6 +176,8 @@ void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callbac
 // Waits until every frame handed to the renderer has been encoded.
 void aurora_wait_for_frame_worker();
 bool aurora_wait_for_frame_worker_for(uint32_t timeoutMicros);
+// time the producer was blocked beyond the usual game cadence, excluded from interpolation demand
+void aurora_report_producer_wait(uint64_t nanos);
 // Absolute schedule for the next frame, on steady_clock: the retrace after it, and the time from one
 // to the next. Zeros clear it.
 void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos);

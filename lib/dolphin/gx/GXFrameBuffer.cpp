@@ -145,22 +145,37 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
     texture = gfx::new_render_texture(dstWidth, dstHeight, GX_TF_RGBA8, "Display Copy");
   }
 
-  auto filter = copy_filter_taps();
+  const auto filter = copy_filter_taps();
+  gfx::ResolveOptions options{
+      .copyFilter = filter,
+      .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
+      .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
+      .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
+      .captureDepthSnapshot = true,
+  };
+  // resolve guest pixels before applying local presentation overrides or clearing the efb.
+  const bool overrideFilter = g_config.disableCopyFilter && (filter[0] || filter[2]);
+  if (g_config.inlineFifo && copy.width && copy.lines &&
+      (overrideFilter || copy.width != dstWidth || copy.lines != dstHeight)) {
+    auto& guest = copy.guestTexture;
+    if (!guest || guest->size.width != copy.width || guest->size.height != copy.lines) {
+      guest = gfx::new_render_texture(copy.width, copy.lines, GX_TF_RGBA8, "Guest Display Copy");
+    }
+    gfx::resolve_pass_into(guest, rect, false, false, false, g_gxState.clearColor, clear_depth_value(),
+                           GX_TF_RGBA8, g_gxState.pixelFmt, options);
+  } else {
+    copy.guestTexture.reset();
+  }
   if (g_config.disableCopyFilter) {
-    filter = {0, filter[0] + filter[1] + filter[2], 0};
+    options.copyFilter = {0, filter[0] + filter[1] + filter[2], 0};
   }
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
   gfx::resolve_pass_into(texture, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor, clear_depth_value(),
-                         GX_TF_RGBA8, g_gxState.pixelFmt,
-                         {
-                             .copyFilter = filter,
-                             .copyFilterRowStride = static_cast<float>(rect.height) / std::max(src.height, 1),
-                             .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
-                             .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
-                             .captureDepthSnapshot = true,
-                         });
+                         GX_TF_RGBA8, g_gxState.pixelFmt, options);
+  // the synchronous guest can read even the first xfb back after presentation.
+  if (g_config.inlineFifo) require_native_pose();
   note_interpolation_copy(false, false, clears_efb(src, clearColor, clearAlpha, clearDepth));
 }
 
@@ -502,7 +517,8 @@ void AuroraCopyTexWithControl(void* dest, u32 control) {
   // keep the copy trigger with its host pointer and dimensions.
   GX_WRITE_U8(0x61);
   GX_WRITE_U32(0x52000000u | (control & 0x00ffffffu & ~(1u << 14)));
-  read_back_probe(dest);
+  // in synchronous mode even small depth copies belong to the guest readback path.
+  if (!aurora::g_config.inlineFifo) read_back_probe(dest);
   aurora::gx::fifo::publish();
 }
 

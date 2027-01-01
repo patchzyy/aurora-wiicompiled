@@ -402,6 +402,11 @@ GXBool AuroraReadbackCapturePeeks(AuroraReadbackStream stream, const AuroraReadb
  */
 GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* srcs, u32 count);
 
+// queue the current display copy as packed Y0 Cb Y1 Cr rows, without ending the frame
+GXBool AuroraReadbackCaptureDisplay(AuroraReadbackStream stream, u32 address, u32 size);
+// finish a single accepted capture, submitting only if it is in the open frame
+GXBool AuroraReadbackWaitDisplay(AuroraReadbackStream stream, void* dest, u32 size);
+
 // submits without presenting and waits for the copy an earlier GXCopyTex made, in the layout the hardware writes.
 GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size);
 // returns the channels captured at this fifo position.

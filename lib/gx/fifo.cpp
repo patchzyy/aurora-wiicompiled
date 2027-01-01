@@ -30,7 +30,7 @@ uint32_t sDlWritePos = 0;
 
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
-constexpr auto kProcessingMode = ProcessingMode::Thread;
+ProcessingMode sProcessingMode = ProcessingMode::Thread;
 // Completed draws and display lists are handed to the processor in batches of kDrawBatchSize.
 // Sync points, frame buffer transitions and drain() still publish at once.
 constexpr uint32_t kPublishBytes = 8 * 1024;
@@ -159,7 +159,7 @@ void worker_main(std::stop_token token) noexcept {
 }
 
 void start_worker() {
-  if (kProcessingMode != ProcessingMode::Thread || sWorkerThread.joinable()) {
+  if (sProcessingMode != ProcessingMode::Thread || sWorkerThread.joinable()) {
     return;
   }
   sWorkerThread = thread::Thread{{
@@ -178,10 +178,11 @@ void stop_worker() {
 }
 } // namespace
 
-ProcessingMode processing_mode() noexcept { return kProcessingMode; }
+ProcessingMode processing_mode() noexcept { return sProcessingMode; }
 
 void init() {
   stop_worker();
+  sProcessingMode = g_config.inlineFifo ? ProcessingMode::Inline : ProcessingMode::Thread;
   __GXInvalidateVtxState();
 
   constexpr uint32_t initialCapacity = 64 * 1024;
@@ -243,7 +244,7 @@ void write_data_grow(const void* data, uint32_t length) {
 }
 
 void publish() noexcept {
-  if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
+  if (!sFrameActive || sProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
 
@@ -258,7 +259,7 @@ void publish() noexcept {
       return;
     }
     sPublished.store(target, std::memory_order_release);
-    if (kProcessingMode == ProcessingMode::Thread) {
+    if (sProcessingMode == ProcessingMode::Thread) {
       wake_worker();
     } else {
       process_to(target);
@@ -279,7 +280,7 @@ DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept {
 }
 
 void finish_draw() noexcept {
-  if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
+  if (!sFrameActive || sProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
   finish_command();
@@ -288,7 +289,7 @@ void finish_draw() noexcept {
 void finish_display_list(const void* data, uint32_t size) noexcept {
   const bool hinted = sPromptHintData != nullptr && sPromptHintData == data && sPromptHintSize == size;
   sPromptHintData = nullptr;
-  if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
+  if (!sFrameActive || sProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
   if (hinted ? sPromptHint : needs_prompt_publish(static_cast<const uint8_t*>(data), size)) {
@@ -339,7 +340,7 @@ void drain() {
   ++sFrameDrains;
   const uint64_t target = sStreamBase + detail::sBufferSize;
 
-  switch (kProcessingMode) {
+  switch (sProcessingMode) {
   case ProcessingMode::Drain:
   case ProcessingMode::Inline:
     sPublished.store(target, std::memory_order_relaxed);

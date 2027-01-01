@@ -467,6 +467,90 @@ TEST_F(ReadbackGpuTest, DisplayReadbackKeepsRotatingBuffersInLinearYuyvOrder) {
   });
 }
 
+TEST_F(ReadbackGpuTest, NetplayDisplayReadbackKeepsTheGuestsFilter) {
+  const bool wasInline = g_config.inlineFifo;
+  const bool wasDisabled = g_config.disableCopyFilter;
+  g_config.inlineFifo = true;
+  auto copy = [&](bool disable) {
+    g_config.disableCopyFilter = disable;
+    std::array<u8, 16 * 4 * 2> bytes{};
+    run_frame([&] {
+      GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+      GXSetColorUpdate(GX_TRUE);
+      GXPokeColorUpdate(GX_TRUE);
+      for (u16 y = 0; y != 4; ++y) {
+        for (u16 x = 0; x != 16; ++x) GXPokeARGB(x, y, y == 1 ? 0xffffffffu : 0xff000000u);
+      }
+      u8 taps[7]{16, 0, 0, 32, 0, 16, 0};
+      GXSetCopyFilter(GX_FALSE, nullptr, GX_TRUE, taps);
+      GXSetCopyClamp(GX_CLAMP_BOTTOM);
+      GXSetDispCopySrc(0, 0, 16, 4);
+      GXSetDispCopyDst(16, 4);
+      GXSetDispCopyYScale(1.0f);
+      GXApplyBPReg(0x4b, 0x3000u >> 5);
+      GXCopyDisp(nullptr, GX_TRUE);
+      AuroraGXSync();
+      EXPECT_TRUE(gx::take_display_copy());
+      const auto& display = gx::g_gxState.displayCopies.back();
+      if (disable) {
+        ASSERT_TRUE(display.guestTexture);
+        EXPECT_NE(display.guestTexture, display.texture);
+      }
+      EXPECT_TRUE(AuroraReadbackDisplayToRam(0x3000, bytes.data(), bytes.size()));
+      GXSetCopyClamp(GX_CLAMP_NONE);
+      GXSetCopyFilter(GX_FALSE, nullptr, GX_FALSE, nullptr);
+    });
+    return bytes;
+  };
+  const auto filtered = copy(false);
+  EXPECT_GT(filtered[32], filtered[64]);
+  EXPECT_GT(filtered[64], filtered[96]);
+  for (const bool disabled : {true, false}) {
+    const auto pixels = copy(disabled);
+    for (size_t i = 0; i != filtered.size(); ++i) {
+      EXPECT_EQ(pixels[i], filtered[i]) << "byte " << i << " with filter disabled " << disabled;
+    }
+  }
+  g_config.disableCopyFilter = wasDisabled;
+  g_config.inlineFifo = wasInline;
+}
+
+TEST_F(ReadbackGpuTest, PrefetchedDisplaysWaitOnlyForTheirOwnFrame) {
+  constexpr u32 address = 0x3000;
+  std::array<u8, 16 * 4 * 2> bytes{};
+  const auto display = [&](AuroraReadbackStream stream, GXColor next) {
+    GXSetColorUpdate(GX_TRUE);
+    GXSetDispCopySrc(0, 0, 16, 4);
+    GXSetDispCopyDst(16, 4);
+    GXSetDispCopyYScale(1.0f);
+    GXSetCopyClear(next, 0xffffff);
+    GXApplyBPReg(0x4b, address >> 5);
+    GXCopyDisp(nullptr, GX_TRUE);
+    EXPECT_FALSE(AuroraReadbackCaptureDisplay(stream, address, bytes.size() - 4));
+    ASSERT_TRUE(AuroraReadbackCaptureDisplay(stream, address, bytes.size()));
+    EXPECT_TRUE(gfx::recording_readback(stream));
+    EXPECT_TRUE(gx::take_display_copy());
+  };
+  const auto read = [&](AuroraReadbackStream stream, std::array<u8, 4> expected) {
+    ASSERT_TRUE(AuroraReadbackWaitDisplay(stream, bytes.data(), bytes.size()));
+    for (size_t i = 0; i < bytes.size(); ++i) ASSERT_EQ(bytes[i], expected[i % 4]) << i;
+    AuroraReadbackDestroyStream(stream);
+  };
+  run_frame([] { GXSetCopyClear({255, 0, 0, 255}, 0xffffff); });
+  const auto first = AuroraReadbackCreateStream();
+  run_frame([&] { display(first, {0, 255, 0, 255}); }, 2);
+  run_frame([&] {
+    const auto second = AuroraReadbackCreateStream();
+    display(second, {0, 0, 0, 255});
+    const auto open = gfx::current_frame();
+    read(first, {82, 90, 82, 240});
+    EXPECT_EQ(gfx::current_frame(), open);
+    read(second, {144, 54, 144, 34});
+    EXPECT_EQ(gfx::current_frame(), open + 1);
+    EXPECT_FALSE(gfx::recording_readback(second));
+  });
+}
+
 TEST_F(ReadbackGpuTest, CpuCopiesFinishInOrderAndResumeRendering) {
   alignas(32) u8 pixels[4 * 4 * 4]{};
   run_frame([] { GXSetCopyClear({255, 0, 0, 255}, 0xffffff); });
@@ -1315,6 +1399,28 @@ TEST_F(ReadbackGpuTest, ZTextureAddsToTheRoundedBaseDepth) {
     GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
     GXSetZCompLoc(GX_TRUE);
   });
+}
+
+TEST_F(ReadbackGpuTest, ConsecutiveSynchronousPeeksShareOnlyAnUnchangedSnapshot) {
+  const bool saved = g_config.inlineFifo;
+  g_config.inlineFifo = true;
+  run_frame([] {
+    GXPokeZ(0, 1, 0x818181);
+    constexpr u32 channels = AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH;
+    EXPECT_EQ(AuroraRefreshPokes(), channels);
+    const auto first = gfx::current_frame();
+    u32 depth = 0;
+    GXPeekZ(0, 1, &depth);
+    EXPECT_EQ(depth, 0x818181u);
+    EXPECT_EQ(AuroraRefreshPokes(), channels);
+    EXPECT_EQ(gfx::current_frame(), first);
+    GXPokeZ(0, 1, 0x222222);
+    EXPECT_EQ(AuroraRefreshPokes(), channels);
+    EXPECT_EQ(gfx::current_frame(), first + 1);
+    GXPeekZ(0, 1, &depth);
+    EXPECT_EQ(depth, 0x222222u);
+  });
+  g_config.inlineFifo = saved;
 }
 
 TEST_F(ReadbackGpuTest, PokesAreVisibleBeforeDisplayCopyAndRespectWriteState) {

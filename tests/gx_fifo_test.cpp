@@ -102,6 +102,27 @@ static u32 read_fifo_u32(const std::vector<u8>& bytes, size_t offset) {
          (static_cast<u32>(bytes[offset + 2]) << 8) | static_cast<u32>(bytes[offset + 3]);
 }
 
+TEST_F(GXFifoTest, InlineFifoDeliversDrawDoneOnThePublisherBeforeDrain) {
+  namespace fifo = aurora::gx::fifo;
+  aurora::g_config.inlineFifo = true;
+  fifo::init();
+  aurora::g_config.inlineFifo = false;
+  EXPECT_EQ(fifo::processing_mode(), fifo::ProcessingMode::Inline);
+  fifo::begin_frame();
+  static thread_local unsigned callbacks;
+  callbacks = 0;
+  GXSetDrawDoneCallback([] { ++callbacks; });
+  GXSetDrawDone();
+  EXPECT_EQ(callbacks, 1u);
+  fifo::drain();
+  EXPECT_EQ(callbacks, 1u);
+  GXSetDrawDoneCallback(nullptr);
+  fifo::end_frame();
+
+  fifo::init();
+  EXPECT_EQ(fifo::processing_mode(), fifo::ProcessingMode::Thread);
+}
+
 TEST_F(GXFifoTest, FifoPublishesOnlyAtExplicitBoundary) {
   constexpr size_t largeCommandPrefixSize = 64 * 1024;
   const std::vector<u8> nops(largeCommandPrefixSize, GX_NOP);

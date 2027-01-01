@@ -159,6 +159,7 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw, const Interpola
   gfx::testing::filledViews.push_back(draw.fillsView);
   return 0;
 }
+void require_native_pose() noexcept {}
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 InterpolatedVertices record_interpolated_vertices(GXVtxFmt) noexcept { return {}; }
 std::vector<bool> g_testKeptCopies;

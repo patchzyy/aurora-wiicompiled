@@ -476,12 +476,8 @@ bool begin_frame_window() noexcept {
       return false;
     }
 
-    if (!g_surface) {
-      webgpu::refresh_surface(true);
-
-      if (!g_surface) {
-        return false;
-      }
+    if (!webgpu::has_surface() && !webgpu::refresh_surface(true)) {
+      return false;
     }
   }
 
@@ -505,7 +501,15 @@ bool begin_frame_gx() noexcept {
   return true;
 }
 
-bool begin_frame() noexcept { return begin_frame_window() && begin_frame_gx(); }
+bool begin_frame() noexcept {
+  if (!begin_frame_window()) return false;
+  if (begin_frame_gx()) return true;
+#ifdef AURORA_ENABLE_GX
+  // close the open imgui frame before retrying a failed staging buffer map.
+  if (g_config.inlineFifo) imgui::freeze();
+#endif
+  return false;
+}
 
 void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   ZoneScoped;
@@ -947,7 +951,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     TracyPlotConfig("aurora: lastStorageSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastTextureUploadSize", tracy::PlotFormatType::Memory, false, true, 0);
 
-    const auto& stats = gfx::detail::resources().stats;
+    const auto& stats = *aurora_get_stats();
     TracyPlot("aurora: queuedPipelines", static_cast<int64_t>(stats.queuedPipelines));
     TracyPlot("aurora: createdPipelines", static_cast<int64_t>(stats.createdPipelines));
     TracyPlot("aurora: drawCallCount", static_cast<int64_t>(stats.drawCallCount));
@@ -1033,13 +1037,18 @@ static GXBool readback_to_ram(void* dest, u32 size, Record record) {
 u32 AuroraRefreshPokes() {
   using namespace aurora;
   gx::fifo::drain();
+  if (g_config.inlineFifo) {
+    if (const auto channels = gfx::cached_peeks()) return channels;
+  }
   if (!gfx::queue_draw_sync(0, nullptr, true)) return 0;
   gx::fifo::end_frame();
   gfx::submit_pending_readbacks();
   gfx::wait_draw_sync();
   AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after EFB peek");
   gx::fifo::begin_frame();
-  return gfx::color_peek::publish_immediate();
+  const auto channels = gfx::color_peek::publish_immediate();
+  if (g_config.inlineFifo) gfx::cache_peeks(channels);
+  return channels;
 }
 
 GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
@@ -1047,6 +1056,23 @@ GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
     const AuroraReadbackCopySrc source{.key = 0, .src = copy};
     return aurora::gx::g_gxState.copyTextures.contains(copy) && AuroraReadbackCaptureCopies(stream, &source, 1);
   });
+}
+
+GXBool AuroraReadbackWaitDisplay(AuroraReadbackStream stream, void* dest, u32 size) {
+  using namespace aurora;
+  AuroraReadbackDest result{.key = 0, .dest = dest, .size = size};
+  if (AuroraReadbackGet(stream, &result, 1)) return GX_TRUE;
+  if (gfx::recording_readback(stream)) {
+    gx::fifo::drain();
+    gx::fifo::end_frame();
+    const bool ready = gfx::submit_readback(stream);
+    AURORA_ASSERT(gfx::begin_frame(), "could not resume rendering after display readback");
+    gx::fifo::begin_frame();
+    if (!ready) return GX_FALSE;
+  } else if (!gfx::wait_readback(stream)) {
+    return GX_FALSE;
+  }
+  return AuroraReadbackGet(stream, &result, 1);
 }
 
 GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size) {

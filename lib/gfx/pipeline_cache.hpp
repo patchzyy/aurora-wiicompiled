@@ -38,6 +38,7 @@ void shutdown_pipeline_cache();
 void begin_pipeline_frame();
 void end_pipeline_frame();
 void rebuild_pipeline_cache();
+void snapshot_pipeline_stats(AuroraStats& stats) noexcept;
 
 // queues the pipeline if it's new. without pipeline threads it is compiled before this returns.
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout);

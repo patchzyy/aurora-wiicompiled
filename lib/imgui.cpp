@@ -117,8 +117,11 @@ bool input_layer_captures(const input::InputSource& source, void*) {
 } // namespace
 
 struct DrawData::Impl {
+  struct DeleteList {
+    void operator()(ImDrawList* list) const noexcept { IM_DELETE(list); }
+  };
   ImDrawData drawData;
-  std::vector<std::unique_ptr<ImDrawList>> drawLists;
+  std::vector<std::unique_ptr<ImDrawList, DeleteList>> drawLists;
 };
 
 void create_context() noexcept {

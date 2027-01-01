@@ -83,7 +83,8 @@ struct StagingPool {
 };
 
 std::shared_ptr<StagingPool> g_stagingPool;
-uint32_t g_frameIndex = UINT32_MAX;
+std::atomic_uint32_t g_frameIndex{UINT32_MAX};
+std::mutex g_statsMutex;
 uint32_t g_nextStorageBase = 0;
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
@@ -792,7 +793,6 @@ size_t acquire_frame_slot() {
       const auto waitDuration = PresentClock::now() - waitStart;
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
-      presentation::report_frame_slot_wait(duration_ns(waitDuration));
       return *slot;
     }
 
@@ -818,9 +818,11 @@ std::shared_ptr<void> acquire_staging_token() {
 bool begin_frame() {
   ZoneScoped;
   // pace_frame_start();
+  const auto waitStart = PresentClock::now();
   const size_t frameSlot = acquire_frame_slot();
   auto& frame = g_framePackets[frameSlot];
   frame.stagingToken = acquire_staging_token();
+  aurora_report_producer_wait(duration_ns(PresentClock::now() - waitStart));
   // Every frame writes uniforms, so taking their first chunk here tells whether staging can be mapped at all.
   if (frame.uniforms.chunks.emplace_back(acquire_staging_buffer(StagingChunkSize)).data == nullptr) {
     frame = {};
@@ -829,7 +831,7 @@ bool begin_frame() {
   }
   frame.storageBase = g_nextStorageBase;
   frame.frameId = g_nextFrameId++;
-  frame.frameIndex = g_frameIndex;
+  frame.frameIndex = g_frameIndex.load(std::memory_order_relaxed);
 
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
@@ -858,7 +860,7 @@ void end_frame(EndFrameCallback callback, bool present) {
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
   end_pipeline_frame();
-  ++g_frameIndex;
+  g_frameIndex.fetch_add(1, std::memory_order_relaxed);
   const bool safe = !recorded.splitsPicture &&
                     !(recorded.loadsEfb && !webgpu::g_hasCoreFeatures && webgpu::g_graphicsConfig.msaaSamples > 1);
   frame.completeNanos = presentation::now_nanos();
@@ -958,14 +960,11 @@ void end_frame(EndFrameCallback callback, bool present) {
             },
         .completeNanos = packet.completeNanos,
     };
-    g_resources.stats.drawCallCount = stats.drawCallCount;
-    g_resources.stats.mergedDrawCallCount = stats.mergedDrawCallCount;
-    g_resources.stats.uberDrawCallCount = gx::take_uber_draw_count();
-    g_resources.stats.lastVertSize = stats.lastVertSize;
-    g_resources.stats.lastUniformSize = stats.lastUniformSize;
-    g_resources.stats.lastIndexSize = stats.lastIndexSize;
-    g_resources.stats.lastStorageSize = stats.lastStorageSize;
-    g_resources.stats.lastTextureUploadSize = stats.lastTextureUploadSize;
+    {
+      std::lock_guard lock{g_statsMutex};
+      g_resources.stats = stats;
+      g_resources.stats.uberDrawCallCount = gx::take_uber_draw_count();
+    }
 
     if (callback) {
       callback(encoder, std::move(afterSubmitCallbacks), replay);
@@ -981,7 +980,7 @@ void end_frame(EndFrameCallback callback, bool present) {
   });
 }
 
-uint32_t current_frame() noexcept { return g_frameIndex; }
+uint32_t current_frame() noexcept { return g_frameIndex.load(std::memory_order_relaxed); }
 
 void submit_pending_readbacks() {
   finish();
@@ -1000,13 +999,17 @@ void submit_pending_readbacks() {
 bool submit_readback(uint64_t stream) {
   submit_pending_readbacks();
   render_worker::synchronize();
+  return wait_readback(stream);
+}
+
+bool wait_readback(uint64_t stream) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
   while (!readback::latest(stream)) {
     if (std::chrono::steady_clock::now() >= deadline) {
       Log.warn("timed out waiting for texture copy");
       return false;
     }
-    wait_for_gpu_progress(std::chrono::milliseconds{1});
+    wait_for_gpu_progress(std::chrono::microseconds{200});
   }
   return true;
 }
@@ -1058,6 +1061,15 @@ float calculate_fps() noexcept {
 }
 } // namespace aurora::gfx
 
-const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+const AuroraStats* aurora_get_stats() {
+  using namespace aurora::gfx;
+  thread_local AuroraStats stats;
+  {
+    std::lock_guard lock{g_statsMutex};
+    stats = detail::resources().stats;
+  }
+  snapshot_pipeline_stats(stats);
+  return &stats;
+}
 
 float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
