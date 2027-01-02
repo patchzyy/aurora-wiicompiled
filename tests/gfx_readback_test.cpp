@@ -2,6 +2,7 @@
 
 #include "readback_test_util.hpp"
 
+#include "gfx/color_peek.hpp"
 #include "gfx/depth_peek.hpp"
 #include "gfx/frame.hpp"
 #include "gfx/frame_packet.hpp"
@@ -207,6 +208,68 @@ TEST(ReadbackLayout, Rgba6QuantizesRawColorOnly) {
   EXPECT_EQ(rb::test::pack_reference(GX_CTF_Z8L, 8, 4, 8, 4, texels, true)[0], 0x13);
 }
 
+class NullReadbackTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    webgpu::g_backendType = wgpu::BackendType::Null;
+    rb::set_supported(true);
+    stream = AuroraReadbackCreateStream();
+  }
+
+  void TearDown() override {
+    AuroraReadbackDestroyStream(stream);
+    rb::set_supported(previousSupport);
+    webgpu::g_backendType = previousBackend;
+  }
+
+  const wgpu::BackendType previousBackend = webgpu::g_backendType;
+  const bool previousSupport = rb::supported();
+  AuroraReadbackStream stream = 0;
+};
+
+TEST_F(NullReadbackTest, CopyPublishesOnlyRequestedBytesAfterSubmit) {
+  gfx::detail::FramePacket frame;
+  auto job = rb::create_job(stream, rb::next_sequence(stream), rb::JobKind::Copy, {{7, 0, 32}, {9, 32, 64}}, 96);
+  rb::gpu::encode_job({}, frame, job);
+  EXPECT_FALSE(job->buffer);
+  EXPECT_FALSE(rb::latest(stream));
+  ASSERT_EQ(frame.afterSubmitCallbacks.size(), 1u);
+  frame.afterSubmitCallbacks.front()();
+
+  std::array<u8, 66> bytes;
+  bytes.fill(0xa5);
+  AuroraReadbackDest results[] = {{9, bytes.data() + 1, 64}, {7, bytes.data(), 1}, {8, bytes.data() + 65, 1}};
+  ASSERT_TRUE(AuroraReadbackGet(stream, results, 3));
+  EXPECT_TRUE(results[0].found);
+  EXPECT_FALSE(results[1].found);
+  EXPECT_FALSE(results[2].found);
+  EXPECT_EQ(bytes.front(), 0xa5);
+  EXPECT_EQ(bytes.back(), 0xa5);
+  for (size_t i = 1; i <= 64; ++i) EXPECT_EQ(bytes[i], 0);
+}
+
+TEST_F(NullReadbackTest, LateCaptureCannotReplaceNewerDataOrReachReusedStream) {
+  gfx::detail::FramePacket frame;
+  auto capture = [&](rb::JobKind kind) {
+    return rb::create_job(stream, rb::next_sequence(stream), kind, {{0, 0, 4}}, 4);
+  };
+  rb::gpu::encode_job({}, frame, capture(rb::JobKind::Efb));
+  const auto newer = capture(rb::JobKind::Efb);
+  const std::array<uint8_t, 4> data{1, 2, 3, 4};
+  rb::complete_job(*newer, data);
+  ASSERT_EQ(frame.afterSubmitCallbacks.size(), 1u);
+  frame.afterSubmitCallbacks.front()();
+  ASSERT_EQ(rb::latest(stream), newer->packet);
+  EXPECT_EQ(newer->packet->payload[0], 1);
+
+  rb::gpu::encode_job({}, frame, capture(rb::JobKind::Copy));
+  ASSERT_EQ(frame.afterSubmitCallbacks.size(), 2u);
+  AuroraReadbackDestroyStream(stream);
+  stream = AuroraReadbackCreateStream();
+  frame.afterSubmitCallbacks.back()();
+  EXPECT_FALSE(rb::latest(stream));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // GPU tests
 // ---------------------------------------------------------------------------------------------------------------
@@ -369,6 +432,17 @@ protected:
     submitted.get_future().wait();
   }
 
+  // use a real device so a stray staging read returns the nonzero scene.
+  static void run_null_peek_frame(const std::function<void()>& body) {
+    gfx::wait_draw_sync();
+    const auto backend = webgpu::g_backendType;
+    webgpu::g_backendType = wgpu::BackendType::Null;
+    run_frame(body);
+    gfx::depth_peek::after_submit();
+    gfx::wait_draw_sync();
+    webgpu::g_backendType = backend;
+  }
+
   // Pumps device events until the stream publishes a packet at or after `sequence`.
   static bool wait_published(AuroraReadbackStream stream, uint64_t sequence = 1) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
@@ -384,6 +458,60 @@ protected:
 
   static inline bool s_ready = false;
 };
+
+TEST_F(ReadbackGpuTest, NullDrawSyncPublishesEmptyColorAndDepthInTokenOrder) {
+  static std::vector<u16> tokens;
+  tokens.clear();
+  const auto capture = [](u16 token) {
+    tokens.push_back(token);
+    std::array<u8, 4> rgba{};
+    EXPECT_TRUE(gfx::color_peek::read(100, 100, rgba.data()));
+    const u8 alpha = token == 1 ? 0 : 255;
+    EXPECT_EQ(rgba, (std::array<u8, 4>{0, 0, 0, alpha}));
+    u32 z = 0xffffffff;
+    EXPECT_TRUE(gfx::color_peek::read_depth(100, 100, z));
+    EXPECT_EQ(z, 0u);
+  };
+  run_frame([] { GXSetCopyClear({0x11, 0x22, 0x33, 0x44}, 0x3456bc); });
+  run_null_peek_frame([&] {
+    GXSetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+    gx::fifo::drain();
+    EXPECT_TRUE(gfx::queue_draw_sync(1, capture));
+    GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+    gx::fifo::drain();
+    EXPECT_TRUE(gfx::queue_draw_sync(2, capture, true));
+    EXPECT_TRUE(tokens.empty());
+  });
+  EXPECT_EQ(tokens, (std::vector<u16>{1, 2}));
+  EXPECT_EQ(gfx::color_peek::publish_immediate(), AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH);
+  EXPECT_EQ(gfx::color_peek::publish_immediate(), 0u);
+  u32 z = 0xffffffff;
+  EXPECT_TRUE(gfx::depth_peek::read_latest(100, 100, z));
+  EXPECT_EQ(z, 0u);
+}
+
+TEST_F(ReadbackGpuTest, NullFrameDepthReplacesPreviousSamplesWithZero) {
+  gfx::depth_peek::testing::reset();
+  gfx::depth_peek::testing::set_latest(EfbWidth, EfbHeight, std::vector<u32>(EfbWidth * EfbHeight, 0x123456));
+  run_frame([] {
+    GXSetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GXSetCopyClear({}, 0x3456bc);
+  });
+  run_null_peek_frame([] {
+    gfx::depth_peek::request_snapshot();
+    GXSetDispCopySrc(0, 0, EfbWidth, EfbHeight);
+    GXSetDispCopyDst(EfbWidth, EfbHeight);
+    GXCopyDisp(nullptr, GX_TRUE);
+  });
+  u32 z = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (gfx::depth_peek::read_latest(100, 100, z) && z == 0x123456 && std::chrono::steady_clock::now() < deadline) {
+    webgpu::g_instance.ProcessEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_TRUE(gfx::depth_peek::read_latest(100, 100, z));
+  EXPECT_EQ(z, 0u);
+}
 
 TEST_F(ReadbackGpuTest, PeekZCapturesTheSceneBeforeDisplayCopyClearsDepth) {
   constexpr u32 sceneDepth = 0x3456bc;

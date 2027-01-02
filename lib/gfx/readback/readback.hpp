@@ -140,6 +140,7 @@ std::shared_ptr<Job> create_job(StreamHandle stream, uint64_t sequence, JobKind 
 
 // Completion: copies the mapped bytes into the job's packet and publishes it if still wanted.
 void complete_job(Job& job, std::span<const uint8_t> data) noexcept;
+void publish_job(const Job& job) noexcept;
 void fail_job(Job& job, std::string_view reason) noexcept;
 
 } // namespace aurora::gfx::readback

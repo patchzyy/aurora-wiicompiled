@@ -3,6 +3,7 @@
 #include "../gx/gx.hpp"
 #include "recording.hpp"
 #include "../dolphin/vi/vi_internal.hpp"
+#include "../webgpu/gpu.hpp"
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -109,12 +110,18 @@ void submitted(const EncoderTaskCompletionContext&, const void* payload, size_t,
 	}
 
 	const uint64_t size = item->byteSize;
+	const bool nullBackend = webgpu::g_backendType == wgpu::BackendType::Null;
 	item->buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::AllowSpontaneous,
-		[item, size](wgpu::MapAsyncStatus status, wgpu::StringView) {
+		[item, size, nullBackend](wgpu::MapAsyncStatus status, wgpu::StringView) {
 			std::vector<uint8_t> pixels;
 			if (status == wgpu::MapAsyncStatus::Success) {
-				const auto* data = static_cast<const uint8_t*>(item->buffer.GetConstMappedRange(0, size));
-				pixels.assign(data, data + size);
+				if (nullBackend) {
+					// null maps the buffer without writing either color or depth.
+					pixels.resize(size);
+				} else {
+					const auto* data = static_cast<const uint8_t*>(item->buffer.GetConstMappedRange(0, size));
+					pixels.assign(data, data + size);
+				}
 				item->buffer.Unmap();
 			}
 

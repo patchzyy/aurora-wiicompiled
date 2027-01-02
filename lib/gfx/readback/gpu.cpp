@@ -125,6 +125,11 @@ void encode_job(const wgpu::CommandEncoder& cmd, detail::FramePacket& frame, con
     fail_job(*job, "readback GPU resources are not initialized");
     return;
   }
+  if (webgpu::g_backendType == wgpu::BackendType::Null) {
+    // null accepts maps without running the shaders. keep the packet's zeroed payload.
+    frame.afterSubmitCallbacks.emplace_back([job] { publish_job(*job); });
+    return;
+  }
   const auto& scratch = ensure_scratch(job->outputBytes);
   job->bufferBytes = staging_bucket(job->outputBytes);
   job->buffer = acquire_buffer(job->bufferBytes);

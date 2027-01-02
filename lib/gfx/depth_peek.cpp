@@ -322,18 +322,23 @@ Slot* find_available_slot(uint32_t width, uint32_t height) {
   return nullptr;
 }
 
-void complete_slot(size_t slotIdx, wgpu::MapAsyncStatus status, wgpu::StringView message) {
+void complete_slot(size_t slotIdx, bool nullBackend, wgpu::MapAsyncStatus status, wgpu::StringView message) {
   std::lock_guard lock{g_mutex};
   auto& slot = g_slots[slotIdx];
   if (status == wgpu::MapAsyncStatus::Success) {
     const auto valueCount = static_cast<size_t>(slot.width) * static_cast<size_t>(slot.height);
-    const auto* mapped =
-        static_cast<const uint32_t*>(slot.readbackBuffer.GetConstMappedRange(0, valueCount * sizeof(uint32_t)));
-    if (mapped != nullptr && slot.sequence > g_latest.sequence) {
+    const auto* mapped = nullBackend ? nullptr : static_cast<const uint32_t*>(
+        slot.readbackBuffer.GetConstMappedRange(0, valueCount * sizeof(uint32_t)));
+    if ((nullBackend || mapped != nullptr) && slot.sequence > g_latest.sequence) {
       g_latest.sequence = slot.sequence;
       g_latest.width = slot.width;
       g_latest.height = slot.height;
-      g_latest.data.assign(mapped, mapped + valueCount);
+      if (nullBackend) {
+        // null skips the depth shader, and the previous snapshot may still have samples.
+        g_latest.data.assign(valueCount, 0u);
+      } else {
+        g_latest.data.assign(mapped, mapped + valueCount);
+      }
     }
     slot.readbackBuffer.Unmap();
   } else if (status != wgpu::MapAsyncStatus::CallbackCancelled && status != wgpu::MapAsyncStatus::Aborted) {
@@ -487,11 +492,12 @@ void after_submit() noexcept {
     }
   }
 
+  const bool nullBackend = webgpu::g_backendType == wgpu::BackendType::Null;
   for (const auto& pending : pendingMaps) {
     pending.readbackBuffer.MapAsync(
         wgpu::MapMode::Read, 0, pending.byteSize, wgpu::CallbackMode::AllowSpontaneous,
-        [slotIdx = pending.slotIdx](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-          complete_slot(slotIdx, status, message);
+        [slotIdx = pending.slotIdx, nullBackend](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+          complete_slot(slotIdx, nullBackend, status, message);
         });
   }
 }
